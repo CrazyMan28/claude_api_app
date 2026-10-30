@@ -90,6 +90,8 @@ Declared MCP servers are added to **Settings → MCP servers** (see [mcp.md](mcp
 - **Untrusted until you act:** marketplace content stays untrusted until you trust the source and install the plugin. Hooks also wait for approval, and stdio MCP servers for command authorization.
 - **No automatic execution:** Forge never runs newly downloaded scripts on its own.
 - **Validated paths:** manifest and component paths are validated, and path traversal is refused when extracting archives and when reading skills and commands.
+- **Real paths are checked:** skill files are checked by their real path, so a symlink or junction in a project's `.claude/skills` cannot expose files outside the skill (or the project).
+- **Changed MCP declarations are reset:** when an update changes a plugin's MCP declaration, that server is disabled, its stored credentials are dropped and a local command must be authorized again (see [mcp.md](mcp.md)).
 - **Phone:** the phone can list and run slash commands in known projects. It can't add marketplaces, install plugins or approve hooks.
 
 ## Limitations

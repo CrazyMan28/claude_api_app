@@ -107,3 +107,15 @@ The gateway still enforces everything: user grants, roles, write approvals and a
 ## Plugin MCP servers
 
 MCP servers declared by an installed plugin (`.mcp.json` or `mcpServers` in `plugin.json`) appear in this list marked *from plugin*. They are **disabled** until you enable them, and stdio ones also need the command authorized. If a URL still contains `${…}` placeholders, you must fill it in first. Uninstalling the plugin removes them.
+
+Each plugin server is pinned to the declaration you reviewed. For a local command, the pin also covers the plugin's content, because the scripts it runs live there. When a plugin update changes a declaration, Forge does three things:
+
+- Disables the server.
+- Withdraws a local command's authorization.
+- Deletes the server's stored credentials.
+
+This way a saved token can never follow a server to a new address or new code without you reviewing it again. Updates that don't change a declaration keep your setup: the filled-in URL, credentials and enablement. A local command still needs re-authorization when the plugin's code changed.
+
+## Local server environment
+
+Environment variables of stdio servers (often tokens such as `GITHUB_TOKEN`) are stored encrypted with the other secrets. Settings only shows their names. To keep a saved value, leave its line as `NAME=`; to delete a variable, remove its line. Changing a value withdraws the command's authorization. Token-like values are redacted from command and tool output. Forge versions that stored these values in plaintext have them moved into the encrypted store on first start.

@@ -21,6 +21,7 @@ You can only see a key's masked hint (`sk-ant-api…1234`). Forge never shows ra
   - The **profile selector** in the session header shows which profile the session bills to. You can switch it while the session is **idle**.
   - While the session or any of its subagents is running, the selector is disabled and the backend refuses the switch. Forge never changes credentials in the middle of a request.
 - **Subagents** always run under their session's profile, and model availability for delegation is checked against that profile's key.
+- **One key per run:** the profile is resolved once when a run starts. Sessions from before profiles use the default profile at that moment. Changing the default profile mid-run never moves a running main agent or its subagents to another key.
 - **Usage by profile:** usage is recorded per profile as well as per session, model and agent. The Usage tab shows *This session by API profile* and *All time by API profile*.
 
 ## Upgrading from an older Forge (single key)

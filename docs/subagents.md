@@ -45,7 +45,8 @@ Subagents get the same tools as the main agent: read, search, edit/create/delete
   - Read-only stays read-only.
   - "Ask" asks for every subagent edit or command.
   - "Auto-approve edits" applies to subagents too.
-- **Approvals use the same cards.** They name the subagent that asks and have a **View** button that opens its conversation. "Always allow" applies to the whole session, the main agent and its subagents.
+- **Approvals use the same cards.** They name the subagent that asks and have a **View** button that opens its conversation. "Always allow" applies to the whole session, the main agent and its subagents. For MCP tools and worktree integrate/discard, it applies to that one tool, never to the whole category.
+- **Plugin hooks follow the session's project.** Project-scoped hooks also run for subagents in a worktree. They run inside the worktree.
 - **MCP access follows the project.** A subagent can use only the MCP servers its session's project can use.
 - **No `ask_user_question` for subagents.** If a subagent needs clarification, it reports that to the main agent, which decides whether to ask you. This rule is enforced in the tool registry and again when a tool runs.
 - **Folder confinement still applies.** Subagents stay inside the project folder or their own worktree.
@@ -55,7 +56,7 @@ Subagents get the same tools as the main agent: read, search, edit/create/delete
 | Strategy | Use it for | How Forge enforces it |
 |---|---|---|
 | `shared` | Reading and investigating, plus small independent edits | The subagent works in the project folder. Writes go through per-file locks. An edit is refused if the file changed since the agent last read it (stale read), so writes are never lost. |
-| `serialized` | Edits that need the shared project context | The subagent takes an exclusive write lease on the folder. While it runs, other agents' writes there are refused with a clear message until it ends. |
+| `serialized` | Edits that need the shared project context | The subagent takes an exclusive write lease on the folder. While it runs, other agents' writes there are refused with a clear message until it ends. While it waits for the lease, its activity line names what is still writing (including other agents' background jobs). After 10 minutes it gives up with that explanation instead of waiting forever. |
 | `worktree` | Parallel coding | The subagent gets its own `git worktree` on a new branch, under Forge's data folder. Your uncommitted changes are snapshotted into it so it starts from what you see. Its commands run in the worktree. |
 
 ### Worktree integration and cleanup
@@ -70,7 +71,7 @@ Subagents get the same tools as the main agent: read, search, edit/create/delete
 
 Set the limits in **Settings → Subagents**. Forge enforces them centrally for every level of nesting.
 
-- **Maximum simultaneous subagents** across Forge. Extra subagents wait in the `queued` state, which the UI shows separately from running ones. A subagent that blocks on its own child gives its slot back while it waits, so nesting cannot deadlock.
+- **Maximum simultaneous subagents** across Forge. Extra subagents wait in the `queued` state, which the UI shows separately from running ones. A subagent gives its slot back while it waits for its own child (so nesting cannot deadlock) or for your approval (so unattended approval cards cannot starve the queue).
 - **Maximum nesting depth.**
 - **Maximum requests (steps) per subagent.**
 - **Spending limits:**

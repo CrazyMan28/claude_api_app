@@ -19,7 +19,9 @@ While a card is open, the run is paused. The tool call is still open, so the con
 **Stop and restart:**
 
 - **Stop** cancels the card.
-- **If Forge closes while a card is waiting,** the card is saved with the session. After a restart it is shown again, and the phone is notified again. Answering it resumes the conversation with your answer.
+- **If Forge closes while a card is waiting,** the card is saved with the session. After a restart it is shown again, and the phone is notified again.
+  - Answering it resumes the conversation with your answer, and the card closes on every device as soon as the run restarts.
+  - Background results that arrive meanwhile wait for the answer and never cancel the card.
 
 ## Android notifications
 
@@ -36,7 +38,10 @@ When Forge on the PC is paired with your phone, the Android app keeps a small ba
   - Notifications queued while the phone was away are delivered when it reconnects, if they are less than one hour old.
   - Aggressive battery optimisation can delay delivery; the app tells you when it is on.
   - If no paired phone is listening when Claude asks, the PC says so instead of claiming the phone was notified.
-- **Security:** notifications contain only a title, a short text (the question or the approval summary) and ids, never keys or tokens. A removed phone gets 401 on its next poll and stops its service.
+- **Security:**
+  - Notifications contain only a title, a short text (the question or the approval summary) and ids. Saved credentials are redacted from that text.
+  - A removed phone gets 401 on its next poll and stops its service.
+  - The phone's pairing (its device token) is excluded from Android cloud backups and device-to-device transfers.
 
 ## What the phone can and cannot do
 
