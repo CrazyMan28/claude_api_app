@@ -24,8 +24,10 @@ export interface ToolMeta {
   path?: string
   status: 'ok' | 'error' | 'denied' | 'interrupted'
   durationMs?: number
-  /** model + usage of a subagent run, if this tool was `task` */
+  /** legacy (pre-1.1) `task` runs: model + usage of the inline subagent */
   subagent?: { model: string; usage: TokenUsage; cost: number | null; steps: number }
+  /** `task` (and agent_* tools): the subagent this call created or addressed */
+  agentId?: string
 }
 
 export interface MessageUsageRecord {
@@ -45,11 +47,17 @@ export interface Session {
   projectDir: string | null
   model: string
   effort: Effort
+  /** API profile this session bills to (null: the default profile) */
+  profileId?: string | null
   messages: ApiMessage[]
   toolMeta: Record<string, ToolMeta>
   usage: MessageUsageRecord[]
+  /** estimated cost of every subagent (any depth) this session spawned */
+  subagentCost?: number
   /** last run outcome, used to offer "Continue" */
   lastStop?: RunEndStatus
+  /** an ask_user_question card waiting for answers (survives restarts) */
+  pendingQuestion?: PendingQuestion | null
 }
 
 export interface SessionSummary {
@@ -58,9 +66,97 @@ export interface SessionSummary {
   updatedAt: number
   projectDir: string | null
   model: string
+  profileId: string | null
   messageCount: number
   cost: number
 }
+
+// ---------------------------------------------------------------- subagents
+
+export type SubagentStatus = 'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+export type DelegationMode = 'wait' | 'background'
+export type WorkStrategy = 'shared' | 'worktree' | 'serialized'
+
+export interface WorktreeInfo {
+  /** absolute path of the git worktree the agent works in */
+  path: string
+  branch: string
+  /** commit the worktree started from (a snapshot of uncommitted changes when there were any) */
+  baseCommit: string
+  /** the main working tree */
+  repoRoot: string
+  state: 'active' | 'integrated' | 'discarded' | 'conflict'
+  conflictFiles?: string[]
+  /** the main tree had uncommitted changes that were snapshotted into the base */
+  snapshotOfUncommitted?: boolean
+}
+
+export interface SubagentSummary {
+  id: string
+  sessionId: string
+  /** null: spawned by the main agent */
+  parentId: string | null
+  /** 1 = child of the main agent */
+  depth: number
+  description: string
+  /** custom agent definition (from a plugin) this agent runs as */
+  agentType: string | null
+  model: string
+  effort: Effort
+  profileId: string | null
+  mode: DelegationMode
+  strategy: WorkStrategy
+  status: SubagentStatus
+  /** what a waiting/queued agent is waiting for */
+  waitingFor: 'slot' | 'approval' | 'subagent' | 'lock' | null
+  createdAt: number
+  startedAt: number | null
+  endedAt: number | null
+  /** directory the agent's tools are confined to (the project, or its worktree) */
+  workDir: string | null
+  worktree: WorktreeInfo | null
+  usage: TokenUsage
+  cost: number | null
+  steps: number
+  maxSteps: number
+  error: string | null
+  hasReport: boolean
+  /** background result has been handed to the parent */
+  delivered: boolean
+  retryOf: string | null
+  lastActivity: string | null
+  /** the parent's tool_use that created this agent */
+  parentToolUseId: string | null
+}
+
+export interface SubagentRecord extends SubagentSummary {
+  prompt: string
+  messages: ApiMessage[]
+  toolMeta: Record<string, ToolMeta>
+  usageRecords: MessageUsageRecord[]
+  report: string | null
+}
+
+export interface SubagentSettings {
+  /** models the main agent may choose for subagents (enforced by the runtime) */
+  allowedModels: string[]
+  allowedEfforts: Effort[]
+  /** used when the delegating agent does not pick one */
+  defaultModel: string
+  defaultEffort: Effort
+  maxConcurrent: number
+  /** 1 = only the main agent may delegate; 2 = subagents may delegate once more... */
+  maxDepth: number
+  maxStepsPerSubagent: number
+  /** USD per subagent run, estimated (0 = none) */
+  limitPerSubagent: number
+  /** USD across all subagents of one session, estimated (0 = none) */
+  limitSubagentsPerSession: number
+  /** hand background results to the main agent automatically when it is idle */
+  autoContinue: boolean
+}
+
+// ---------------------------------------------------------------- settings / profiles
 
 export interface Settings {
   defaultModel: string
@@ -68,14 +164,15 @@ export interface Settings {
   approvalMode: ApprovalMode
   /** use `fallbacks: "default"` on models that support it */
   refusalFallback: boolean
-  subagentModel: string
-  subagentEffort: Effort
+  subagents: SubagentSettings
   maxStepsPerRun: number
   /** 0 = no limit (USD, estimated) */
   limitPerSession: number
   limitDaily: number
   limitMonthly: number
   lastProjectDir: string | null
+  /** read skills/commands/agents from <project>/.claude/ */
+  loadProjectClaudeDir: boolean
   /** phone access over Tailscale; off until the user turns it on */
   remote: RemoteSettings
 }
@@ -85,12 +182,34 @@ export interface RemoteSettings {
   port: number
 }
 
+export interface ApiProfileView {
+  id: string
+  name: string
+  /** masked identifier, e.g. sk-ant-api…1234 (never the key) */
+  keyHint: string | null
+  createdAt: number
+  /** imported automatically from an older Forge version */
+  imported: boolean
+  /** the encrypted key exists but could not be decrypted on this system */
+  unreadable: boolean
+}
+
+export interface MigrationState {
+  /** an imported legacy key still needs a name (one-time prompt) */
+  needsName: boolean
+  profileId: string | null
+  /** an api-key.bin from an older version exists but could not be decrypted (kept untouched) */
+  legacyUnreadable: boolean
+}
+
 export interface RemoteDevice {
   id: string
   name: string
   createdAt: number
   lastSeen: number | null
   online: boolean
+  /** the phone is long-polling for background notifications right now */
+  notificationsActive: boolean
 }
 
 export interface RemoteStatus {
@@ -118,20 +237,47 @@ export interface MobileBridge {
   host: string
   unpair(): Promise<void>
   onConnection(cb: (online: boolean) => void): () => void
+  /** Android notification permission + background listener state */
+  notifications?: {
+    status(): Promise<{ permission: 'granted' | 'denied' | 'prompt' | 'unavailable'; background: boolean; detail: string }>
+    enable(): Promise<void>
+  }
+  /** a notification tap asked to open this session/question */
+  onOpenTarget?(cb: (target: { sessionId: string; questionId?: string }) => void): () => void
 }
 
 export interface PublicSettings extends Settings {
   hasApiKey: boolean
+  /** masked hint of the default profile's key */
   keyHint: string | null
   encryptionAvailable: boolean
+  profiles: ApiProfileView[]
+  defaultProfileId: string | null
+  migration: MigrationState
+}
+
+export interface UsageBucket {
+  cost: number
+  usage: TokenUsage
+  requests: number
 }
 
 export interface UsageSummary {
-  today: { cost: number; usage: TokenUsage; requests: number }
-  month: { cost: number; usage: TokenUsage; requests: number }
-  allTime: { cost: number; usage: TokenUsage; requests: number }
+  today: UsageBucket
+  month: UsageBucket
+  allTime: UsageBucket
   byModel: { model: string; cost: number; requests: number; usage: TokenUsage }[]
+  byProfile: { profileId: string | null; name: string; cost: number; requests: number }[]
   unpricedRequests: number
+}
+
+/** Ledger totals for one session, split by agent (no double counting). */
+export interface SessionUsage {
+  total: UsageBucket
+  main: UsageBucket
+  subagents: UsageBucket
+  byAgent: Record<string, UsageBucket>
+  byModel: { model: string; cost: number; requests: number }[]
 }
 
 export type RunEndStatus = 'completed' | 'stopped' | 'error' | 'max_tokens' | 'refusal' | 'limit' | 'max_steps'
@@ -144,26 +290,248 @@ export interface ApprovalRequest {
   summary: string
   input: Record<string, unknown>
   diff?: string
+  /** null/undefined: the main agent */
+  agentId?: string | null
+  agentName?: string
+  /** approval category ("edit", "exec", "mcp", "hook", "integrate") */
+  kind?: string
 }
 
 export type ApprovalDecision = 'approve' | 'deny' | 'always'
 
-/** Events streamed from the main process for one session. */
+// ---------------------------------------------------------------- ask_user_question
+
+export interface QuestionOption {
+  label: string
+  description?: string
+}
+
+export interface QuestionItem {
+  id: string
+  header: string
+  question: string
+  description?: string
+  type: 'single' | 'multi' | 'text'
+  options: QuestionOption[]
+  allowOther: boolean
+  required: boolean
+  placeholder?: string
+}
+
+export interface QuestionAnswer {
+  id: string
+  /** chosen option labels (single: at most one) */
+  selected: string[]
+  /** free text for "Other" */
+  other?: string
+  /** free-text answer for type "text" */
+  text?: string
+}
+
+export interface PendingQuestion {
+  id: string
+  sessionId: string
+  toolUseId: string
+  questions: QuestionItem[]
+  createdAt: number
+  status: 'pending' | 'answered' | 'cancelled'
+  answeredBy?: 'desktop' | 'phone'
+  answers?: QuestionAnswer[]
+}
+
+// ---------------------------------------------------------------- MCP
+
+export type McpTransport = 'http' | 'sse' | 'stdio'
+
+export interface McpServerConfig {
+  id: string
+  name: string
+  transport: McpTransport
+  url?: string
+  command?: string
+  args?: string[]
+  cwd?: string
+  /** non-secret environment for stdio servers */
+  env?: Record<string, string>
+  /** master switch */
+  enabled: boolean
+  /** exposed in every project unless a project overrides it */
+  enabledByDefault: boolean
+  /** OAuth 2.1 (authorization code + PKCE) */
+  oauth: boolean
+  oauthScopes?: string
+  /** pre-registered public client id (skips dynamic registration) */
+  oauthClientId?: string
+  /** names of secret headers stored encrypted (e.g. X-Gateway-Token) */
+  headerNames: string[]
+  /** headers a plugin declared with ${VAR} placeholders that still need a value from the user */
+  requiredHeaders?: string[]
+  /** a static bearer token is stored encrypted */
+  hasBearer: boolean
+  /** local stdio servers only run after the user explicitly authorizes the exact command */
+  stdioAuthorized: boolean
+  /** run tools that declare readOnlyHint without asking (otherwise every call follows the approval mode) */
+  trustReadOnlyHints: boolean
+  preset: 'k2-gateway' | null
+  /** declared by an installed plugin */
+  pluginId: string | null
+  createdAt: number
+}
+
+export interface McpServerStatus {
+  state: 'disabled' | 'disconnected' | 'connecting' | 'connected' | 'needs_auth' | 'needs_authorization' | 'error'
+  error: string | null
+  toolCount: number
+  serverInfo: { name: string; version: string } | null
+  protocolVersion: string | null
+  oauth: { signedIn: boolean; expiresAt: number | null; scope: string | null } | null
+  lastConnectedAt: number | null
+}
+
+export interface McpServerView extends McpServerConfig {
+  status: McpServerStatus
+}
+
+export interface McpServerInput {
+  name: string
+  transport: McpTransport
+  url?: string
+  command?: string
+  args?: string[]
+  cwd?: string
+  env?: Record<string, string>
+  oauth: boolean
+  oauthScopes?: string
+  oauthClientId?: string
+  /** header name → value. Values are write-only; an empty value keeps the saved one. */
+  headers?: Record<string, string>
+  removeHeaders?: string[]
+  /** undefined keeps, null removes, string sets */
+  bearerToken?: string | null
+  enabledByDefault: boolean
+  trustReadOnlyHints: boolean
+  preset?: 'k2-gateway' | null
+}
+
+export interface McpToolInfo {
+  /** the name the model sees: mcp__<server>__<tool> */
+  name: string
+  serverId: string
+  originalName: string
+  title: string | null
+  description: string
+  readOnly: boolean
+  destructive: boolean
+}
+
+export interface McpProjectState {
+  projectDir: string
+  /** server id → explicit override (absent: server default) */
+  overrides: Record<string, boolean>
+}
+
+// ---------------------------------------------------------------- plugins
+
+export interface MarketplacePluginEntry {
+  name: string
+  description: string | null
+  version: string | null
+  author: string | null
+  sourceSupported: boolean
+  unsupportedReason: string | null
+  installedId: string | null
+  installedVersion: string | null
+  updateAvailable: boolean
+}
+
+export interface MarketplaceView {
+  id: string
+  name: string
+  /** owner/repo[@ref] or a local folder */
+  source: string
+  sourceType: 'github' | 'local'
+  trusted: boolean
+  description: string | null
+  owner: string | null
+  plugins: MarketplacePluginEntry[]
+  lastFetched: number | null
+  error: string | null
+}
+
+export interface HookSummary {
+  event: string
+  matcher: string | null
+  command: string
+  condition: string | null
+  async: boolean
+  timeout: number | null
+  supported: boolean
+  reason: string | null
+}
+
+export interface PluginComponentSummary {
+  skills: { name: string; description: string }[]
+  commands: { name: string; description: string }[]
+  agents: { name: string; description: string; model: string | null }[]
+  hooks: HookSummary[]
+  mcpServers: string[]
+}
+
+export interface InstalledPluginView {
+  id: string
+  name: string
+  marketplaceId: string
+  marketplaceName: string
+  version: string | null
+  description: string | null
+  enabled: boolean
+  scope: 'user' | 'project'
+  projects: string[]
+  installedAt: number
+  updatedAt: number
+  components: PluginComponentSummary
+  /** the user approved running this plugin's hook commands (for their current content) */
+  hooksApproved: boolean
+  /** components Forge cannot run, with reasons */
+  unsupported: string[]
+}
+
+export interface SlashCommandInfo {
+  /** what to type after "/", e.g. "shared-tools:memory-orchestrate" */
+  name: string
+  description: string | null
+  argumentHint: string | null
+  source: 'plugin' | 'project'
+}
+
+export interface SkillInfo {
+  name: string
+  description: string
+  source: string
+}
+
+// ---------------------------------------------------------------- events
+
+/** Events streamed from the main process for one session. `agentId` marks subagent activity. */
 export type AgentEvent =
   | { type: 'run_start' }
-  | { type: 'stream_start'; model: string; parentToolUseId?: string }
-  | { type: 'block_start'; index: number; blockType: string; name?: string; id?: string; parentToolUseId?: string }
-  | { type: 'text_delta'; index: number; text: string; parentToolUseId?: string }
-  | { type: 'thinking_delta'; index: number; text: string; parentToolUseId?: string }
-  | { type: 'input_delta'; index: number; partial: string; parentToolUseId?: string }
-  | { type: 'stream_end'; parentToolUseId?: string }
-  | { type: 'messages_appended'; messages: ApiMessage[]; usage?: MessageUsageRecord }
-  | { type: 'tool_running'; toolUseId: string; name: string }
-  | { type: 'tool_meta'; toolUseId: string; meta: ToolMeta }
+  | { type: 'stream_start'; model: string; agentId?: string }
+  | { type: 'block_start'; index: number; blockType: string; name?: string; id?: string; agentId?: string }
+  | { type: 'text_delta'; index: number; text: string; agentId?: string }
+  | { type: 'thinking_delta'; index: number; text: string; agentId?: string }
+  | { type: 'input_delta'; index: number; partial: string; agentId?: string }
+  | { type: 'stream_end'; agentId?: string }
+  | { type: 'messages_appended'; messages: ApiMessage[]; usage?: MessageUsageRecord; agentId?: string }
+  | { type: 'tool_running'; toolUseId: string; name: string; agentId?: string }
+  | { type: 'tool_meta'; toolUseId: string; meta: ToolMeta; agentId?: string }
+  /** legacy inline subagent log line (pre-1.1 sessions only) */
   | { type: 'subagent_progress'; parentToolUseId: string; text: string }
+  | { type: 'subagent_update'; agent: SubagentSummary }
   | { type: 'approval'; request: ApprovalRequest }
   | { type: 'approval_resolved'; requestId: string }
-  | { type: 'notice'; level: 'info' | 'warn' | 'error'; message: string }
+  | { type: 'question'; question: PendingQuestion }
+  | { type: 'question_resolved'; question: PendingQuestion }
+  | { type: 'notice'; level: 'info' | 'warn' | 'error'; message: string; agentId?: string }
   | { type: 'run_end'; status: RunEndStatus; error?: string }
 
 export interface GitStatus {
@@ -182,6 +550,18 @@ export interface GitCommit {
   date: string
 }
 
+/** Git view of one subagent: its worktree, or a labelled view of the shared tree. */
+export interface SubagentGitView {
+  strategy: WorkStrategy
+  worktree: WorktreeInfo | null
+  status: GitStatus | null
+  /** worktree agents: everything they changed relative to their base */
+  diff: string
+  log: GitCommit[]
+  /** git commands this agent ran (from its own tool activity) */
+  gitActivity: { tool: string; summary: string; ok: boolean }[]
+}
+
 export interface ApiKeyTestResult {
   ok: boolean
   message: string
@@ -191,20 +571,68 @@ export interface ApiKeyTestResult {
 export interface ForgeApi {
   getSettings(): Promise<PublicSettings>
   updateSettings(patch: Partial<Settings>): Promise<PublicSettings>
+  /** legacy single-key API: saves to the default profile (creating one) */
   setApiKey(key: string): Promise<PublicSettings>
   clearApiKey(): Promise<PublicSettings>
   testApiKey(): Promise<ApiKeyTestResult>
+  // API profiles (desktop only)
+  addProfile(name: string, key: string): Promise<PublicSettings>
+  renameProfile(id: string, name: string): Promise<PublicSettings>
+  replaceProfileKey(id: string, key: string): Promise<PublicSettings>
+  deleteProfile(id: string): Promise<PublicSettings>
+  setDefaultProfile(id: string): Promise<PublicSettings>
+  testProfile(id: string): Promise<ApiKeyTestResult>
+  /** finish the one-time naming of an imported key (null: keep "Imported API Key") */
+  completeMigration(name: string | null): Promise<PublicSettings>
   listSessions(): Promise<SessionSummary[]>
   getSession(id: string): Promise<Session | null>
-  createSession(opts?: { projectDir?: string | null }): Promise<Session>
+  createSession(opts?: { projectDir?: string | null; profileId?: string | null }): Promise<Session>
   renameSession(id: string, title: string): Promise<void>
   deleteSession(id: string): Promise<void>
-  updateSession(id: string, patch: Partial<Pick<Session, 'model' | 'effort' | 'projectDir'>>): Promise<Session | null>
+  updateSession(id: string, patch: Partial<Pick<Session, 'model' | 'effort' | 'projectDir' | 'profileId'>>): Promise<Session | null>
   send(sessionId: string, text: string): Promise<void>
   continueRun(sessionId: string): Promise<void>
   stop(sessionId: string): Promise<void>
   isRunning(sessionId: string): Promise<boolean>
   respondApproval(requestId: string, decision: ApprovalDecision): Promise<void>
+  // subagents
+  listSubagents(sessionId: string): Promise<SubagentSummary[]>
+  getSubagent(agentId: string): Promise<SubagentRecord | null>
+  cancelSubagent(agentId: string): Promise<void>
+  retrySubagent(agentId: string): Promise<SubagentSummary>
+  discardSubagentWorktree(agentId: string): Promise<SubagentSummary>
+  subagentGit(agentId: string): Promise<SubagentGitView>
+  sessionUsage(sessionId: string): Promise<SessionUsage>
+  // ask_user_question
+  pendingQuestions(): Promise<PendingQuestion[]>
+  answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<PendingQuestion>
+  cancelQuestion(questionId: string): Promise<PendingQuestion>
+  // MCP (desktop only)
+  mcpList(projectDir?: string | null): Promise<{ servers: McpServerView[]; project: McpProjectState | null }>
+  mcpSave(input: McpServerInput, id?: string): Promise<McpServerView>
+  mcpRemove(id: string): Promise<void>
+  mcpSetEnabled(id: string, enabled: boolean): Promise<McpServerView>
+  mcpAuthorizeStdio(id: string, authorized: boolean): Promise<McpServerView>
+  mcpTest(id: string): Promise<McpServerView>
+  mcpSignIn(id: string): Promise<McpServerView>
+  mcpSignOut(id: string): Promise<McpServerView>
+  mcpTools(id: string): Promise<McpToolInfo[]>
+  mcpSetProjectServer(projectDir: string, id: string, enabled: boolean | null): Promise<McpProjectState>
+  // plugins (desktop only, except listCommands)
+  marketplaces(): Promise<MarketplaceView[]>
+  addMarketplace(source: string): Promise<MarketplaceView>
+  refreshMarketplace(id: string): Promise<MarketplaceView>
+  removeMarketplace(id: string): Promise<void>
+  trustMarketplace(id: string, trusted: boolean): Promise<MarketplaceView>
+  installedPlugins(): Promise<InstalledPluginView[]>
+  installPlugin(marketplaceId: string, name: string): Promise<InstalledPluginView>
+  uninstallPlugin(id: string): Promise<void>
+  updatePlugin(id: string): Promise<InstalledPluginView>
+  setPluginEnabled(id: string, enabled: boolean): Promise<InstalledPluginView>
+  setPluginScope(id: string, scope: 'user' | 'project', projects: string[]): Promise<InstalledPluginView>
+  approvePluginHooks(id: string, approved: boolean): Promise<InstalledPluginView>
+  listCommands(projectDir: string | null): Promise<SlashCommandInfo[]>
+  listSkills(projectDir: string | null): Promise<SkillInfo[]>
   pickDirectory(): Promise<string | null>
   gitStatus(dir: string): Promise<GitStatus>
   gitDiff(dir: string, file?: string, staged?: boolean): Promise<string>
@@ -221,6 +649,8 @@ export interface ForgeApi {
   onAgentEvent(cb: (sessionId: string, ev: AgentEvent) => void): () => void
   /** a session was created, renamed or deleted (possibly from another device) */
   onSessionsChanged(cb: () => void): () => void
+  /** MCP server status / plugin installation changed */
+  onConfigChanged(cb: (what: 'mcp' | 'plugins' | 'settings') => void): () => void
   platform: string
   mobile?: MobileBridge
 }
