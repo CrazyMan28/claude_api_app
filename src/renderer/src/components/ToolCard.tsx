@@ -77,6 +77,11 @@ export const ToolCard = memo(function ToolCard({ name, input, partialInput, resu
             <span className="diff-stat-add">+{stats.add}</span> <span className="diff-stat-del">−{stats.del}</span>
           </span>
         )}
+        {meta?.jobId && (
+          <span className="tool-name" title="Background job id (see the Jobs tab in the side panel)">
+            {meta.jobId}
+          </span>
+        )}
         {meta?.durationMs !== undefined && meta.durationMs > 900 && (
           <span className="tool-name" title="duration">
             <Clock size={11} style={{ verticalAlign: -1 }} /> {(meta.durationMs / 1000).toFixed(1)}s

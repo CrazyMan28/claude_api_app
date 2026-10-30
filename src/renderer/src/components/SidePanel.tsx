@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { BarChart3, Bot, ExternalLink, FileDiff, GitBranch, Info, RefreshCw } from 'lucide-react'
-import type { ApiMessage, GitCommit, GitStatus, PublicSettings, Session, SessionUsage, SubagentGitView, SubagentRecord, SubagentSummary, ToolMeta, UsageSummary } from '@shared/types'
+import { BarChart3, Bot, ExternalLink, FileDiff, GitBranch, Info, RefreshCw, SquareTerminal } from 'lucide-react'
+import type { ApiMessage, GitCommit, GitStatus, JobSummary, PublicSettings, Session, SessionUsage, SubagentGitView, SubagentRecord, SubagentSummary, ToolMeta, UsageSummary } from '@shared/types'
 import { addUsage, modelLabel, ZERO_USAGE } from '@shared/models'
 import { DiffView } from './DiffView'
 import { SubagentStatusBadge } from './SubagentStatus'
+import { JobsTab } from './JobsTab'
 import { diffStats, fmtCost, fmtDuration, fmtTokens, isActive, subagentTree, totalIn } from '../lib'
 
-export type PanelTab = 'changes' | 'git' | 'usage' | 'subagents'
+export type PanelTab = 'changes' | 'git' | 'usage' | 'subagents' | 'jobs'
 
 interface Props {
   session: Session | null
@@ -14,6 +15,8 @@ interface Props {
   running: boolean
   refreshKey: number
   subagents: SubagentSummary[]
+  /** background command jobs of the session (main agent and subagents) */
+  jobs: JobSummary[]
   /** the subagent shown in the main view (null: the main agent) */
   view: SubagentRecord | null
   onOpenAgent(id: string): void
@@ -38,9 +41,10 @@ function editsOf(messages: ApiMessage[], toolMeta: Record<string, ToolMeta>): { 
   return [...byPath.values()]
 }
 
-export function SidePanel({ session, settings, running, refreshKey, subagents, view, onOpenAgent, tab, onTab }: Props) {
+export function SidePanel({ session, settings, running, refreshKey, subagents, jobs, view, onOpenAgent, tab, onTab }: Props) {
   const changes = useMemo(() => (view ? editsOf(view.messages, view.toolMeta) : session ? editsOf(session.messages, session.toolMeta) : []), [session, view])
   const active = subagents.filter(isActive).length
+  const runningJobs = jobs.filter((j) => j.status === 'running').length
 
   return (
     <aside className="side-panel">
@@ -57,6 +61,9 @@ export function SidePanel({ session, settings, running, refreshKey, subagents, v
         <button className={`tab ${tab === 'subagents' ? 'on' : ''}`} onClick={() => onTab('subagents')}>
           <Bot size={14} /> Subagents {subagents.length > 0 && <span className={`count ${active ? 'live' : ''}`}>{active || subagents.length}</span>}
         </button>
+        <button className={`tab ${tab === 'jobs' ? 'on' : ''}`} onClick={() => onTab('jobs')} data-testid="jobs-tab">
+          <SquareTerminal size={14} /> Jobs {jobs.length > 0 && <span className={`count ${runningJobs ? 'live' : ''}`}>{runningJobs || jobs.length}</span>}
+        </button>
       </div>
       {view && tab !== 'subagents' && (
         <div className="panel-scope">
@@ -68,6 +75,7 @@ export function SidePanel({ session, settings, running, refreshKey, subagents, v
         {tab === 'git' && (view ? <SubagentGitTab agent={view} refreshKey={refreshKey} sharedDir={session?.projectDir ?? null} running={running} /> : <GitTab dir={session?.projectDir ?? null} running={running} refreshKey={refreshKey} />)}
         {tab === 'usage' && (view ? <AgentUsageTab agent={view} session={session} settings={settings} refreshKey={refreshKey} /> : <UsageTab session={session} settings={settings} refreshKey={refreshKey} />)}
         {tab === 'subagents' && <SubagentsTab subagents={subagents} selected={view?.id ?? null} onOpenAgent={onOpenAgent} />}
+        {tab === 'jobs' && <JobsTab jobs={jobs} view={view} settings={settings} />}
       </div>
     </aside>
   )

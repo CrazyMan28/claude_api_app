@@ -4,9 +4,9 @@ import type { TokenUsage } from '@shared/models'
 /** Strip Electron's "Error invoking remote method" prefix. */
 export const cleanErr = (e: unknown): string => String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 
-/** A system-generated user turn (background subagent report, hook context). */
+/** A system-generated user turn (background subagent report, finished command job, hook context). */
 export function isNotificationText(t: string): boolean {
-  return t.startsWith('<subagent-result') || t.startsWith('<forge-notification>')
+  return t.startsWith('<subagent-result') || t.startsWith('<forge-notification>') || t.startsWith('<background-job')
 }
 
 /** "/plugin:cmd args" for an expanded slash command, or null. */
@@ -15,9 +15,14 @@ export function commandDisplay(t: string): string | null {
   return m ? `${m[1]}${m[2] ? ` ${m[2]}` : ''}` : null
 }
 
-export function parseNotification(t: string): { title: string; body: string; agentId: string | null; status: string | null } {
+export function parseNotification(t: string): { title: string; body: string; agentId: string | null; status: string | null; jobId?: string } {
   const m = /^<subagent-result agent_id="([^"]*)" status="([^"]*)" description="([^"]*)">\n([\s\S]*?)\n?<\/subagent-result>$/.exec(t.trim())
   if (m) return { title: `Background subagent "${m[3]}" ${m[2]}`, body: m[4]!, agentId: m[1]!, status: m[2]! }
+  const j = /^<background-job job_id="([^"]*)" status="([^"]*)">\n([\s\S]*?)\n?<\/background-job>$/.exec(t.trim())
+  if (j) {
+    const [headline, ...rest] = j[3]!.split('\n')
+    return { title: headline || `Background job ${j[1]} ${j[2]}`, body: rest.join('\n'), agentId: null, status: j[2]!, jobId: j[1]! }
+  }
   return { title: 'Forge', body: t.replace(/^<forge-notification>\n?|\n?<\/forge-notification>$/g, ''), agentId: null, status: null }
 }
 

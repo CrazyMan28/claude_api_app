@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ChevronDown, CircleDollarSign, FolderOpen, KeyRound, Menu, PanelRight, PanelRightClose, ShieldCheck, WifiOff, X } from 'lucide-react'
-import type { AgentEvent, ApprovalDecision, ApprovalRequest, PendingQuestion, PublicSettings, Session, SessionSummary, SlashCommandInfo, SubagentRecord, SubagentSummary } from '@shared/types'
+import type { AgentEvent, ApprovalDecision, ApprovalRequest, JobSummary, PendingQuestion, PublicSettings, Session, SessionSummary, SlashCommandInfo, SubagentRecord, SubagentSummary } from '@shared/types'
 import { EFFORTS, findModel, type Effort } from '@shared/models'
 import { Sidebar } from './components/Sidebar'
 import { Chat, type LiveState } from './components/Chat'
@@ -42,6 +42,7 @@ export function App() {
   const [availableModels, setAvailableModels] = useState<string[] | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
   const [subagents, setSubagents] = useState<SubagentSummary[]>([])
+  const [jobs, setJobs] = useState<JobSummary[]>([])
   const [viewId, setViewId] = useState<string | null>(null)
   const [viewRec, setViewRec] = useState<SubagentRecord | null>(null)
   const [commands, setCommands] = useState<SlashCommandInfo[]>([])
@@ -85,6 +86,15 @@ export function App() {
     }
   }, [])
 
+  const loadJobs = useCallback(async (sessionId: string) => {
+    try {
+      const list = await window.forge.listJobs(sessionId)
+      if (currentIdRef.current === sessionId) setJobs(list)
+    } catch {
+      /* older PC build without background jobs */
+    }
+  }, [])
+
   const openSession = useCallback(
     async (id: string) => {
       const s = await window.forge.getSession(id)
@@ -96,11 +106,15 @@ export function App() {
       setViewId(null)
       setViewRec(null)
       setSubagents([])
+      setJobs([])
       scrollPos.current = {}
       stickRef.current = true
-      if (s) void loadSubagents(s.id)
+      if (s) {
+        void loadSubagents(s.id)
+        void loadJobs(s.id)
+      }
     },
-    [loadSubagents]
+    [loadSubagents, loadJobs]
   )
 
   const openAgent = useCallback(async (agentId: string) => {
@@ -319,6 +333,17 @@ export function App() {
           }
           break
         }
+        case 'job_update': {
+          const j = ev.job
+          setJobs((list) => {
+            const i = list.findIndex((x) => x.id === j.id)
+            if (i === -1) return [...list, j]
+            const next = list.slice()
+            next[i] = j
+            return next
+          })
+          break
+        }
         case 'subagent_progress':
           setProgress((p) => ({ ...p, [ev.parentToolUseId]: [...(p[ev.parentToolUseId] ?? []), ev.text].slice(-200) }))
           break
@@ -375,6 +400,7 @@ export function App() {
       setLives({})
       setNotices([])
       setSubagents([])
+      setJobs([])
       setViewId(null)
       setViewRec(null)
     } catch (e) {
@@ -678,6 +704,7 @@ export function App() {
                 running={running}
                 refreshKey={refreshKey}
                 subagents={subagents}
+                jobs={jobs}
                 view={viewRec}
                 tab={panelTab}
                 onTab={setPanelTab}
@@ -690,7 +717,7 @@ export function App() {
           )}
           {showPanel && !mobile && (
             <motion.div key="panel" initial={{ width: 0, opacity: 0 }} animate={{ width: 'auto', opacity: 1 }} exit={{ width: 0, opacity: 0 }} transition={{ duration: 0.22 }} style={{ display: 'flex', minHeight: 0, overflow: 'hidden' }}>
-              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} subagents={subagents} view={viewRec} tab={panelTab} onTab={setPanelTab} onOpenAgent={(id) => void openAgent(id)} />
+              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} subagents={subagents} jobs={jobs} view={viewRec} tab={panelTab} onTab={setPanelTab} onOpenAgent={(id) => void openAgent(id)} />
             </motion.div>
           )}
         </AnimatePresence>

@@ -1,16 +1,17 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { motion } from 'framer-motion'
-import { Bell, Bot, KeyRound, LogOut, Monitor, Package, Plug, Settings2, Smartphone, Wifi, WifiOff, X } from 'lucide-react'
-import type { ApprovalMode, MobileBridge, PublicSettings, Settings, SubagentSettings } from '@shared/types'
+import { Bell, Bot, KeyRound, LogOut, Monitor, Package, Plug, Settings2, Smartphone, SquareTerminal, Wifi, WifiOff, X } from 'lucide-react'
+import type { ApprovalMode, JobSettings, MobileBridge, PublicSettings, Settings, SubagentSettings } from '@shared/types'
 import { EFFORTS, MODELS, findModel, type Effort } from '@shared/models'
 import { RemoteSection } from './RemoteSection'
 import { ProfilesSection } from './settings/ProfilesSection'
 import { SubagentSection } from './settings/SubagentSection'
+import { CommandsSection } from './settings/CommandsSection'
 import { McpSection } from './settings/McpSection'
 import { PluginsSection } from './settings/PluginsSection'
 import { cleanErr } from '../lib'
 
-export type SettingsTab = 'general' | 'profiles' | 'subagents' | 'mcp' | 'plugins' | 'phone'
+export type SettingsTab = 'general' | 'profiles' | 'subagents' | 'commands' | 'mcp' | 'plugins' | 'phone'
 
 interface Props {
   settings: PublicSettings
@@ -54,6 +55,7 @@ const TABS: { id: SettingsTab; label: string; icon: ReactNode }[] = [
   { id: 'general', label: 'General', icon: <Settings2 size={14} /> },
   { id: 'profiles', label: 'API profiles', icon: <KeyRound size={14} /> },
   { id: 'subagents', label: 'Subagents', icon: <Bot size={14} /> },
+  { id: 'commands', label: 'Commands', icon: <SquareTerminal size={14} /> },
   { id: 'mcp', label: 'MCP servers', icon: <Plug size={14} /> },
   { id: 'plugins', label: 'Plugins', icon: <Package size={14} /> },
   { id: 'phone', label: 'Phone', icon: <Smartphone size={14} /> }
@@ -79,6 +81,7 @@ export function SettingsModal({ settings, availableModels, projectDir, initialTa
     }
   }
   const updateSub = (patch: Partial<SubagentSettings>): Promise<void> => update({ subagents: { ...settings.subagents, ...patch } })
+  const updateJobs = (patch: Partial<JobSettings>): Promise<void> => update({ jobs: { ...settings.jobs, ...patch } })
 
   const num = (v: string): number => {
     const n = Number(v)
@@ -189,6 +192,7 @@ export function SettingsModal({ settings, availableModels, projectDir, initialTa
                 </>
               )}
               {tab === 'subagents' && <SubagentSection settings={settings} availableModels={availableModels} update={updateSub} />}
+              {tab === 'commands' && <CommandsSection settings={settings} update={updateJobs} />}
               {tab === 'mcp' && <McpSection projectDir={projectDir} />}
               {tab === 'plugins' && <PluginsSection />}
               {tab === 'phone' && <RemoteSection settings={settings} onChange={onChange} />}

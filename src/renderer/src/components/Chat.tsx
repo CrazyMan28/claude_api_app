@@ -61,7 +61,7 @@ function NotificationCard({ text, onOpenAgent }: { text: string; onOpenAgent?(id
   return (
     <motion.div className={`sys-note ${n.status === 'completed' ? 'ok' : n.status ? 'warn' : ''}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
       <div className="sys-note-head" onClick={() => setOpen(!open)}>
-        {n.agentId ? <Bot size={14} /> : <Bell size={14} />}
+        {n.agentId ? <Bot size={14} /> : n.jobId ? <TerminalSquare size={14} /> : <Bell size={14} />}
         <span className="grow">{n.title}</span>
         {n.agentId && onOpenAgent && (
           <button
