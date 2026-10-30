@@ -9,6 +9,7 @@ import { SessionStore } from './store/sessions'
 import { Ledger } from './store/ledger'
 import { SubagentStore } from './store/subagents'
 import { Agent, describeApiError, sdkStreamer } from './agent/agent'
+import { redactSecrets } from './agent/exec'
 import { gitDiff, gitLog, gitStatus } from './agent/git'
 import { McpStore } from './mcp/store'
 import { McpManager } from './mcp/manager'
@@ -103,6 +104,11 @@ function emit(sessionId: string, ev: AgentEvent): void {
   if (ev.type === 'approval_resolved' && notifiedApprovals.delete(ev.requestId)) remote?.notify({ kind: 'approval_resolved', sessionId, refId: ev.requestId, title: 'Forge', body: 'Approval handled' })
 }
 
+/** Every live credential (API keys, MCP tokens / headers / env), for redaction. Main process only. */
+function liveSecrets(): string[] {
+  return [...settings.profiles.list().map((p) => settings.getApiKey(p.id) ?? ''), ...mcpStore.allSecretValues()].filter((s) => s.length >= 8)
+}
+
 /** approval requests that were pushed to phones (so their notification is withdrawn when handled) */
 const notifiedApprovals = new Set<string>()
 
@@ -116,7 +122,9 @@ function onApproval(sessionId: string, req: ApprovalRequest): void {
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) return
   notifiedApprovals.add(req.requestId)
   const who = req.agentName ? ` (${req.agentName})` : ''
-  remote.notify({ kind: 'approval', sessionId, refId: req.requestId, title: 'Forge — Approval needed', body: `${req.summary}${who}` })
+  // the summary can be a full command line: never put credentials on a lock screen
+  const summary = redactSecrets(req.summary, liveSecrets()).replace(/\s+/g, ' ').slice(0, 200)
+  remote.notify({ kind: 'approval', sessionId, refId: req.requestId, title: 'Forge — Approval needed', body: `${summary}${who}` })
 }
 
 /** Tell every client (this window and paired phones) to reload the session list. */
@@ -134,7 +142,8 @@ function configChanged(what: 'mcp' | 'plugins' | 'settings'): void {
 function onQuestion(q: PendingQuestion): void {
   if (!remote || !settings.get().remote.enabled) return
   const n = q.questions.length
-  const r = remote.notify({ kind: 'question', sessionId: q.sessionId, refId: q.id, title: 'Forge — Input required', body: `Claude has ${n === 1 ? 'a question' : `${n} questions`}${n === 1 ? `: ${q.questions[0]!.question}` : ' about your task.'}` })
+  const body = `Claude has ${n === 1 ? 'a question' : `${n} questions`}${n === 1 ? `: ${q.questions[0]!.question}` : ' about your task.'}`
+  const r = remote.notify({ kind: 'question', sessionId: q.sessionId, refId: q.id, title: 'Forge — Input required', body: redactSecrets(body, liveSecrets()) })
   if (devices.list().length > 0 && r.listening === 0 && r.online === 0) {
     emit(q.sessionId, { type: 'notice', level: 'info', message: 'Your paired phone is not connected right now, so it will only see this question when Forge opens on the phone (or its background notifications reconnect).' })
   }
@@ -299,9 +308,7 @@ function buildHandlers(): Handlers {
   handle('sessions:create', z.tuple([z.object({ projectDir: dir.nullable().optional(), profileId: uuid.nullable().optional() }).strict().optional()]), (opts) => newSession(opts?.projectDir, opts?.profileId))
   handle('sessions:rename', z.tuple([id, str(500)]), (sid, title) => sessions.rename(sid, title))
   handle('sessions:delete', z.tuple([id]), async (sid) => {
-    agent.stop(sid)
-    await agent.subagents.deleteSession(sid)
-    await agent.jobs.deleteSession(sid)
+    await agent.deleteSession(sid)
     await sessions.delete(sid)
   })
   handle(
@@ -504,7 +511,7 @@ app.whenReady().then(async () => {
     worktreeRoot: join(dataDir(), 'worktrees'),
     jobsDir: join(dataDir(), 'jobs'),
     // redacted from command output before it is stored, shown or sent to the model
-    secrets: () => [...settings.profiles.list().map((p) => settings.getApiKey(p.id) ?? ''), ...mcpStore.allSecretValues()].filter((s) => s.length >= 8),
+    secrets: liveSecrets,
     mcp,
     plugins,
     profileModels: (pid) => modelsForProfile(pid),
@@ -539,6 +546,12 @@ app.whenReady().then(async () => {
   for (const q of agent.pendingQuestions()) onQuestion(q)
   registerIpc(handlers)
   createWindow()
+  // startup notices (e.g. subagent results from before the restart) once the UI can show them
+  mainWindow?.webContents.once('did-finish-load', () => {
+    setTimeout(() => {
+      for (const n of agent.takeStartupNotices()) emit(n.sessionId, n.ev)
+    }, 1500)
+  })
   // connect enabled MCP servers in the background (never opens a browser)
   for (const s of mcpStore.list()) if (s.enabled && !(s.transport === 'stdio' && !s.stdioAuthorized)) void mcp.connect(s.id).catch(() => undefined)
   app.on('activate', () => {

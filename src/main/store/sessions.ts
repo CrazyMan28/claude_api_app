@@ -20,6 +20,8 @@ export class SessionStore {
   private cache = new Map<string, Session>()
   // Serialize writes per session so overlapping saves can't reorder.
   private writeChains = new Map<string, Promise<void>>()
+  /** ids deleted in this app session (ids are random UUIDs, never reused) */
+  private deleted = new Set<string>()
 
   constructor(dataDir: string) {
     this.dir = join(dataDir, 'sessions')
@@ -68,6 +70,8 @@ export class SessionStore {
   }
 
   async save(s: Session): Promise<void> {
+    // a run that was still unwinding when its session was deleted must not recreate the file
+    if (this.deleted.has(s.id)) return
     s.updatedAt = Date.now()
     this.cache.set(s.id, s)
     const data = JSON.stringify(s)
@@ -85,6 +89,7 @@ export class SessionStore {
   }
 
   async delete(id: string): Promise<void> {
+    this.deleted.add(id)
     await this.writeChains.get(id)?.catch(() => undefined)
     this.cache.delete(id)
     this.writeChains.delete(id)

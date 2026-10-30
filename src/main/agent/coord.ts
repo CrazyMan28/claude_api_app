@@ -120,25 +120,50 @@ export class WriteCoordinator {
   private fileLocks = new Map<string, Promise<void>>()
   /** commands/edits currently running per project, by holder key */
   private activeWrites = new Map<string, Map<string, number>>()
+  /** display labels of writers (for "blocked by …" messages) */
+  private labels = new Map<string, string>()
 
   holder(projectDir: string): LeaseHolder | null {
     return this.exclusive.get(norm(projectDir)) ?? null
   }
 
-  /** Wait for the exclusive lease (no other holder, no other agent mid-write), then hold it. */
-  async acquireExclusive(projectDir: string, holder: LeaseHolder, signal?: AbortSignal): Promise<() => void> {
+  /** Who currently prevents `holder` from taking the exclusive lease (labels). */
+  blockers(projectDir: string, holder: LeaseHolder): string[] {
     const key = norm(projectDir)
+    const out: string[] = []
+    const cur = this.exclusive.get(key)
+    if (cur && cur.key !== holder.key) out.push(`${cur.label} (exclusive writer)`)
+    for (const [k, n] of this.activeWrites.get(key)?.entries() ?? []) {
+      if (k !== holder.key && n > 0) out.push(`${this.labels.get(k) ?? k} (${n} running edit/command${n === 1 ? '' : 's'}, background jobs included)`)
+    }
+    return out
+  }
+
+  /**
+   * Wait for the exclusive lease (no other holder, no other agent mid-write), then hold it.
+   * `onBlocked` hears who is in the way; after `maxWaitMs` it gives up with an explanation
+   * instead of waiting forever (e.g. behind another agent's long-running background job).
+   */
+  async acquireExclusive(projectDir: string, holder: LeaseHolder, signal?: AbortSignal, opts: { onBlocked?(blockers: string[]): void; maxWaitMs?: number } = {}): Promise<() => void> {
+    const key = norm(projectDir)
+    const deadline = opts.maxWaitMs ? Date.now() + opts.maxWaitMs : null
     for (;;) {
       if (signal?.aborted) throw abortError()
-      const cur = this.exclusive.get(key)
-      const others = [...(this.activeWrites.get(key)?.entries() ?? [])].some(([k, n]) => k !== holder.key && n > 0)
-      if (!cur && !others) break
+      const blocking = this.blockers(projectDir, holder)
+      if (!blocking.length) break
+      opts.onBlocked?.(blocking)
+      if (deadline !== null && Date.now() >= deadline) {
+        throw new Error(`Could not get exclusive write access to ${projectDir} within ${Math.round(opts.maxWaitMs! / 60_000)} min: ${blocking.join('; ')} still writing there. Stop what is blocking (for example a background job with command_kill), or use the worktree strategy.`)
+      }
       await new Promise<void>((res) => {
         const list = this.waiters.get(key) ?? []
+        let timer: NodeJS.Timeout | undefined
         const wake = (): void => {
+          clearTimeout(timer)
           signal?.removeEventListener('abort', wake)
           res()
         }
+        if (deadline !== null) timer = setTimeout(wake, Math.max(0, deadline - Date.now()))
         list.push(wake)
         this.waiters.set(key, list)
         signal?.addEventListener('abort', wake, { once: true })
@@ -175,6 +200,7 @@ export class WriteCoordinator {
     }
     const per = this.activeWrites.get(key) ?? new Map<string, number>()
     per.set(writer.key, (per.get(writer.key) ?? 0) + 1)
+    this.labels.set(writer.key, writer.label)
     this.activeWrites.set(key, per)
     let released = false
     return {

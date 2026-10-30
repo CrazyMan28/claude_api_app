@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older: never back up the phone's pairing (its device token belongs to this phone only). -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="forge_notify.xml" />
+    <exclude domain="sharedpref" path="CapacitorStorage.xml" />
+</full-backup-content>

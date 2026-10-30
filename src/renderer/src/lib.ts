@@ -1,5 +1,25 @@
-import type { ApiBlock, ApiMessage, SubagentStatus, SubagentSummary } from '@shared/types'
+import type { ApiBlock, ApiMessage, MessageUsageRecord, SubagentStatus, SubagentSummary } from '@shared/types'
 import type { TokenUsage } from '@shared/models'
+
+/**
+ * Apply a messages_appended event to a local copy of a history. `startIndex` is where the new
+ * messages begin in the full history: messages a freshly fetched snapshot already contains are
+ * not added twice. Returns null when messages were missed (the caller reloads).
+ */
+export function mergeAppended(current: ApiMessage[], added: ApiMessage[], startIndex?: number): ApiMessage[] | null {
+  if (startIndex === undefined || startIndex === current.length) return [...current, ...added]
+  if (startIndex < current.length) {
+    if (startIndex + added.length <= current.length) return current // already there
+    return [...current, ...added.slice(current.length - startIndex)]
+  }
+  return null
+}
+
+/** Add a per-request usage record once (keyed by the message index it belongs to). */
+export function addUsageRecord(list: MessageUsageRecord[], u: MessageUsageRecord | undefined): MessageUsageRecord[] {
+  if (!u || list.some((x) => x.index === u.index)) return list
+  return [...list, u]
+}
 
 /** Strip Electron's "Error invoking remote method" prefix. */
 export const cleanErr = (e: unknown): string => String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')

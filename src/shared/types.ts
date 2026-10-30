@@ -415,8 +415,10 @@ export interface McpServerConfig {
   command?: string
   args?: string[]
   cwd?: string
-  /** non-secret environment for stdio servers */
+  /** legacy (≤ this version's first build): plaintext stdio env; migrated into the encrypted store on load, never sent to the renderer */
   env?: Record<string, string>
+  /** names of the stdio server's environment variables (values are stored encrypted) */
+  envNames?: string[]
   /** master switch */
   enabled: boolean
   /** exposed in every project unless a project overrides it */
@@ -439,6 +441,8 @@ export interface McpServerConfig {
   preset: 'k2-gateway' | null
   /** declared by an installed plugin */
   pluginId: string | null
+  /** plugin servers: hash of the declaration this config was reviewed against (changes reset it) */
+  declHash?: string
   createdAt: number
 }
 
@@ -585,7 +589,7 @@ export type AgentEvent =
   | { type: 'thinking_delta'; index: number; text: string; agentId?: string }
   | { type: 'input_delta'; index: number; partial: string; agentId?: string }
   | { type: 'stream_end'; agentId?: string }
-  | { type: 'messages_appended'; messages: ApiMessage[]; usage?: MessageUsageRecord; agentId?: string }
+  | { type: 'messages_appended'; messages: ApiMessage[]; usage?: MessageUsageRecord; agentId?: string; /** index of the first appended message in the full history (lets clients skip what a snapshot already had) */ startIndex?: number }
   | { type: 'tool_running'; toolUseId: string; name: string; agentId?: string }
   | { type: 'tool_meta'; toolUseId: string; meta: ToolMeta; agentId?: string }
   /** legacy inline subagent log line (pre-1.1 sessions only) */

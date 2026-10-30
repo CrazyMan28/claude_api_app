@@ -1,6 +1,6 @@
 import { join, isAbsolute } from 'node:path'
 import { promises as fs } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { McpServerConfig, McpServerInput } from '@shared/types'
 import type { SecretCipher } from '../store/profiles'
 import { readJson, writeFileAtomic } from '../store/fsutil'
@@ -19,6 +19,8 @@ export interface ServerSecrets {
   headers?: Record<string, string>
   bearer?: string
   oauth?: OAuthSecretState
+  /** stdio servers: environment variable values (often tokens) */
+  env?: Record<string, string>
 }
 
 interface McpFile {
@@ -31,6 +33,9 @@ interface McpFile {
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/
 const RESERVED_HEADERS = new Set(['host', 'content-length', 'content-type', 'accept', 'authorization', 'mcp-session-id', 'mcp-protocol-version', 'connection', 'transfer-encoding', 'cookie'])
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,100}$/
+
+/** env values that look like credentials (redacted from output; plain words like "production" are not) */
+const tokenLike = (v: string): boolean => !/\s/.test(v) && (v.length >= 20 || (v.length >= 8 && /\d/.test(v) && /[A-Za-z]/.test(v)))
 
 /** http only for loopback (local test servers); everything else must be https. */
 export function validateServerUrl(raw: string): string {
@@ -86,6 +91,24 @@ export class McpStore {
       this.secrets = {}
       this.secretsUnreadable = (err as NodeJS.ErrnoException).code !== 'ENOENT'
     }
+    // Earlier builds kept stdio environment values in plaintext: move them into the encrypted store.
+    const legacy = this.file.servers.filter((s) => s.env && Object.keys(s.env).length)
+    if (legacy.length && !this.secretsUnreadable && this.cipher.isAvailable()) {
+      for (const s of legacy) {
+        const sec = (this.secrets[s.id] ??= {})
+        sec.env = { ...s.env, ...(sec.env ?? {}) }
+        s.envNames = Object.keys(sec.env)
+        delete s.env
+      }
+      await this.saveSecrets() // secrets first: a crash in between never loses a value
+      await this.saveFile()
+    }
+  }
+
+  /** Full environment of a stdio server (decrypted; main process only). */
+  envOf(id: string): Record<string, string> {
+    const s = this.get(id)
+    return { ...(s?.env ?? {}), ...(this.secrets[id]?.env ?? {}) }
   }
 
   get unreadable(): boolean {
@@ -103,8 +126,12 @@ export class McpStore {
     await this.secretChain
   }
 
+  /** Configs without any secret values (safe for the renderer and phones). */
   list(): McpServerConfig[] {
-    return this.file.servers.map((s) => ({ ...s }))
+    return this.file.servers.map((s) => {
+      const { env, ...rest } = s
+      return { ...rest, ...(env ? { envNames: [...new Set([...(s.envNames ?? []), ...Object.keys(env)])] } : {}) }
+    })
   }
 
   get(id: string): McpServerConfig | undefined {
@@ -123,7 +150,9 @@ export class McpStore {
       if (s.bearer) out.push(s.bearer)
       if (s.oauth?.tokens?.access_token) out.push(s.oauth.tokens.access_token)
       if (s.oauth?.tokens?.refresh_token) out.push(s.oauth.tokens.refresh_token)
+      for (const v of Object.values(s.env ?? {})) if (tokenLike(v)) out.push(v)
     }
+    for (const s of this.file.servers) for (const v of Object.values(s.env ?? {})) if (tokenLike(v)) out.push(v)
     return out.filter((v) => v && v.length >= 6)
   }
 
@@ -154,25 +183,31 @@ export class McpStore {
       trustReadOnlyHints: !!input.trustReadOnlyHints,
       preset: input.preset === 'k2-gateway' ? 'k2-gateway' : null,
       pluginId: existing?.pluginId ?? null,
+      ...(existing?.declHash ? { declHash: existing.declHash } : {}),
       createdAt: existing?.createdAt ?? Date.now()
     }
+    let stdioEnv: Record<string, string> = {}
     if (transport === 'stdio') {
       const command = String(input.command ?? '').trim()
       if (!command || command.length > 1000) throw new Error('Enter the command that starts the server.')
       const args = (input.args ?? []).map(String)
       if (args.length > 64 || args.some((a) => a.length > 4000)) throw new Error('Too many or too long arguments.')
+      // Values are write-only: an empty value keeps the saved one; names left out are removed.
+      const saved = existing ? this.envOf(existing.id) : {}
       const env: Record<string, string> = {}
       for (const [k, v] of Object.entries(input.env ?? {})) {
         if (!ENV_KEY.test(k) || /^ANTHROPIC_/i.test(k)) throw new Error(`Invalid environment variable name: ${k}`)
-        env[k] = String(v).slice(0, 8000)
+        const val = String(v).slice(0, 8000)
+        env[k] = val === '' && k in saved ? saved[k]! : val
       }
       if (input.cwd && !isAbsolute(input.cwd)) throw new Error('The working directory must be an absolute path.')
       cfg.command = command
       cfg.args = args
-      cfg.env = env
+      cfg.envNames = Object.keys(env)
+      stdioEnv = env
       if (input.cwd) cfg.cwd = input.cwd
       // Changing what runs revokes the authorization: the user must approve the new command.
-      const same = existing && existing.command === command && JSON.stringify(existing.args ?? []) === JSON.stringify(args) && JSON.stringify(existing.env ?? {}) === JSON.stringify(env) && existing.cwd === cfg.cwd
+      const same = existing && existing.command === command && JSON.stringify(existing.args ?? []) === JSON.stringify(args) && JSON.stringify(saved) === JSON.stringify(env) && existing.cwd === cfg.cwd
       cfg.stdioAuthorized = !!(same && existing?.stdioAuthorized)
     } else {
       cfg.url = validateServerUrl(String(input.url ?? ''))
@@ -194,7 +229,10 @@ export class McpStore {
       delete sec.headers
       delete sec.bearer
       delete sec.oauth
+      if (Object.keys(stdioEnv).length) sec.env = stdioEnv
+      else delete sec.env
     } else {
+      delete sec.env
       sec.headers = headers
       if (input.bearerToken === null) delete sec.bearer
       else if (typeof input.bearerToken === 'string' && input.bearerToken.trim()) {
@@ -215,7 +253,7 @@ export class McpStore {
         throw new Error('K2 MCPGateway needs your gateway token (layer 1) in the X-Gateway-Token header.')
       }
     }
-    const hasSecrets = cfg.headerNames.length > 0 || cfg.hasBearer || !!sec.oauth
+    const hasSecrets = cfg.headerNames.length > 0 || cfg.hasBearer || !!sec.oauth || !!sec.env
     if (hasSecrets) this.secrets[cfg.id] = sec
     else delete this.secrets[cfg.id]
     if (hasSecrets || existing) await this.saveSecrets().catch((e) => {
@@ -282,30 +320,57 @@ export class McpStore {
     return this.file.servers.filter((s) => s.enabled && (o[s.id] ?? s.enabledByDefault))
   }
 
-  /** A plugin's .mcp.json declaration. Registered disabled; the user reviews and enables it. */
-  async upsertPluginServer(pluginId: string, decl: { name: string; transport: 'http' | 'sse' | 'stdio'; url?: string; command?: string; args?: string[]; env?: Record<string, string>; headerNames?: string[] }): Promise<void> {
+  /**
+   * A plugin's .mcp.json declaration. Registered disabled; the user reviews and enables it.
+   *
+   * Each server is pinned to a hash of its declaration (and, for local commands, of the plugin's
+   * content, since the scripts it runs live there). While the declaration is unchanged, the
+   * user's own configuration (filled-in URL, credentials, enablement, authorization) is kept.
+   * When a plugin update changes it, the server is disabled, a local command loses its
+   * authorization and the stored credentials are deleted, so they can never follow a server to
+   * a new address or new code without the user reviewing it again.
+   */
+  async upsertPluginServer(pluginId: string, decl: { name: string; transport: 'http' | 'sse' | 'stdio'; url?: string; command?: string; args?: string[]; env?: Record<string, string>; headerNames?: string[]; contentHash?: string }): Promise<{ changed: boolean }> {
     const existing = this.file.servers.find((s) => s.pluginId === pluginId && s.name === decl.name)
+    const declHash = createHash('sha256')
+      .update(JSON.stringify({ t: decl.transport, u: decl.url ?? null, c: decl.command ?? null, a: decl.args ?? [], e: decl.env ?? {}, h: decl.headerNames ?? [], code: decl.transport === 'stdio' ? (decl.contentHash ?? '') : '' }))
+      .digest('hex')
+    if (existing && existing.declHash === declHash) return { changed: false }
+    if (existing && existing.declHash === undefined) {
+      // recorded before declarations were pinned: keep the user's settings, but a local command
+      // must be authorized once more against the current plugin content
+      existing.declHash = declHash
+      if (existing.transport === 'stdio') existing.stdioAuthorized = false
+      await this.saveFile()
+      return { changed: false }
+    }
     const cfg: McpServerConfig = {
       id: existing?.id ?? randomUUID(),
       name: decl.name.slice(0, 60),
       transport: decl.transport,
       ...(decl.url ? { url: decl.url } : {}),
-      ...(decl.command ? { command: decl.command, args: decl.args ?? [], env: decl.env ?? {} } : {}),
-      enabled: existing?.enabled ?? false,
+      ...(decl.command ? { command: decl.command, args: decl.args ?? [], envNames: Object.keys(decl.env ?? {}) } : {}),
+      enabled: false,
       enabledByDefault: existing?.enabledByDefault ?? false,
-      oauth: existing?.oauth ?? false,
-      headerNames: existing?.headerNames ?? [],
-      requiredHeaders: (decl.headerNames ?? []).filter((h) => !(existing?.headerNames ?? []).includes(h)),
-      hasBearer: existing?.hasBearer ?? false,
-      // a changed plugin command must be re-authorized
-      stdioAuthorized: !!existing?.stdioAuthorized && existing.command === decl.command && JSON.stringify(existing.args ?? []) === JSON.stringify(decl.args ?? []),
-      trustReadOnlyHints: existing?.trustReadOnlyHints ?? false,
-      preset: existing?.preset ?? null,
+      oauth: false,
+      headerNames: [],
+      requiredHeaders: [...(decl.headerNames ?? [])],
+      hasBearer: false,
+      stdioAuthorized: false,
+      trustReadOnlyHints: false,
+      preset: null,
       pluginId,
+      declHash,
       createdAt: existing?.createdAt ?? Date.now()
     }
+    // credentials of the reviewed declaration never carry over; declared env values are stored encrypted
+    const hadSecrets = !!this.secrets[cfg.id]
+    delete this.secrets[cfg.id]
+    if (decl.command && decl.env && Object.keys(decl.env).length) this.secrets[cfg.id] = { env: { ...decl.env } }
+    if (hadSecrets || this.secrets[cfg.id]) await this.saveSecrets()
     this.file.servers = existing ? this.file.servers.map((s) => (s.id === cfg.id ? cfg : s)) : [...this.file.servers, cfg]
     await this.saveFile()
+    return { changed: !!existing }
   }
 
   async removePluginServers(pluginId: string, keep: string[] = []): Promise<string[]> {

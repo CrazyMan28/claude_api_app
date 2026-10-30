@@ -119,8 +119,9 @@ export class PluginHookRunner implements HookRunner {
     await Promise.all(
       hooks.map(async (h) => {
         const command = h.hook.rawCommand.split('${CLAUDE_PLUGIN_ROOT}').join(h.root).split('$CLAUDE_PLUGIN_ROOT').join(h.root)
-        const env = { ...base, CLAUDE_PLUGIN_ROOT: h.root, CLAUDE_PROJECT_DIR: input.projectDir ?? '', FORGE_HOOK: '1' }
-        const cwd = input.projectDir ?? h.root
+        const where = input.workDir ?? input.projectDir
+        const env = { ...base, CLAUDE_PLUGIN_ROOT: h.root, CLAUDE_PROJECT_DIR: where ?? '', FORGE_HOOK: '1' }
+        const cwd = where ?? h.root
         const timeoutMs = (h.hook.timeout ?? 60) * 1000
         const exec = runHookProcess(command, cwd, env, payload, timeoutMs, signal)
         if (h.hook.async) {

@@ -77,7 +77,11 @@ export class RemoteServer {
   private requested: { host: string; port: number } | null = null
   private readonly allowPeer: (addr: string | undefined) => boolean
   private notifications: (PhoneNotification & { seq: number; ts: number })[] = []
-  private notifySeq = 0
+  /**
+   * Starts at the current time so it keeps growing across PC restarts: a phone that last saw
+   * seq N never skips new notifications because a restarted PC counted from 0 again.
+   */
+  private notifySeq = Date.now()
   private pollers = new Set<() => void>()
   private lastPoll = new Map<string, number>()
 

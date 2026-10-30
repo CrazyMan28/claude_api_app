@@ -90,6 +90,9 @@ export interface AgentDeps {
 
 interface ActiveRun {
   abort: AbortController
+  /** resolves when the run has fully ended (history saved, run_end emitted) */
+  done: Promise<void>
+  finish: () => void
 }
 
 interface PendingApproval {
@@ -155,7 +158,10 @@ export interface LoopOptions {
   tools(): AnyTool[]
   toolEnv(): ToolEnv
   system: string
+  /** folder the agent's tools work in (a worktree for worktree subagents) */
   projectDir: string | null
+  /** the session's project folder, for plugin/hook scope (default: projectDir) */
+  scopeDir?: string | null
   signal: AbortSignal
   maxSteps: number
   streamer: MessageStreamer
@@ -230,7 +236,9 @@ export class Agent {
     for (const r of fixed) this.subagents.emitUpdate(r)
     // undelivered background reports wait for the main agent's next message (no surprise runs at launch)
     for (const sid of await this.subagents.recoverInbox()) {
-      this.deps.emit(sid, { type: 'notice', level: 'info', message: 'Background subagent results from before Forge restarted are waiting. They will be handed to Claude with your next message (or press Continue).' })
+      const ev: AgentEvent = { type: 'notice', level: 'info', message: 'Background subagent results from before Forge restarted are waiting. They will be handed to Claude with your next message (or press Continue).' }
+      this.startupNotices.push({ sessionId: sid, ev })
+      this.deps.emit(sid, ev)
     }
     for (const j of await this.jobs.load()) this.deps.emit(j.sessionId, { type: 'job_update', job: j })
     for (const s of await this.deps.sessions.list()) {
@@ -238,6 +246,13 @@ export class Agent {
       const q = full?.pendingQuestion
       if (q && q.status === 'pending') this.orphanQuestions.set(q.id, q)
     }
+  }
+
+  /** notices produced at startup (before any window could receive them), handed out once */
+  private startupNotices: { sessionId: string; ev: AgentEvent }[] = []
+
+  takeStartupNotices(): { sessionId: string; ev: AgentEvent }[] {
+    return this.startupNotices.splice(0)
   }
 
   isRunning(sessionId: string): boolean {
@@ -322,6 +337,9 @@ export class Agent {
     if (!subs && !jobs) return
     // after Stop, results wait for the next message (no surprise runs)
     if (this.userStopped.has(sessionId)) return
+    // a question from before a restart is still open: starting a run would cancel it; the result
+    // is handed over when the question is answered (that resumes the run)
+    if ([...this.orphanQuestions.values()].some((q) => q.sessionId === sessionId)) return
     const auto = (subs > 0 && settings.subagents.autoContinue) || (jobs > 0 && settings.jobs.autoContinue)
     if (!auto) {
       this.deps.emit(sessionId, { type: 'notice', level: 'info', message: `A background ${subs ? 'subagent' : 'command'} finished. Its result will be handed to Claude with your next message (or press Continue).` })
@@ -350,6 +368,20 @@ export class Agent {
       this.questions.delete(id)
       x.resolve({ status: 'cancelled', stopped: true })
     }
+  }
+
+  /**
+   * The session is being deleted: stop everything, wait until its run has fully unwound (so
+   * nothing saves the session afterwards) and forget its per-session state.
+   */
+  async deleteSession(sessionId: string): Promise<void> {
+    this.stop(sessionId)
+    await this.runs.get(sessionId)?.done
+    this.alwaysAllow.delete(sessionId)
+    // userStopped stays set: a deferred background delivery must never start a run on a deleted session
+    for (const [id, q] of [...this.orphanQuestions]) if (q.sessionId === sessionId) this.orphanQuestions.delete(id)
+    await this.subagents.deleteSession(sessionId)
+    await this.jobs.deleteSession(sessionId)
   }
 
   /** App shutdown: abort everything (child processes are killed through the abort signals). */
@@ -389,6 +421,8 @@ export class Agent {
         }
       })
       signal.addEventListener('abort', onAbort, { once: true })
+      // Stop may have landed while the question was being saved
+      if (signal.aborted) return onAbort()
       this.deps.emit(sessionId, { type: 'question', question: q })
       this.deps.onQuestion?.(q)
     })
@@ -418,11 +452,32 @@ export class Agent {
     const clean = validateAnswers(orphan.questions, answers)
     this.orphanQuestions.delete(questionId)
     const final: PendingQuestion = { ...orphan, status: 'answered', answers: clean, answeredBy: by }
-    // The run that asked was lost when Forge closed: answer its tool call and resume.
-    await this.start(orphan.sessionId, async (s) => {
-      s.pendingQuestion = null
-      return []
-    }, { [orphan.toolUseId]: formatAnswers(orphan.questions, clean) }).catch((err) => {
+    // The run that asked was lost when Forge closed: answer its tool call and resume. The
+    // submission returns once the resumed run has started (not when it ends), so the card closes
+    // on every device right away; failures before the start put the question back.
+    await new Promise<void>((resolve, reject) => {
+      let started = false
+      this.start(
+        orphan.sessionId,
+        async (s) => {
+          s.pendingQuestion = null
+          return []
+        },
+        { [orphan.toolUseId]: formatAnswers(orphan.questions, clean) },
+        () => {
+          started = true
+          resolve()
+        }
+      ).then(
+        () => {
+          if (!started) resolve()
+        },
+        (err) => {
+          if (started) this.deps.emit(orphan.sessionId, { type: 'notice', level: 'error', message: (err as Error).message })
+          else reject(err)
+        }
+      )
+    }).catch((err) => {
       this.orphanQuestions.set(questionId, orphan)
       throw err
     })
@@ -493,18 +548,31 @@ export class Agent {
     return { role: 'user', content }
   }
 
-  private async start(sessionId: string, prepare: (s: Session) => Promise<ApiMessage[] | null>, answers?: Record<string, string>): Promise<void> {
+  private async start(sessionId: string, prepare: (s: Session) => Promise<ApiMessage[] | null>, answers?: Record<string, string>, onStarted?: () => void): Promise<void> {
     if (this.runs.has(sessionId)) throw new Error('This session is already running.')
     // Claim the session synchronously so two quick sends can't both start a run.
-    const run: ActiveRun = { abort: new AbortController() }
+    let finish!: () => void
+    const done = new Promise<void>((r) => (finish = r))
+    const run: ActiveRun = { abort: new AbortController(), done, finish }
     this.runs.set(sessionId, run)
+    try {
+      await this.runClaimed(sessionId, run, prepare, answers, onStarted)
+    } finally {
+      if (this.runs.get(sessionId) === run) this.runs.delete(sessionId)
+      run.finish()
+    }
+  }
+
+  private async runClaimed(sessionId: string, run: ActiveRun, prepare: (s: Session) => Promise<ApiMessage[] | null>, answers?: Record<string, string>, onStarted?: () => void): Promise<void> {
     const session = await this.deps.sessions.get(sessionId).catch(() => null)
     if (!session) {
       this.runs.delete(sessionId)
       throw new Error('Session not found.')
     }
-    const profileId = session.profileId ?? null
-    if (profileId && !this.deps.settings.profiles.exists(profileId)) {
+    // Resolved once per run: sessions from before profiles (null) use the default profile as it
+    // is now, and keep using it (main agent and subagents) even if the default changes mid-run.
+    const profileId = session.profileId ?? this.deps.settings.profiles.defaultId() ?? null
+    if (session.profileId && !this.deps.settings.profiles.exists(session.profileId)) {
       this.runs.delete(sessionId)
       throw new Error("This session's API profile was removed. Choose another profile for it first.")
     }
@@ -527,6 +595,7 @@ export class Agent {
     }
     const emit = (ev: AgentEvent): void => this.deps.emit(sessionId, ev)
     emit({ type: 'run_start' })
+    onStarted?.()
 
     let status: RunEndStatus = 'completed'
     let error: string | undefined
@@ -535,7 +604,7 @@ export class Agent {
       if (all.length) {
         session.messages.push(...all)
         await this.deps.sessions.save(session)
-        emit({ type: 'messages_appended', messages: all })
+        emit({ type: 'messages_appended', messages: all, startIndex: session.messages.length - all.length })
       }
       if (session.messages.length === 0) return
       const settings = this.deps.settings.get()
@@ -568,7 +637,7 @@ export class Agent {
         onAppend: async (msgs, usage) => {
           if (usage) session.usage.push(usage)
           await this.deps.sessions.save(session)
-          emit({ type: 'messages_appended', messages: msgs, usage })
+          emit({ type: 'messages_appended', messages: msgs, usage, startIndex: session.messages.length - msgs.length })
         },
         onToolMeta: async (id, meta) => {
           session.toolMeta[id] = meta
@@ -632,7 +701,9 @@ export class Agent {
       return false
     }
     // "Always allow" covers a whole category for the session, for the main agent and all subagents.
-    const alwaysKey = kind === 'mcp' ? `mcp:${tool.name}` : kind
+    // MCP tools and agent-management actions (integrate/discard a worktree) are allowed per tool,
+    // never as a whole category: "always" on one integration must not allow every file edit
+    const alwaysKey = kind === 'mcp' ? `mcp:${tool.name}` : tool.kind === 'agent' ? `tool:${tool.name}` : kind
     if (this.alwaysAllow.get(sessionId)?.has(alwaysKey)) return true
     if (signal.aborted) return false
     const request: ApprovalRequest = {
@@ -788,8 +859,11 @@ export class Agent {
       const c = estimateCost(msg.model, u)
       usage = addUsage(usage, u)
       cost = cost === null || c === null ? null : cost + c
-      await this.deps.ledger.record({ ts: Date.now(), sessionId: o.sessionId, model: msg.model, usage: u, cost: c, profileId: o.profileId, agentId: o.agent.id })
-      release()
+      try {
+        await this.deps.ledger.record({ ts: Date.now(), sessionId: o.sessionId, model: msg.model, usage: u, cost: c, profileId: o.profileId, agentId: o.agent.id })
+      } finally {
+        release()
+      }
       await o.onUsage?.(u, c, msg.model, steps)
 
       const content = msg.content as unknown as ApiBlock[]
@@ -821,7 +895,7 @@ export class Agent {
           continue
         }
         if (stopHookContinuations < 2) {
-          const r = await this.hooks.run(o.stopEvent, { sessionId: o.sessionId, projectDir: o.projectDir, agentId: o.agent.id }, o.signal)
+          const r = await this.hooks.run(o.stopEvent, { sessionId: o.sessionId, projectDir: o.scopeDir ?? o.projectDir, workDir: o.projectDir, agentId: o.agent.id }, o.signal)
           for (const n of r.notices) o.emit({ type: 'notice', level: 'info', message: n })
           if (r.block) {
             stopHookContinuations++
@@ -877,7 +951,7 @@ export class Agent {
     if (!tool || !o.projectDir) {
       out = { content: `Unknown tool: ${tu.name}`, isError: true }
     } else {
-      const pre = await this.hooks.run('PreToolUse', { sessionId: o.sessionId, projectDir: o.projectDir, agentId: o.agent.id, toolName: tool.name, toolInput: input }, o.signal)
+      const pre = await this.hooks.run('PreToolUse', { sessionId: o.sessionId, projectDir: o.scopeDir ?? o.projectDir, workDir: o.projectDir, agentId: o.agent.id, toolName: tool.name, toolInput: input }, o.signal)
       for (const n of pre.notices) o.emit({ type: 'notice', level: 'info', message: n })
       if (pre.block) {
         out = { content: `A plugin hook blocked this tool call: ${pre.block}`, isError: true, meta: { status: 'denied' } }
@@ -892,7 +966,7 @@ export class Agent {
         }
         if (!o.agent.isMain) delete ctx.askUser
         out = await executeTool(tool, input, ctx)
-        const post = await this.hooks.run(out.isError ? 'PostToolUseFailure' : 'PostToolUse', { sessionId: o.sessionId, projectDir: o.projectDir, agentId: o.agent.id, toolName: tool.name, toolInput: input, toolResponse: { content: out.content.slice(0, 20_000), isError: !!out.isError } }, o.signal)
+        const post = await this.hooks.run(out.isError ? 'PostToolUseFailure' : 'PostToolUse', { sessionId: o.sessionId, projectDir: o.scopeDir ?? o.projectDir, workDir: o.projectDir, agentId: o.agent.id, toolName: tool.name, toolInput: input, toolResponse: { content: out.content.slice(0, 20_000), isError: !!out.isError } }, o.signal)
         for (const n of post.notices) o.emit({ type: 'notice', level: 'info', message: n })
         if (post.block && !out.isError) out = { ...out, content: `${out.content}\n\n[A plugin hook flagged this result: ${post.block}]` }
       }

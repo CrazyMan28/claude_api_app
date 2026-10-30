@@ -123,7 +123,7 @@ export class McpManager implements McpToolProvider {
     if (sec.bearer) headers.Authorization = `Bearer ${sec.bearer}`
     const authProvider = cfg.oauth ? new ForgeOAuthProvider(this.store, cfg.id, { interactive: false, scope: cfg.oauthScopes, clientId: cfg.oauthClientId }) : undefined
     if (kind === 'stdio') {
-      const env = { ...getDefaultEnvironment(), ...(cfg.env ?? {}) }
+      const env = { ...getDefaultEnvironment(), ...this.store.envOf(cfg.id) }
       for (const k of Object.keys(env)) if (/^ANTHROPIC_/i.test(k)) delete env[k]
       const t = new StdioClientTransport({ command: cfg.command!, args: cfg.args ?? [], env, ...(cfg.cwd ? { cwd: cfg.cwd } : {}), stderr: 'pipe' })
       t.stderr?.on('data', (d: Buffer) => this.opts.onStderr?.(cfg.id, this.redact(d.toString()).slice(0, 2000)))

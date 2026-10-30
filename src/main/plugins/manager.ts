@@ -1,5 +1,5 @@
 import { promises as fs } from 'node:fs'
-import { join, isAbsolute, resolve } from 'node:path'
+import { join, isAbsolute, relative, resolve } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ApiBlock, InstalledPluginView, MarketplacePluginEntry, MarketplaceView, SkillInfo, SlashCommandInfo } from '@shared/types'
 import type { SettingsStore } from '../store/settings'
@@ -309,7 +309,7 @@ export class PluginManager implements PluginRuntime {
 
   private async syncMcp(p: InstalledRecord, comps: PluginComponents): Promise<void> {
     for (const d of comps.mcp) {
-      await this.opts.mcpStore.upsertPluginServer(p.id, { name: `${p.name}: ${d.name}`.slice(0, 60), transport: d.transport, url: d.url, command: d.command, args: d.args, env: d.env, headerNames: d.headerNames })
+      await this.opts.mcpStore.upsertPluginServer(p.id, { name: `${p.name}: ${d.name}`.slice(0, 60), transport: d.transport, url: d.url, command: d.command, args: d.args, env: d.env, headerNames: d.headerNames, contentHash: p.contentHash })
     }
     await this.opts.mcpStore.removePluginServers(p.id, comps.mcp.map((d) => `${p.name}: ${d.name}`.slice(0, 60)))
   }
@@ -478,12 +478,33 @@ export class PluginManager implements PluginRuntime {
     return all.find((s) => s.name === n) ?? all.find((s) => s.name.split(':').pop() === n)
   }
 
+  /**
+   * Symlinks are followed by the OS, so a lexical check is not enough: the real path of what is
+   * read must stay inside the skill's folder, and a project skill's folder inside the project
+   * (a repo could otherwise ship `.claude/skills/x/leak -> ~/.ssh/id_rsa`).
+   */
+  private async skillPathOk(s: { dir: string; source: string }, projectDir: string | null, target: string): Promise<boolean> {
+    const inside = async (root: string, p: string): Promise<boolean> => {
+      try {
+        const [r, t] = await Promise.all([fs.realpath(root), fs.realpath(p)])
+        const rel = relative(r, t)
+        return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+      } catch {
+        return false
+      }
+    }
+    if (s.source === 'project' && (!projectDir || !(await inside(projectDir, s.dir)))) return false
+    return inside(s.dir, target)
+  }
+
   skillApi(projectDir: string | null): SkillToolApi {
     return {
       load: async (name): Promise<ToolOutput> => {
         const s = this.findSkill(projectDir, name)
         if (!s) return { content: `No skill named "${name}". Available: ${this.allSkills(projectDir).map((x) => x.name).join(', ') || 'none'}.`, isError: true }
-        const text = await fs.readFile(join(s.dir, 'SKILL.md'), 'utf8').catch(() => fs.readFile(join(s.dir, 'skill.md'), 'utf8'))
+        const mdPath = (await fs.stat(join(s.dir, 'SKILL.md')).then(() => true, () => false)) ? join(s.dir, 'SKILL.md') : join(s.dir, 'skill.md')
+        if (!(await this.skillPathOk(s, projectDir, mdPath))) return { content: `The skill ${s.name} points outside its folder and was not loaded.`, isError: true }
+        const text = await fs.readFile(mdPath, 'utf8')
         const files: string[] = []
         const walk = async (rel: string, depth: number): Promise<void> => {
           for (const e of await fs.readdir(join(s.dir, rel), { withFileTypes: true }).catch(() => [])) {
@@ -508,6 +529,7 @@ export class PluginManager implements PluginRuntime {
         }
         const st = await fs.stat(abs).catch(() => null)
         if (!st?.isFile()) return { content: `No file ${path} in skill ${s.name}.`, isError: true }
+        if (!(await this.skillPathOk(s, projectDir, abs))) return { content: `${path} points outside the skill's folder.`, isError: true }
         if (st.size > 400_000) return { content: 'File too large to read.', isError: true }
         const buf = await fs.readFile(abs)
         if (buf.subarray(0, 8000).includes(0)) return { content: 'That file is binary.', isError: true }

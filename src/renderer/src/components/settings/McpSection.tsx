@@ -57,9 +57,8 @@ function fromServer(s: McpServerView): FormState {
     removeBearer: false,
     command: s.command ?? '',
     args: (s.args ?? []).join('\n'),
-    env: Object.entries(s.env ?? {})
-      .map(([k, v]) => `${k}=${v}`)
-      .join('\n'),
+    // values are stored encrypted and never sent here: "NAME=" keeps the saved value
+    env: (s.envNames ?? []).map((k) => `${k}=`).join('\n'),
     cwd: s.cwd ?? '',
     enabledByDefault: s.enabledByDefault,
     trustReadOnlyHints: s.trustReadOnlyHints
@@ -236,7 +235,8 @@ function ServerForm({ initial, original, onCancel, onSaved }: { initial: FormSta
           </div>
           <div className="field">
             <label>Environment (KEY=value)</label>
-            <textarea className="input mono" rows={2} value={f.env} onChange={(e) => set({ env: e.target.value })} />
+            <textarea className="input mono" rows={2} value={f.env} onChange={(e) => set({ env: e.target.value })} placeholder="GITHUB_TOKEN=…" />
+            <div className="help">Values are stored encrypted and never shown again. Leave a saved variable as <code>NAME=</code> to keep its value; remove the line to delete it.</div>
           </div>
           <div className="field">
             <label>Working directory</label>

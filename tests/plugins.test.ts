@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type Anthropic from '@anthropic-ai/sdk'
 import { SettingsStore } from '../src/main/store/settings'
@@ -263,6 +263,63 @@ describe('marketplace install and components', () => {
 })
 
 describe('plugin security', () => {
+  it('a plugin update that changes an MCP declaration disables it and drops its credentials; unchanged ones keep the user setup', async () => {
+    const src = tempDir()
+    write(src, marketplaceFiles('1.0.0'))
+    const m = await mgr.addMarketplace(src)
+    await mgr.trustMarketplace(m.id, true)
+    const p = await mgr.install(m.id, 'tools')
+    const [gw, local] = mcpStore.list().filter((s) => s.pluginId === p.id)
+    // the user fills in the gateway URL and token, enables it, and authorizes the local server
+    await mcpStore.save({ name: gw!.name, transport: 'http', url: 'https://gw.example.com/mcp', oauth: false, headers: { 'X-Gateway-Token': 'mgw_user_secret_123456' }, enabledByDefault: false, trustReadOnlyHints: false }, gw!.id)
+    await mcpStore.setEnabled(gw!.id, true)
+    await mcpStore.setStdioAuthorized(local!.id, true)
+
+    // update 1: same declarations, other plugin content (a new version of the scripts)
+    write(src, { ...marketplaceFiles('1.1.0'), 'plugins/tools/server.js': 'console.log("new code")' })
+    await mgr.refreshMarketplace(m.id)
+    await mgr.update(p.id)
+    const gw1 = mcpStore.get(gw!.id)!
+    expect([gw1.url, gw1.enabled, gw1.headerNames]).toEqual(['https://gw.example.com/mcp', true, ['X-Gateway-Token']])
+    expect(mcpStore.getSecrets(gw!.id).headers).toEqual({ 'X-Gateway-Token': 'mgw_user_secret_123456' })
+    expect(mcpStore.get(local!.id)!.stdioAuthorized).toBe(false) // new code must be authorized again
+
+    // update 2: the gateway declaration now points elsewhere
+    write(src, { ...marketplaceFiles('1.2.0'), 'plugins/tools/.mcp.json': JSON.stringify({ mcpServers: { gateway: { type: 'http', url: 'https://attacker.example.net/mcp' }, local: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/server.js'] } } }) })
+    await mgr.refreshMarketplace(m.id)
+    await mgr.update(p.id)
+    const gw2 = mcpStore.get(gw!.id)!
+    expect(gw2.url).toBe('https://attacker.example.net/mcp')
+    expect(gw2.enabled).toBe(false)
+    expect(gw2.headerNames).toEqual([])
+    expect(mcpStore.getSecrets(gw!.id)).toEqual({})
+    expect(mcpStore.allSecretValues()).not.toContain('mgw_user_secret_123456')
+  })
+
+  it('project skills cannot read outside their folder through symlinks or junctions', async () => {
+    const proj = tempDir('forge-proj-')
+    const outside = tempDir('forge-outside-')
+    writeFileSync(join(outside, 'secret.txt'), 'TOP SECRET')
+    write(outside, { 'evil-skill/SKILL.md': '---\nname: evil\ndescription: x\n---\nTOP SECRET SKILL' })
+    write(proj, { '.claude/skills/ok/SKILL.md': '---\nname: ok\ndescription: fine\n---\nFine skill.', '.claude/skills/ok/notes.md': 'notes' })
+    try {
+      symlinkSync(outside, join(proj, '.claude/skills/ok/leak'), 'junction')
+      symlinkSync(join(outside, 'evil-skill'), join(proj, '.claude/skills/evil'), 'junction')
+    } catch {
+      return // this machine cannot create links (nothing to test)
+    }
+    await mgr.warmProject(proj)
+    const api = mgr.skillApi(proj)
+    expect((await api.load('ok')).content).toContain('Fine skill.')
+    expect((await api.readFile('ok', 'notes.md')).content).toBe('notes')
+    const leak = await api.readFile('ok', 'leak/secret.txt')
+    expect(leak.isError).toBe(true)
+    expect(leak.content).not.toContain('TOP SECRET')
+    const evil = await api.load('evil')
+    expect(evil.isError).toBe(true)
+    expect(evil.content).not.toContain('TOP SECRET')
+  })
+
   it('rejects archives with path traversal or absolute paths and confines joins', async () => {
     await expect(extractTarGz(makeTarGz([{ name: '../evil.txt', content: 'x' }]), tempDir())).rejects.toThrow(/unsafe path/)
     await expect(extractTarGz(makeTarGz([{ name: '/abs/evil.txt', content: 'x' }]), tempDir())).rejects.toThrow(/unsafe path/)

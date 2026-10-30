@@ -45,6 +45,8 @@ interface Live {
 }
 
 const err = (content: string): ToolOutput => ({ content, isError: true })
+/** a serialized writer gives up (with an explanation) if others keep writing this long */
+const SERIALIZED_WAIT_MS = 10 * 60_000
 const fmtCost = (c: number | null): string => (c === null ? 'unknown cost' : `~$${c.toFixed(c < 0.01 ? 4 : 2)}`)
 const attr = (s: string): string => s.replace(/[\u0000-\u001f"<>&]/g, ' ').slice(0, 200)
 
@@ -312,7 +314,18 @@ export class SubagentManager {
         rec.status = 'waiting'
         rec.waitingFor = 'lock'
         await this.persist(rec)
-        leaseRelease = await host.coord.acquireExclusive(workDir, { key: rec.id, label: `subagent "${rec.description}"` }, signal)
+        let lastNote = ''
+        leaseRelease = await host.coord.acquireExclusive(workDir, { key: rec.id, label: `subagent "${rec.description}"` }, signal, {
+          maxWaitMs: SERIALIZED_WAIT_MS,
+          onBlocked: (who) => {
+            const note = `Waiting for exclusive write access; blocked by ${who.join('; ')}`.slice(0, 300)
+            if (note === lastNote) return
+            lastNote = note
+            rec.lastActivity = note
+            this.emitUpdate(rec)
+          }
+        })
+        rec.lastActivity = null
         rec.status = 'running'
         rec.waitingFor = null
         await this.persist(rec)
@@ -344,7 +357,7 @@ export class SubagentManager {
         const first: ApiMessage = { role: 'user', content: [{ type: 'text', text: rec.prompt }] }
         rec.messages.push(first)
         await this.store.save(rec)
-        host.deps.emit(rec.sessionId, { type: 'messages_appended', messages: [first], agentId: rec.id })
+        host.deps.emit(rec.sessionId, { type: 'messages_appended', messages: [first], agentId: rec.id, startIndex: 0 })
       }
       const sid = rec.sessionId
       const result = await host.loop({
@@ -380,6 +393,8 @@ export class SubagentManager {
           }
         }),
         projectDir: workDir,
+        // plugin hooks are scoped by the session's project, also for agents in a worktree
+        scopeDir: mainProjectDir,
         signal,
         maxSteps: rec.maxSteps,
         streamer,
@@ -387,7 +402,7 @@ export class SubagentManager {
         onAppend: async (msgs, usage) => {
           if (usage) rec.usageRecords.push(usage)
           await this.store.save(rec)
-          host.deps.emit(sid, { type: 'messages_appended', messages: msgs, usage, agentId: rec.id })
+          host.deps.emit(sid, { type: 'messages_appended', messages: msgs, usage, agentId: rec.id, startIndex: rec.messages.length - msgs.length })
         },
         onToolMeta: async (id, meta) => {
           rec.toolMeta[id] = meta
@@ -405,7 +420,21 @@ export class SubagentManager {
           rec.lastActivity = describeActivity(name, input)
           this.emitUpdate(rec)
         },
-        requestApproval: (toolUseId, tool, input, ask) => host.approve(sid, identity, toolUseId, tool, input, ask, signal, (w) => setWaiting(w, 'approval')),
+        // waiting for the user frees the concurrency slot, so unattended approvals cannot starve the queue
+        requestApproval: async (toolUseId, tool, input, ask) => {
+          let suspended = false
+          try {
+            return await host.approve(sid, identity, toolUseId, tool, input, ask, signal, (w) => {
+              setWaiting(w, 'approval')
+              if (w && !suspended) {
+                suspended = true
+                slot.suspend()
+              }
+            })
+          } finally {
+            if (suspended) await slot.resume(signal).catch(() => undefined)
+          }
+        },
         toolContext: (toolUseId) => ({
           beginWrite: rec.strategy === 'worktree' ? undefined : () => host.coord.beginWrite(workDir, identity),
           withFileLock: (p, fn) => host.coord.withFileLock(p, fn),
@@ -478,6 +507,8 @@ export class SubagentManager {
     } else {
       this.wake(l.parentKey)
     }
+    // job results of this agent that arrive from now on (or were not handed over) belong to the main agent
+    if (!this.shuttingDown && this.host.jobs.pendingCount(this.mainKey(rec.sessionId), true) > 0) this.host.deliverIdle(rec.sessionId)
   }
 
   isLive(id: string): boolean {

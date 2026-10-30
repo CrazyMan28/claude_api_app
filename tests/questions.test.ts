@@ -134,18 +134,28 @@ describe('ask_user_question', () => {
     const q = questionEvent()
     // Forge is closed while the question is open: a new process with fresh stores
     events = []
+    let release!: () => void
+    const held = new Promise<void>((r) => (release = r))
     const second = new ScriptedStreamer([
-      (p) => {
+      async (p) => {
         const r = result(p)
         expect(r.tool_use_id).toBe('ask1')
         expect(r.content).toContain('PostgreSQL')
+        await held // the resumed run is still working…
         return message([{ type: 'text', text: 'Resumed with Postgres.' }], 'end_turn')
       }
     ])
     const { agent: a2, sessions: s2 } = makeAgent(second, new SessionStore(dataDir))
     await a2.init()
     expect(a2.pendingQuestions().map((x) => x.id)).toEqual([q.id])
+    // a background result arriving now must not start a run that would cancel the open question
+    a2.deliverIdle(s.id)
+    expect(a2.isRunning(s.id)).toBe(false)
+    // …but the submission returns (and the card closes everywhere) as soon as the run started
     await a2.answerQuestion(q.id, [{ id: 'q1', selected: ['PostgreSQL'] }], 'phone')
+    expect(a2.isRunning(s.id)).toBe(true)
+    expect(events.some((e) => e.type === 'question_resolved')).toBe(true)
+    release()
     await waitFor(() => events.some((e) => e.type === 'run_end'))
     expect(events.filter((e) => e.type === 'run_end').at(-1)).toMatchObject({ status: 'completed' })
     expect(events.some((e) => e.type === 'question_resolved')).toBe(true)

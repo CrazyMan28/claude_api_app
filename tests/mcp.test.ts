@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { McpStore } from '../src/main/mcp/store'
 import { McpManager } from '../src/main/mcp/manager'
@@ -281,6 +281,35 @@ describe('MCP authentication', () => {
     expect(out.content).not.toContain('mgw_super_secret_value')
     expect(out.content).not.toMatch(/Bearer at_/)
     expect(out.content).toContain('[redacted]')
+  })
+
+  it('stores stdio environment values encrypted, shows only their names, keeps saved values, and migrates old plaintext env', async () => {
+    const dir = tempDir()
+    // a config written by an earlier build: env values in plaintext
+    writeFileSync(join(dir, 'mcp-servers.json'), JSON.stringify({ version: 1, projects: {}, servers: [{ id: '11111111-2222-4333-8444-555555555555', name: 'Old', transport: 'stdio', command: 'node', args: [], env: { GITHUB_TOKEN: 'ghp_oldPlaintextToken123' }, enabled: true, enabledByDefault: true, oauth: false, headerNames: [], hasBearer: false, stdioAuthorized: true, trustReadOnlyHints: false, preset: null, pluginId: null, createdAt: 1 }] }))
+    const store = new McpStore(dir, fakeCipher)
+    await store.load()
+    expect(readFileSync(join(dir, 'mcp-servers.json'), 'utf8')).not.toContain('ghp_oldPlaintextToken123')
+    expect(store.envOf('11111111-2222-4333-8444-555555555555')).toEqual({ GITHUB_TOKEN: 'ghp_oldPlaintextToken123' })
+    expect(store.list()[0]!.envNames).toEqual(['GITHUB_TOKEN'])
+    expect(JSON.stringify(store.list())).not.toContain('ghp_')
+
+    const s = await store.save({ name: 'Local', transport: 'stdio', command: 'node', args: ['srv.js'], env: { API_TOKEN: 'tok_abc123secretvalue', MODE: 'production' }, oauth: false, enabledByDefault: true, trustReadOnlyHints: false })
+    expect(readFileSync(join(dir, 'mcp-servers.json'), 'utf8')).not.toContain('tok_abc123secretvalue')
+    expect(s.env).toBeUndefined()
+    expect(s.envNames).toEqual(['API_TOKEN', 'MODE'])
+    await store.setStdioAuthorized(s.id, true)
+    // "NAME=" (empty) keeps the saved value, and the authorization (nothing changed)
+    const kept = await store.save({ name: 'Local', transport: 'stdio', command: 'node', args: ['srv.js'], env: { API_TOKEN: '', MODE: '' }, oauth: false, enabledByDefault: true, trustReadOnlyHints: false }, s.id)
+    expect(store.envOf(s.id)).toEqual({ API_TOKEN: 'tok_abc123secretvalue', MODE: 'production' })
+    expect(kept.stdioAuthorized).toBe(true)
+    // token-like values are redacted from output; plain words are not
+    expect(store.allSecretValues()).toContain('tok_abc123secretvalue')
+    expect(store.allSecretValues()).not.toContain('production')
+    // a changed value withdraws the authorization; a removed line deletes the variable
+    const changed = await store.save({ name: 'Local', transport: 'stdio', command: 'node', args: ['srv.js'], env: { API_TOKEN: 'tok_new987value' }, oauth: false, enabledByDefault: true, trustReadOnlyHints: false }, s.id)
+    expect(changed.stdioAuthorized).toBe(false)
+    expect(store.envOf(s.id)).toEqual({ API_TOKEN: 'tok_new987value' })
   })
 
   it('the loopback receiver only accepts the matching state', async () => {

@@ -12,6 +12,7 @@ import { WriteCoordinator } from '../src/main/agent/coord'
 import { createWorktree, integrateWorktree, removeWorktree, worktreeDiff } from '../src/main/agent/worktree'
 import { CORE_TOOLS, executeTool, toolByName, type ToolContext } from '../src/main/agent/tools'
 import type { AgentEvent } from '../src/shared/types'
+import type { HookInput, PluginRuntime } from '../src/main/agent/runtime'
 import { RoutedStreamer, fakeCipher, message, subagentIdOf, tempDir, waitFor } from './helpers'
 
 type Params = Anthropic.Beta.MessageCreateParamsNonStreaming
@@ -212,5 +213,85 @@ describe('worktree subagents end to end', () => {
     const view = await agent.subagents.gitView(agentId)
     expect(view.strategy).toBe('worktree')
     await waitFor(() => true)
+  })
+
+  it('plugin hooks apply to worktree subagents by the session project, and run in the worktree', async () => {
+    const root = repo()
+    const sessions = new SessionStore(dataDir)
+    const inputs: HookInput[] = []
+    const plugins: PluginRuntime = {
+      skills: () => [],
+      skillApi: () => ({ load: async () => ({ content: '' }), readFile: async () => ({ content: '' }) }),
+      customAgents: () => [],
+      expandCommand: async () => null,
+      hooks: {
+        run: async (_event, input) => {
+          inputs.push(input)
+          // a project-scoped guard: blocks writes of "forbidden.txt" wherever the agent works
+          const blocked = input.toolName === 'write_file' && String(input.toolInput?.path) === 'forbidden.txt' && input.projectDir === root
+          return { block: blocked ? 'not in this project' : null, context: [], notices: [] }
+        }
+      }
+    }
+    let subWorkDir = ''
+    const mainSteps: ((p: Params) => Anthropic.Beta.BetaMessage)[] = [
+      () => message([{ type: 'tool_use', id: 't', name: 'task', input: { description: 'wt', prompt: 'WT', strategy: 'worktree' } }], 'tool_use'),
+      () => message([{ type: 'text', text: 'done' }], 'end_turn')
+    ]
+    const subSteps: ((p: Params) => Anthropic.Beta.BetaMessage)[] = [
+      () => message([{ type: 'tool_use', id: 'w', name: 'write_file', input: { path: 'forbidden.txt', content: 'x' } }], 'tool_use', { model: 'claude-sonnet-5-5' }),
+      (p) => {
+        const r = (p.messages.at(-1)!.content as { content: string; is_error?: boolean }[])[0]!
+        expect(r.is_error).toBe(true)
+        expect(r.content).toMatch(/plugin hook blocked/)
+        return message([{ type: 'text', text: 'blocked as expected' }], 'end_turn', { model: 'claude-sonnet-5-5' })
+      }
+    ]
+    const streamer = new RoutedStreamer(async (p) => (subagentIdOf(p) ? subSteps.shift()!(p) : mainSteps.shift()!(p)))
+    const store = new SubagentStore(dataDir)
+    const agent = new Agent({ settings, sessions, ledger: new Ledger(dataDir), subagentStore: store, plugins, worktreeRoot: tempDir('forge-wts-'), streamer: () => streamer, emit: (_s, e) => events.push(e), platform: 'linux' })
+    const s = await sessions.create({ projectDir: root, model: 'claude-opus-5-5', effort: 'high' })
+    await agent.send(s.id, 'go')
+    const [rec] = await store.listForSession(s.id)
+    subWorkDir = rec!.workDir!
+    expect(subWorkDir).not.toBe(root)
+    const pre = inputs.find((i) => i.agentId === rec!.id && i.toolName === 'write_file')!
+    expect(pre.projectDir).toBe(root) // scope: the session's project
+    expect(pre.workDir).toBe(subWorkDir) // where the hook runs
+    expect(existsSync(join(subWorkDir, 'forbidden.txt'))).toBe(false)
+    expect(subSteps).toHaveLength(0)
+  })
+
+  it('a serialized writer reports who blocks it and gives up after its wait limit instead of waiting forever', async () => {
+    const dir = tempDir()
+    const coord = new WriteCoordinator()
+    const job = coord.beginWrite(dir, { key: 'main:s', label: 'the main agent' })
+    if ('error' in job) throw new Error(job.error)
+    const seen: string[][] = []
+    await expect(coord.acquireExclusive(dir, { key: 'sub', label: 'subagent "x"' }, undefined, { maxWaitMs: 150, onBlocked: (b) => seen.push(b) })).rejects.toThrow(/within .*min: the main agent .*background jobs included.*command_kill/s)
+    expect(seen[0]![0]).toMatch(/the main agent \(1 running edit\/command/)
+    // once the writer is done the lease is granted
+    const pending = coord.acquireExclusive(dir, { key: 'sub', label: 'subagent "x"' })
+    job.release()
+    const release = await pending
+    expect(coord.holder(dir)?.key).toBe('sub')
+    release()
+  })
+
+  it('deleting a session mid-run waits for the run to unwind and never recreates it', async () => {
+    const root = repo()
+    const sessions = new SessionStore(dataDir)
+    const streamer = new RoutedStreamer((_p, signal) => new Promise((_r, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })))
+    const agent = new Agent({ settings, sessions, ledger: new Ledger(dataDir), subagentStore: new SubagentStore(dataDir), worktreeRoot: tempDir('forge-wts-'), streamer: () => streamer, emit: (_s, e) => events.push(e), platform: 'linux' })
+    const s = await sessions.create({ projectDir: root, model: 'claude-opus-5-5', effort: 'high' })
+    const run = agent.send(s.id, 'long task')
+    await waitFor(() => streamer.requests.length === 1)
+    await agent.deleteSession(s.id)
+    expect(agent.isRunning(s.id)).toBe(false)
+    await sessions.delete(s.id)
+    await run
+    await new Promise((r) => setTimeout(r, 100))
+    expect(await new SessionStore(dataDir).get(s.id)).toBeNull()
+    expect((await sessions.list()).some((x) => x.id === s.id)).toBe(false)
   })
 })

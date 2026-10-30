@@ -19,7 +19,10 @@ export type HookEvent = 'SessionStart' | 'UserPromptSubmit' | 'PreToolUse' | 'Po
 
 export interface HookInput {
   sessionId: string
+  /** the session's project folder: decides which (project-scoped) plugins apply */
   projectDir: string | null
+  /** where the agent works (an isolated worktree for worktree subagents); hooks run there. Default: projectDir */
+  workDir?: string | null
   /** agent the event belongs to (null: main agent) */
   agentId: string | null
   toolName?: string

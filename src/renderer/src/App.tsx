@@ -14,7 +14,7 @@ import { Welcome } from './components/Welcome'
 import { ProjectPicker } from './components/ProjectPicker'
 import { SubagentBanner } from './components/SubagentBanner'
 import { MigrationPrompt } from './components/MigrationPrompt'
-import { basename, cleanErr, fmtCost, isActive } from './lib'
+import { addUsageRecord, basename, cleanErr, fmtCost, isActive, mergeAppended } from './lib'
 
 interface Notice {
   id: number
@@ -299,12 +299,33 @@ export function App() {
           }
           const hasResults = ev.messages.some((m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_result'))
           if (agentId) {
-            setViewRec((r) => (r && r.id === agentId ? { ...r, messages: [...r.messages, ...ev.messages], usageRecords: ev.usage ? [...r.usageRecords, ev.usage] : r.usageRecords } : r))
+            let gap = false
+            setViewRec((r) => {
+              if (!r || r.id !== agentId) return r
+              const messages = mergeAppended(r.messages, ev.messages, ev.startIndex)
+              if (!messages) {
+                gap = true
+                return r
+              }
+              return { ...r, messages, usageRecords: addUsageRecord(r.usageRecords, ev.usage) }
+            })
+            // missed an update (e.g. the view opened mid-stream): reload the subagent
+            if (gap && viewIdRef.current === agentId) void window.forge.getSubagent(agentId).then((rec) => rec && viewIdRef.current === agentId && setViewRec(rec))
             if (hasResults && viewIdRef.current === agentId) setRefreshKey((k) => k + 1)
             break
           }
           if (ev.messages.length && ev.messages[0]!.role === 'user' && !ev.usage) void refreshSessions()
-          setCurrent((s) => (s ? { ...s, messages: [...s.messages, ...ev.messages], usage: ev.usage ? [...s.usage, ev.usage] : s.usage, updatedAt: Date.now() } : s))
+          let mainGap = false
+          setCurrent((s) => {
+            if (!s) return s
+            const messages = mergeAppended(s.messages, ev.messages, ev.startIndex)
+            if (!messages) {
+              mainGap = true
+              return s
+            }
+            return { ...s, messages, usage: addUsageRecord(s.usage, ev.usage), updatedAt: Date.now() }
+          })
+          if (mainGap) void window.forge.getSession(sessionId).then((s) => s && currentIdRef.current === s.id && setCurrent(s))
           if (hasResults) setRefreshKey((k) => k + 1)
           break
         }
