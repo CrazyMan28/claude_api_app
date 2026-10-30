@@ -1,6 +1,29 @@
 import type { ApiBlock, ApiMessage } from '@shared/types'
 import type { TokenUsage } from '@shared/models'
 
+/** Strip Electron's "Error invoking remote method" prefix. */
+export const cleanErr = (e: unknown): string => String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+
+/** A system-generated user turn (a finished background command job). */
+export function isNotificationText(t: string): boolean {
+  return t.startsWith('<background-job')
+}
+
+export function parseNotification(t: string): { title: string; body: string; status: string | null; jobId: string | null } {
+  const j = /^<background-job job_id="([^"]*)" status="([^"]*)">\n([\s\S]*?)\n?<\/background-job>$/.exec(t.trim())
+  if (!j) return { title: 'Forge', body: t, status: null, jobId: null }
+  const [headline, ...rest] = j[3]!.split('\n')
+  return { title: headline || `Background job ${j[1]} ${j[2]}`, body: rest.join('\n'), status: j[2]!, jobId: j[1]! }
+}
+
+export function fmtDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`
+}
+
 export function fmtCost(n: number | null | undefined, digits = 4): string {
   if (n === null || n === undefined) return 'unknown'
   if (n === 0) return '$0.00'

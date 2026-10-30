@@ -144,6 +144,7 @@ function buildHandlers(): Handlers {
   handle('sessions:rename', (id: string, title: string) => sessions.rename(id, title))
   handle('sessions:delete', async (id: string) => {
     agent.stop(id)
+    await agent.jobs.deleteSession(id)
     await sessions.delete(id)
   })
   handle('sessions:update', async (id: string, patch: Partial<Pick<Session, 'model' | 'effort' | 'projectDir'>>) => {
@@ -170,6 +171,28 @@ function buildHandlers(): Handlers {
   handle('agent:approval', (requestId: string, decision: ApprovalDecision) => agent.respondApproval(requestId, decision))
   handle('agent:runningSessions', () => agent.runningSessionIds())
   handle('agent:pendingApprovals', () => agent.pendingApprovals())
+  // background command jobs
+  const jobId = (v: unknown): string => {
+    if (typeof v !== 'string' || !/^job-[0-9a-f]{8}$/.test(v)) throw new Error('Invalid job id.')
+    return v
+  }
+  handle('jobs:list', (sid: string) => agent.jobs.list(String(sid)))
+  handle('jobs:output', (jid: string, offset?: number) => {
+    const off = offset === undefined || offset === null ? undefined : Number(offset)
+    if (off !== undefined && (!Number.isInteger(off) || off < 0)) throw new Error('Invalid offset.')
+    return agent.jobs.output(jobId(jid), { offset: off, maxChars: 100_000 })
+  })
+  handle('jobs:kill', async (jid: string) => {
+    // quiet: the agent learns about it with the next message instead of being started for it
+    const r = await agent.jobs.terminate(jobId(jid), 'cancelled', { quiet: true, note: 'Cancelled by the user.' })
+    if (!r) throw new Error('That job no longer exists.')
+    return r
+  })
+  handle('jobs:extend', (jid: string, secs: number) => {
+    const n = Number(secs)
+    if (!Number.isInteger(n) || n < 1) throw new Error('Invalid runtime.')
+    return agent.jobs.extend(jobId(jid), n)
+  })
   handle('projects:list', () => knownProjects())
   handle('dialog:pickDirectory', async () => {
     if (process.env.FORGE_E2E_PROJECT_DIR) return process.env.FORGE_E2E_PROJECT_DIR // automated UI tests only
@@ -228,8 +251,16 @@ app.whenReady().then(async () => {
     streamer: () => {
       const key = settings.getApiKey()
       return key ? sdkStreamer(makeClient(key)) : null
+    },
+    jobsDir: join(dataDir(), 'jobs'),
+    // redacted from command output before it is stored, shown or sent to the model
+    secrets: () => {
+      const k = settings.getApiKey()
+      return k ? [k] : []
     }
   })
+  // jobs of a previous run are no longer supervised: recorded as interrupted, never "running"
+  await agent.init().catch(() => undefined)
   // Strict CSP for the renderer (no remote code, no inline scripts).
   electronSession.defaultSession.webRequest.onHeadersReceived((details, cb) => {
     cb({
@@ -257,7 +288,12 @@ app.whenReady().then(async () => {
   })
 })
 
-app.on('before-quit', () => void remote?.dispose())
+app.on('before-quit', () => {
+  // Lifecycle policy: running commands are stopped (with their child processes) when Forge
+  // quits and recorded as interrupted; nothing keeps running unsupervised.
+  agent?.shutdown()
+  void remote?.dispose()
+})
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()

@@ -37,6 +37,29 @@ export function message(content: Block[], stop_reason: string, extra: Partial<An
   } as Anthropic.Beta.BetaMessage
 }
 
+/** Answers each request with a handler (n = 1-based request number); records every request. */
+export class RoutedStreamer implements MessageStreamer {
+  requests: Anthropic.Beta.MessageCreateParamsNonStreaming[] = []
+  constructor(private handler: (params: Anthropic.Beta.MessageCreateParamsNonStreaming, signal: AbortSignal, n: number) => Promise<Anthropic.Beta.BetaMessage> | Anthropic.Beta.BetaMessage) {}
+  async stream(params: Anthropic.Beta.MessageCreateParamsNonStreaming, signal: AbortSignal, onEvent: (ev: Anthropic.Beta.BetaRawMessageStreamEvent) => void): Promise<Anthropic.Beta.BetaMessage> {
+    this.requests.push(structuredClone(params))
+    const msg = await this.handler(params, signal, this.requests.length)
+    msg.content.forEach((b, index) => {
+      onEvent({ type: 'content_block_start', index, content_block: b } as Anthropic.Beta.BetaRawMessageStreamEvent)
+      if (b.type === 'text') onEvent({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: b.text } } as Anthropic.Beta.BetaRawMessageStreamEvent)
+    })
+    return msg
+  }
+}
+
+export async function waitFor(cond: () => boolean | Promise<boolean>, ms = 20_000): Promise<void> {
+  const start = Date.now()
+  while (!(await cond())) {
+    if (Date.now() - start > ms) throw new Error('timeout waiting for condition')
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
+
 /** Replays scripted responses; records every request it received. */
 export class ScriptedStreamer implements MessageStreamer {
   requests: Anthropic.Beta.MessageCreateParamsNonStreaming[] = []

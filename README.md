@@ -63,10 +63,11 @@ Add these repository secrets (Settings → Secrets and variables → Actions): `
 ## Features
 
 - **Coding agent loop.** Streams `messages.stream` responses and runs tools until the task is done: `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`, `run_command` (on Windows PowerShell 7 if installed, otherwise Windows PowerShell; bash on Linux), `git_status`, `git_diff` and `git_log`. Tool inputs are validated with zod and confined to the project folder; symlink and junction escapes are refused.
+- **Commands never hang the agent.** A command still running after its foreground timeout keeps running as a background job and Claude gets its job id right away; it is notified when the job ends and can check, wait for (bounded), stop or extend jobs (`command_status`, `command_output`, `command_wait`, `command_kill`, `command_extend_timeout`, `command_list`). Every job has a maximum runtime after which its whole process tree is terminated. The side panel's Jobs tab shows live output. See [docs/command-reliability.md](docs/command-reliability.md).
 - **Subagents.** The `task` tool lets Claude hand broad exploration to a read-only subagent. The subagent's model and effort are configurable; the default is Sonnet 5.5 at medium effort.
 - **Models.** Claude Opus 5.5 is the default. Fable 5.1, Sonnet 5.5, Haiku 5.5, Opus 5, Fable 5, Sonnet 5, Opus 4.8 and Opus 4.7 are also available. Effort can be low, medium, high, xhigh or max, with adaptive thinking and summarized thinking shown live.
 - **Approvals.** Four modes: ask before edits and commands, auto-approve edits, auto-approve everything, or read-only. Approval cards show the exact diff or command. Keys: `Y` approve, `N` deny, plus "always allow" for the rest of the session.
-- **Controls.** Stop (Esc) kills running commands and keeps the partial answer. Continue resumes after a stop, the output limit, the step limit or an error.
+- **Controls.** Stop (Esc) kills running commands (configurable for background jobs) and keeps the partial answer. Continue resumes after a stop, the output limit, the step limit or an error.
 - **Sessions.** Create, rename (double-click), delete, search and resume sessions. The full API history is saved to disk, including thinking signatures, so resumed conversations remain valid for the API.
 - **Spending.**
   - Every request's token usage (input, output, cache reads and writes) is recorded, and its cost is estimated from Anthropic's published prices.

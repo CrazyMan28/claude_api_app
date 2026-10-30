@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { promises as fs } from 'node:fs'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS } from '@shared/models'
-import type { ApprovalMode, PublicSettings, Settings } from '@shared/types'
+import type { ApprovalMode, JobSettings, PublicSettings, Settings } from '@shared/types'
 import { readJson, writeFileAtomic } from './fsutil'
 
 /** Encrypts the API key at rest. In the app this is Electron safeStorage (DPAPI on Windows). */
@@ -11,6 +11,16 @@ export interface SecretCipher {
   decrypt(data: Buffer): string
 }
 
+export const DEFAULT_JOBS: JobSettings = {
+  defaultForegroundSeconds: 120,
+  maxForegroundSeconds: 600,
+  defaultMaxRuntimeSeconds: 1800,
+  maxRuntimeCapSeconds: 4 * 3600,
+  maxConcurrentJobs: 8,
+  stopPolicy: 'kill',
+  autoContinue: true
+}
+
 export const DEFAULT_SETTINGS: Settings = {
   defaultModel: DEFAULT_MODEL,
   defaultEffort: DEFAULT_EFFORT,
@@ -18,6 +28,7 @@ export const DEFAULT_SETTINGS: Settings = {
   refusalFallback: true,
   subagentModel: 'claude-sonnet-5-5',
   subagentEffort: 'medium',
+  jobs: DEFAULT_JOBS,
   maxStepsPerRun: 80,
   limitPerSession: 0,
   limitDaily: 0,
@@ -28,6 +39,29 @@ export const DEFAULT_SETTINGS: Settings = {
 
 const APPROVAL_MODES: ApprovalMode[] = ['ask', 'auto-edits', 'auto', 'read-only']
 
+const num = (v: unknown, min: number, max: number): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : undefined)
+
+export function sanitizeJobs(patch: unknown, base: JobSettings): JobSettings {
+  const out: JobSettings = { ...base }
+  if (!patch || typeof patch !== 'object') return out
+  const p = patch as Partial<JobSettings>
+  const int = (v: unknown, min: number, max: number): number | undefined => {
+    const n = num(v, min, max)
+    return n === undefined ? undefined : Math.round(n)
+  }
+  out.maxRuntimeCapSeconds = int(p.maxRuntimeCapSeconds, 60, 7 * 86400) ?? out.maxRuntimeCapSeconds
+  out.maxForegroundSeconds = int(p.maxForegroundSeconds, 5, 3600) ?? out.maxForegroundSeconds
+  out.defaultForegroundSeconds = int(p.defaultForegroundSeconds, 1, 3600) ?? out.defaultForegroundSeconds
+  out.defaultMaxRuntimeSeconds = int(p.defaultMaxRuntimeSeconds, 10, 7 * 86400) ?? out.defaultMaxRuntimeSeconds
+  out.maxConcurrentJobs = int(p.maxConcurrentJobs, 1, 64) ?? out.maxConcurrentJobs
+  if (p.stopPolicy === 'kill' || p.stopPolicy === 'keep') out.stopPolicy = p.stopPolicy
+  if (typeof p.autoContinue === 'boolean') out.autoContinue = p.autoContinue
+  // keep the values consistent: defaults within their caps
+  out.defaultForegroundSeconds = Math.min(out.defaultForegroundSeconds, out.maxForegroundSeconds)
+  out.defaultMaxRuntimeSeconds = Math.min(out.defaultMaxRuntimeSeconds, out.maxRuntimeCapSeconds)
+  return out
+}
+
 function sanitize(patch: Partial<Settings>, base: Settings): Settings {
   const out: Settings = { ...base }
   if (typeof patch.defaultModel === 'string' && patch.defaultModel.trim()) out.defaultModel = patch.defaultModel.trim()
@@ -36,8 +70,7 @@ function sanitize(patch: Partial<Settings>, base: Settings): Settings {
   if (typeof patch.refusalFallback === 'boolean') out.refusalFallback = patch.refusalFallback
   if (typeof patch.subagentModel === 'string' && patch.subagentModel.trim()) out.subagentModel = patch.subagentModel.trim()
   if (patch.subagentEffort && EFFORTS.includes(patch.subagentEffort)) out.subagentEffort = patch.subagentEffort
-  const num = (v: unknown, min: number, max: number): number | undefined =>
-    typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : undefined
+  out.jobs = sanitizeJobs(patch.jobs, base.jobs)
   out.maxStepsPerRun = num(patch.maxStepsPerRun, 1, 1000) ?? out.maxStepsPerRun
   out.limitPerSession = num(patch.limitPerSession, 0, 1e6) ?? out.limitPerSession
   out.limitDaily = num(patch.limitDaily, 0, 1e6) ?? out.limitDaily
@@ -81,7 +114,7 @@ export class SettingsStore {
   }
 
   get(): Settings {
-    return { ...this.settings }
+    return { ...this.settings, jobs: { ...this.settings.jobs } }
   }
 
   getApiKey(): string | null {
