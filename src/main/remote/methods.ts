@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { EFFORTS } from '@shared/models'
+import type { PublicSettings } from '@shared/types'
 import type { RemoteMethod } from './server'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -8,19 +9,34 @@ export type Handlers = Record<string, (...args: any[]) => unknown>
 const id = z.string().min(1).max(200)
 const text = z.string().max(200_000)
 const dir = z.string().min(1).max(4096)
+const profileId = z.string().regex(/^[0-9a-f-]{36}$/).nullable()
 const sessionPatch = z
   .object({
     model: z.string().min(1).max(200).optional(),
     effort: z.enum(EFFORTS as [string, ...string[]]).optional(),
-    projectDir: dir.nullable().optional()
+    projectDir: dir.nullable().optional(),
+    profileId: profileId.optional()
   })
   .strict()
+export const answersSchema = z
+  .array(
+    z
+      .object({
+        id: z.string().min(1).max(20),
+        selected: z.array(z.string().max(200)).max(10),
+        other: z.string().max(2000).optional(),
+        text: z.string().max(10_000).optional()
+      })
+      .strict()
+  )
+  .max(6)
 
 /**
- * What the phone may call. Everything else (API key, settings changes, native dialogs,
- * opening URLs, remote-access management) is only reachable from the PC itself.
- * Project folders are limited to ones already used on the PC, so a phone can never point
- * the agent or the git panels at an arbitrary path.
+ * What the phone may call. Everything else (API keys and profiles management, settings changes,
+ * MCP servers, plugins, native dialogs, opening URLs, remote-access management) is only
+ * reachable from the PC itself. Project folders are limited to ones already used on the PC, so
+ * a phone can never point the agent or the git panels at an arbitrary path; subagent worktrees
+ * are only reachable through their agent id (the path is resolved on the PC).
  */
 export function remoteMethods(h: Handlers, knownProjects: () => Promise<string[]>, unpair: (deviceId: string) => Promise<void>): Record<string, RemoteMethod> {
   const known = async (d: string | null | undefined): Promise<void> => {
@@ -33,10 +49,14 @@ export function remoteMethods(h: Handlers, knownProjects: () => Promise<string[]
   })
   const call = (channel: string) => (args: unknown[]) => h[channel]!(...args)
   return {
-    'settings:get': m(z.tuple([]), async () => ({ ...((await h['settings:get']!()) as object), keyHint: null })),
+    // never the key hints: the phone only learns which profiles exist, by name
+    'settings:get': m(z.tuple([]), async () => {
+      const s = (await h['settings:get']!()) as PublicSettings
+      return { ...s, keyHint: null, profiles: (s.profiles ?? []).map((p) => ({ ...p, keyHint: null })) }
+    }),
     'sessions:list': m(z.tuple([]), call('sessions:list')),
     'sessions:get': m(z.tuple([id]), call('sessions:get')),
-    'sessions:create': m(z.tuple([z.object({ projectDir: dir.nullable().optional() }).strict().optional()]), async ([opts]) => {
+    'sessions:create': m(z.tuple([z.object({ projectDir: dir.nullable().optional(), profileId: profileId.optional() }).strict().optional()]), async ([opts]) => {
       await known(opts?.projectDir)
       return h['sessions:create']!(opts)
     }),
@@ -53,6 +73,19 @@ export function remoteMethods(h: Handlers, knownProjects: () => Promise<string[]
     'agent:runningSessions': m(z.tuple([]), call('agent:runningSessions')),
     'agent:pendingApprovals': m(z.tuple([]), call('agent:pendingApprovals')),
     'agent:approval': m(z.tuple([id, z.enum(['approve', 'deny', 'always'])]), call('agent:approval')),
+    'agent:pendingQuestions': m(z.tuple([]), call('agent:pendingQuestions')),
+    'agent:answerQuestion': m(z.tuple([id, answersSchema]), ([qid, answers]) => h['agent:answerQuestion']!(qid, answers, 'phone')),
+    'agent:cancelQuestion': m(z.tuple([id]), call('agent:cancelQuestion')),
+    'subagents:list': m(z.tuple([id]), call('subagents:list')),
+    'subagents:get': m(z.tuple([id]), call('subagents:get')),
+    'subagents:cancel': m(z.tuple([id]), call('subagents:cancel')),
+    'subagents:retry': m(z.tuple([id]), call('subagents:retry')),
+    'subagents:git': m(z.tuple([id]), call('subagents:git')),
+    'usage:session': m(z.tuple([id]), call('usage:session')),
+    'plugins:commands': m(z.tuple([dir.nullable()]), async ([d]) => {
+      await known(d)
+      return h['plugins:commands']!(d)
+    }),
     'git:status': m(z.tuple([dir]), async ([d]) => {
       await known(d)
       return h['git:status']!(d)
