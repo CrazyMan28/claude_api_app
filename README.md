@@ -184,3 +184,5 @@ CI (`.github/workflows/release.yml`) does the following on every push:
 - Builds the Linux AppImage and .deb, smoke-tests the packaged app and uploads them as artifacts.
 - Builds the Android APK (`Forge-Android-<version>.apk`) and uploads it as an artifact.
 - On `main`, also publishes a GitHub Release `v1.0.<run>` with the installer, the portable EXE, the AppImage, the .deb and the APK.
+
+To trigger a fresh release build, merge a pull request into `main`; the workflow runs on pushes to that branch.
