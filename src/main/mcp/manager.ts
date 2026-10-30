@@ -165,11 +165,14 @@ export class McpManager implements McpToolProvider {
         else throw e
       }
     } catch (e) {
-      const needsAuth = e instanceof UnauthorizedError || e instanceof NeedsAuthError || (e as Error)?.name === 'NeedsAuthError'
+      const http401 = (e instanceof StreamableHTTPError && e.code === 401) || /HTTP 401|\b401\b.*Unauthorized/.test(String((e as Error)?.message))
+      const needsAuth = e instanceof UnauthorizedError || e instanceof NeedsAuthError || (e as Error)?.name === 'NeedsAuthError' || http401
       const message = needsAuth
         ? cfg.oauth
           ? 'Sign-in required: press Sign in.'
-          : 'The server requires OAuth sign-in. Turn on OAuth for this server, then sign in.'
+          : http401 && (cfg.hasBearer || cfg.headerNames.length)
+            ? 'The server rejected the saved credentials (401). Check the token or header value.'
+            : 'The server requires authentication (401). Add a bearer token or header, or turn on OAuth sign-in.'
         : this.describeError(e)
       this.setStatus(id, { state: needsAuth ? 'needs_auth' : 'error', error: message, toolCount: 0 })
       throw new Error(`${cfg.name}: ${message}`)

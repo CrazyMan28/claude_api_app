@@ -82,7 +82,9 @@ interface ProcResult {
 
 function runHookProcess(command: string, cwd: string, env: NodeJS.ProcessEnv, stdin: string, timeoutMs: number, signal: AbortSignal): Promise<ProcResult> {
   return new Promise((resolve) => {
-    const sh = shellFor(command)
+    // PowerShell -Command reports any failing native program as exit code 1; hooks rely on the
+    // exact code (2 = block), so pass the program's own exit code through.
+    const sh = shellFor(process.platform === 'win32' ? `${command}\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }` : command)
     let stdout = ''
     let stderr = ''
     let timedOut = false

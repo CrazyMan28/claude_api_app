@@ -63,7 +63,11 @@ export class ForgeOAuthProvider implements OAuthClientProvider {
 
   clientInformation(): OAuthClientInformationMixed | undefined {
     if (this.opts.clientId) return { client_id: this.opts.clientId }
-    return this.store.getSecrets(this.serverId).oauth?.client as OAuthClientInformationMixed | undefined
+    const client = this.store.getSecrets(this.serverId).oauth?.client as OAuthClientInformationMixed | undefined
+    // A background connection must never register a client (it has no real redirect URI):
+    // only an interactive sign-in performs dynamic client registration.
+    if (!client && !this.opts.interactive) throw new NeedsAuthError()
+    return client
   }
 
   async saveClientInformation(info: OAuthClientInformationMixed): Promise<void> {

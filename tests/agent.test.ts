@@ -5,6 +5,7 @@ import { Agent } from '../src/main/agent/agent'
 import { SettingsStore } from '../src/main/store/settings'
 import { SessionStore } from '../src/main/store/sessions'
 import { Ledger } from '../src/main/store/ledger'
+import { SubagentStore } from '../src/main/store/subagents'
 import type { AgentEvent } from '../src/shared/types'
 import { ScriptedStreamer, fakeCipher, message, tempDir } from './helpers'
 
@@ -13,10 +14,11 @@ let projectDir: string
 let settings: SettingsStore
 let sessions: SessionStore
 let ledger: Ledger
+let subagentStore: SubagentStore
 let events: AgentEvent[]
 
-function makeAgent(streamer: ScriptedStreamer): Agent {
-  return new Agent({ settings, sessions, ledger, streamer: () => streamer, emit: (_id, ev) => events.push(ev), platform: 'linux' })
+function makeAgent(streamer: import('../src/main/agent/agent').MessageStreamer): Agent {
+  return new Agent({ settings, sessions, ledger, subagentStore, worktreeRoot: tempDir('forge-wt-'), streamer: () => streamer, emit: (_id, ev) => events.push(ev), platform: 'linux' })
 }
 
 beforeEach(async () => {
@@ -27,6 +29,7 @@ beforeEach(async () => {
   sessions = new SessionStore(dataDir)
   ledger = new Ledger(dataDir)
   await ledger.load()
+  subagentStore = new SubagentStore(dataDir)
   events = []
 })
 
@@ -229,19 +232,22 @@ describe('agent loop', () => {
     expect(lastEnd().error).toMatch(/Daily spending limit/)
   })
 
-  it('runs a read-only subagent through the task tool', async () => {
+  it('runs a subagent with the parent tools (minus ask_user_question) through the task tool', async () => {
     writeFileSync(join(projectDir, 'x.md'), '# secret plan\n')
     const streamer = new ScriptedStreamer([
       () => message([{ type: 'tool_use', id: 'task1', name: 'task', input: { description: 'find plan', prompt: 'Find the plan' } }], 'tool_use'),
       (params) => {
         expect(params.model).toBe('claude-sonnet-5-5')
-        expect(params.tools!.map((t) => (t as { name: string }).name)).not.toContain('write_file')
+        const names = params.tools!.map((t) => (t as { name: string }).name)
+        expect(names).toContain('write_file')
+        expect(names).toContain('run_command')
+        expect(names).not.toContain('ask_user_question')
         return message([{ type: 'tool_use', id: 'sub1', name: 'grep', input: { pattern: 'plan' } }], 'tool_use', { model: 'claude-sonnet-5-5' })
       },
       () => message([{ type: 'text', text: 'Plan is in x.md:1' }], 'end_turn', { model: 'claude-sonnet-5-5' }),
       (params) => {
         const r = (params.messages.at(-1)!.content as { content: string }[])[0]!
-        expect(r.content).toBe('Plan is in x.md:1')
+        expect(r.content).toContain('Plan is in x.md:1')
         return message([{ type: 'text', text: 'Found it.' }], 'end_turn')
       }
     ])
@@ -250,9 +256,13 @@ describe('agent loop', () => {
     await agent.send(s.id, 'where is the plan?')
     expect(lastEnd().status).toBe('completed')
     const saved = (await sessions.get(s.id))!
-    expect(saved.toolMeta['task1']!.subagent!.steps).toBe(2)
-    // subagent requests are counted in the ledger too
+    const agentId = saved.toolMeta['task1']!.agentId!
+    const rec = (await subagentStore.get(agentId))!
+    expect(rec.steps).toBe(2)
+    expect(rec.status).toBe('completed')
+    // subagent requests are counted in the ledger too, attributed to the subagent
     expect(ledger.summary().allTime.requests).toBe(4)
+    expect(ledger.sessionUsage(s.id).byAgent[agentId]!.requests).toBe(2)
   })
 
   it('without a project, sends no tools', async () => {
@@ -319,7 +329,7 @@ describe('stop keeps partial text', () => {
         return new Promise((_res, rej) => signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' }))))
       }
     }
-    const agent = new Agent({ settings, sessions, ledger, streamer: () => streamer, emit: (_id, ev) => events.push(ev), platform: 'linux' })
+    const agent = makeAgent(streamer)
     const s = await sessions.create({ projectDir, model: 'claude-opus-5-5', effort: 'high' })
     const run = agent.send(s.id, 'go')
     // stop only once the partial text has streamed (a fixed delay races slow CI runners)

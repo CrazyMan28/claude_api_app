@@ -14,6 +14,30 @@ export async function repoRoot(dir: string): Promise<string | null> {
 }
 
 /**
+ * Run git commands against a private copy of a work tree's index, staged with the full working
+ * tree (`add -A`). The real index is never modified, so this never races with the user's or an
+ * agent's own git commands (no index.lock contention), and copying the index keeps `add -A` fast.
+ */
+async function withWorkingTreeIndex<T>(dir: string, fn: (env: NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
+  const tmpIndex = join(tmpdir(), `forge-index-${randomUUID()}`)
+  const env = { GIT_INDEX_FILE: tmpIndex }
+  try {
+    const p = await git(dir, ['rev-parse', '--git-path', 'index'])
+    const real = p.ok ? resolve(dir, p.out.trim()) : null
+    const copied = real ? await fs.copyFile(real, tmpIndex).then(() => true, () => false) : false
+    if (!copied) {
+      const rt = await git(dir, ['read-tree', 'HEAD'], undefined, env)
+      if (!rt.ok) throw new Error(`git read-tree failed: ${rt.err}`)
+    }
+    const add = await git(dir, ['add', '-A'], undefined, env)
+    if (!add.ok) throw new Error(`git add failed: ${add.err}`)
+    return await fn(env)
+  } finally {
+    await fs.rm(tmpIndex, { force: true })
+  }
+}
+
+/**
  * Commit object holding the full current working tree (tracked changes AND untracked,
  * non-ignored files) on top of HEAD, built through a temporary index so the user's index
  * and working tree are never touched. Returns HEAD itself when the tree is clean.
@@ -22,14 +46,7 @@ async function snapshotCommit(root: string): Promise<{ commit: string; dirty: bo
   const head = await git(root, ['rev-parse', '--verify', 'HEAD'])
   if (!head.ok) throw new Error('The worktree strategy needs a repository with at least one commit.')
   const headSha = head.out.trim()
-  const tmpIndex = join(tmpdir(), `forge-index-${randomUUID()}`)
-  const env = { GIT_INDEX_FILE: tmpIndex }
-  try {
-    const steps: string[][] = [['read-tree', 'HEAD'], ['add', '-A']]
-    for (const s of steps) {
-      const r = await git(root, s, undefined, env)
-      if (!r.ok) throw new Error(`git ${s[0]} failed: ${r.err}`)
-    }
+  return withWorkingTreeIndex(root, async (env) => {
     const tree = await git(root, ['write-tree'], undefined, env)
     if (!tree.ok) throw new Error(`git write-tree failed: ${tree.err}`)
     const headTree = await git(root, ['rev-parse', 'HEAD^{tree}'])
@@ -37,9 +54,7 @@ async function snapshotCommit(root: string): Promise<{ commit: string; dirty: bo
     const c = await git(root, [...IDENT, 'commit-tree', tree.out.trim(), '-p', headSha, '-m', 'Forge: snapshot of uncommitted changes for a subagent worktree'])
     if (!c.ok) throw new Error(`git commit-tree failed: ${c.err}`)
     return { commit: c.out.trim(), dirty: true }
-  } finally {
-    await fs.rm(tmpIndex, { force: true })
-  }
+  })
 }
 
 /**
@@ -59,16 +74,16 @@ export async function createWorktree(projectDir: string, dest: string, branch: s
   return { info: { path: dest, branch, baseCommit: commit, repoRoot: root, state: 'active', snapshotOfUncommitted: dirty }, workDir }
 }
 
-/** Stage everything in the worktree (its own index) and return the binary diff against the base. */
+/** Everything the worktree changed relative to its base (untracked files included), as a binary diff. */
 export async function worktreeDiff(info: WorktreeInfo, opts: { stat?: boolean } = {}): Promise<string> {
-  const add = await git(info.path, ['add', '-A'])
-  if (!add.ok) throw new Error(`git add failed in the worktree: ${add.err}`)
-  const args = ['diff', '--cached', '--no-ext-diff', '--binary']
-  if (opts.stat) args.push('--stat')
-  args.push(info.baseCommit)
-  const d = await git(info.path, args)
-  if (!d.ok) throw new Error(`git diff failed in the worktree: ${d.err}`)
-  return d.out
+  return withWorkingTreeIndex(info.path, async (env) => {
+    const args = ['diff', '--cached', '--no-ext-diff', '--binary']
+    if (opts.stat) args.push('--stat')
+    args.push(info.baseCommit)
+    const d = await git(info.path, args, undefined, env)
+    if (!d.ok) throw new Error(`git diff failed in the worktree: ${d.err}`)
+    return d.out
+  })
 }
 
 export async function worktreeLog(info: WorktreeInfo): Promise<GitCommit[]> {
