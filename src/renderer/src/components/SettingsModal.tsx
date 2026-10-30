@@ -1,13 +1,23 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { motion } from 'framer-motion'
-import { CheckCircle2, ExternalLink, Eye, EyeOff, KeyRound, Loader2, LogOut, Monitor, ShieldCheck, Trash2, Wifi, WifiOff, X, XCircle } from 'lucide-react'
-import type { ApiKeyTestResult, ApprovalMode, MobileBridge, PublicSettings, Settings } from '@shared/types'
+import { Bell, Bot, KeyRound, LogOut, Monitor, Package, Plug, Settings2, Smartphone, Wifi, WifiOff, X } from 'lucide-react'
+import type { ApprovalMode, MobileBridge, PublicSettings, Settings, SubagentSettings } from '@shared/types'
 import { EFFORTS, MODELS, findModel, type Effort } from '@shared/models'
 import { RemoteSection } from './RemoteSection'
+import { ProfilesSection } from './settings/ProfilesSection'
+import { SubagentSection } from './settings/SubagentSection'
+import { McpSection } from './settings/McpSection'
+import { PluginsSection } from './settings/PluginsSection'
+import { cleanErr } from '../lib'
+
+export type SettingsTab = 'general' | 'profiles' | 'subagents' | 'mcp' | 'plugins' | 'phone'
 
 interface Props {
   settings: PublicSettings
   availableModels: string[] | null
+  /** project of the open session (for per-project MCP choices) */
+  projectDir: string | null
+  initialTab?: SettingsTab
   onClose(): void
   onChange(s: PublicSettings): void
   onModels(ids: string[]): void
@@ -40,12 +50,18 @@ export function ModelOptions({ available }: { available: string[] | null }) {
   )
 }
 
-export function SettingsModal({ settings, availableModels, onClose, onChange, onModels }: Props) {
-  const [key, setKey] = useState('')
-  const [show, setShow] = useState(false)
-  const [busy, setBusy] = useState(false)
+const TABS: { id: SettingsTab; label: string; icon: ReactNode }[] = [
+  { id: 'general', label: 'General', icon: <Settings2 size={14} /> },
+  { id: 'profiles', label: 'API profiles', icon: <KeyRound size={14} /> },
+  { id: 'subagents', label: 'Subagents', icon: <Bot size={14} /> },
+  { id: 'mcp', label: 'MCP servers', icon: <Plug size={14} /> },
+  { id: 'plugins', label: 'Plugins', icon: <Package size={14} /> },
+  { id: 'phone', label: 'Phone', icon: <Smartphone size={14} /> }
+]
+
+export function SettingsModal({ settings, availableModels, projectDir, initialTab, onClose, onChange, onModels }: Props) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab ?? (settings.hasApiKey ? 'general' : 'profiles'))
   const [error, setError] = useState<string | null>(null)
-  const [test, setTest] = useState<ApiKeyTestResult | null>(null)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -56,35 +72,13 @@ export function SettingsModal({ settings, availableModels, onClose, onChange, on
   }, [onClose])
 
   const update = async (patch: Partial<Settings>): Promise<void> => {
-    onChange(await window.forge.updateSettings(patch))
-  }
-
-  const runTest = async (): Promise<void> => {
-    setBusy(true)
-    setTest(null)
     try {
-      const r = await window.forge.testApiKey()
-      setTest(r)
-      if (r.models) onModels(r.models)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const saveKey = async (): Promise<void> => {
-    setError(null)
-    setBusy(true)
-    try {
-      onChange(await window.forge.setApiKey(key))
-      setKey('')
+      onChange(await window.forge.updateSettings(patch))
     } catch (e) {
-      setError((e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
-      setBusy(false)
-      return
+      setError(cleanErr(e))
     }
-    setBusy(false)
-    await runTest()
   }
+  const updateSub = (patch: Partial<SubagentSettings>): Promise<void> => update({ subagents: { ...settings.subagents, ...patch } })
 
   const num = (v: string): number => {
     const n = Number(v)
@@ -93,7 +87,7 @@ export function SettingsModal({ settings, availableModels, onClose, onChange, on
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <motion.div className="modal" initial={{ opacity: 0, y: 16, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ type: 'spring', stiffness: 360, damping: 30 }}>
+      <motion.div className={`modal ${window.forge.mobile ? '' : 'wide'}`} initial={{ opacity: 0, y: 16, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ type: 'spring', stiffness: 360, damping: 30 }}>
         <div className="modal-head">
           <h2>Settings</h2>
           <button className="icon-btn" onClick={onClose} title="Close (Esc)">
@@ -103,169 +97,117 @@ export function SettingsModal({ settings, availableModels, onClose, onChange, on
         {window.forge.mobile ? (
           <MobileSettingsBody bridge={window.forge.mobile} settings={settings} />
         ) : (
-        <div className="modal-body">
-          <section className="field-group">
-            <h3>
-              <KeyRound size={13} /> Anthropic API key
-            </h3>
-            <div className="key-card">
-              {settings.hasApiKey ? (
-                <div className="input-row">
-                  <ShieldCheck size={16} style={{ color: 'var(--ok)' }} />
-                  <span style={{ flex: 1 }}>
-                    Saved: <code>{settings.keyHint}</code> <span className="muted">· encrypted with {window.forge.platform === 'win32' ? 'Windows DPAPI' : 'the OS keychain'}</span>
-                  </span>
-                  <button className="btn" onClick={() => void runTest()} disabled={busy}>
-                    {busy ? <Loader2 size={14} className="spin" /> : null} Test
-                  </button>
-                  <button
-                    className="btn danger"
-                    onClick={async () => {
-                      if (confirm('Remove the saved API key?')) {
-                        onChange(await window.forge.clearApiKey())
-                        setTest(null)
-                      }
-                    }}
-                  >
-                    <Trash2 size={14} /> Remove
-                  </button>
-                </div>
-              ) : (
-                <div className="muted">
-                  Paste an API key from the Claude Console (API keys page). It is encrypted with {window.forge.platform === 'win32' ? 'your Windows account (DPAPI)' : 'the OS keychain'} and never leaves this computer except to authenticate requests to api.anthropic.com.
-                </div>
-              )}
-              <div className="input-row">
-                <input
-                  className="input mono"
-                  type={show ? 'text' : 'password'}
-                  placeholder={settings.hasApiKey ? 'Paste a new key to replace it' : 'sk-ant-api03-…'}
-                  value={key}
-                  onChange={(e) => setKey(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && key && void saveKey()}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <button className="icon-btn" onClick={() => setShow(!show)} title={show ? 'Hide' : 'Show'}>
-                  {show ? <EyeOff size={15} /> : <Eye size={15} />}
+          <div className="settings-layout">
+            <nav className="settings-nav" aria-label="Settings sections">
+              {TABS.map((t) => (
+                <button key={t.id} className={`settings-tab ${tab === t.id ? 'on' : ''}`} onClick={() => setTab(t.id)} data-tab={t.id}>
+                  {t.icon} {t.label}
                 </button>
-                <button className="btn primary" disabled={!key.trim() || busy} onClick={() => void saveKey()}>
-                  Save & test
-                </button>
-              </div>
+              ))}
+            </nav>
+            <div className="modal-body">
               {error && (
                 <div className="test-result err">
-                  <XCircle size={14} /> {error}
+                  {error}{' '}
+                  <button className="link" onClick={() => setError(null)}>
+                    dismiss
+                  </button>
                 </div>
               )}
-              {test && (
-                <div className={`test-result ${test.ok ? 'ok' : 'err'}`}>
-                  {test.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />} <span>{test.message}</span>
-                </div>
+              {tab === 'profiles' && <ProfilesSection settings={settings} onChange={onChange} onModels={onModels} />}
+              {tab === 'general' && (
+                <>
+                  <section className="field-group">
+                    <h3>Model defaults for new sessions</h3>
+                    <div className="field">
+                      <label>Model</label>
+                      <select className="input" value={settings.defaultModel} onChange={(e) => void update({ defaultModel: e.target.value })}>
+                        <ModelOptions available={availableModels} />
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Thinking effort</label>
+                      <select className="input" value={settings.defaultEffort} onChange={(e) => void update({ defaultEffort: e.target.value as Effort })}>
+                        {EFFORTS.map((e) => (
+                          <option key={e} value={e}>
+                            {e}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="help">Higher effort means deeper reasoning and more output tokens. "high" is a strong default for coding; "xhigh"/"max" for the hardest problems.</div>
+                    </div>
+                    <div className="field">
+                      <label>Refusal fallback</label>
+                      <button className={`toggle ${settings.refusalFallback ? 'on' : ''}`} onClick={() => void update({ refusalFallback: !settings.refusalFallback })} aria-label="toggle fallback" />
+                      <div className="help">If a safety classifier declines a request, let the API retry it on Anthropic's recommended fallback model (fallbacks: "default"). Billed at that model's rates.</div>
+                    </div>
+                  </section>
+
+                  <section className="field-group">
+                    <h3>Agent</h3>
+                    <div className="field">
+                      <label>Approvals</label>
+                      <select className="input" value={settings.approvalMode} onChange={(e) => void update({ approvalMode: e.target.value as ApprovalMode })}>
+                        {(Object.keys(APPROVAL_LABELS) as ApprovalMode[]).map((m) => (
+                          <option key={m} value={m}>
+                            {APPROVAL_LABELS[m]}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="help">Applies to the main agent, every subagent, MCP tool calls and plugin hooks (hooks never run in read-only mode).</div>
+                    </div>
+                    <div className="field">
+                      <label>Max requests per run</label>
+                      <input className="input" type="number" min={1} max={1000} value={settings.maxStepsPerRun} onChange={(e) => void update({ maxStepsPerRun: num(e.target.value) || 1 })} />
+                      <div className="help">The agent pauses after this many model requests in one run; press Continue to keep going.</div>
+                    </div>
+                    <div className="field">
+                      <label>Project instructions</label>
+                      <button className={`toggle ${settings.loadProjectClaudeDir ? 'on' : ''}`} onClick={() => void update({ loadProjectClaudeDir: !settings.loadProjectClaudeDir })} aria-label="toggle project claude dir" />
+                      <div className="help">Offer the skills, slash commands and agents in a project's own <code>.claude/</code> folder (never its hooks).</div>
+                    </div>
+                  </section>
+
+                  <section className="field-group">
+                    <h3>Spending limits (USD, estimated · 0 = no limit)</h3>
+                    <div className="field">
+                      <label>Per session</label>
+                      <input className="input" type="number" min={0} step={0.5} value={settings.limitPerSession} onChange={(e) => void update({ limitPerSession: num(e.target.value) })} />
+                    </div>
+                    <div className="field">
+                      <label>Per day</label>
+                      <input className="input" type="number" min={0} step={1} value={settings.limitDaily} onChange={(e) => void update({ limitDaily: num(e.target.value) })} />
+                    </div>
+                    <div className="field">
+                      <label>Per month</label>
+                      <input className="input" type="number" min={0} step={5} value={settings.limitMonthly} onChange={(e) => void update({ limitMonthly: num(e.target.value) })} />
+                      <div className="help">
+                        Checked before every request, including subagents' (requests already in flight count too). A single request can overshoot slightly. For a hard cap enforced by Anthropic, also set a workspace spend limit in the Console. Subagent-specific limits are under Subagents.
+                      </div>
+                    </div>
+                  </section>
+                </>
               )}
-              {!settings.encryptionAvailable && <div className="test-result err">OS-level encryption is unavailable, so keys cannot be stored.{window.forge.platform === 'linux' && ' Install and unlock a keyring (GNOME Keyring or KWallet), then restart Forge.'}</div>}
-              <div className="muted">
-                The test makes one tiny request to Claude Haiku 5.5 (a tiny fraction of a cent) to confirm the key can bill.{' '}
-                <button className="link" onClick={() => void window.forge.openExternal('https://platform.claude.com/settings/keys')}>
-                  Manage keys <ExternalLink size={11} />
-                </button>
-              </div>
+              {tab === 'subagents' && <SubagentSection settings={settings} availableModels={availableModels} update={updateSub} />}
+              {tab === 'mcp' && <McpSection projectDir={projectDir} />}
+              {tab === 'plugins' && <PluginsSection />}
+              {tab === 'phone' && <RemoteSection settings={settings} onChange={onChange} />}
             </div>
-          </section>
-
-          <section className="field-group">
-            <h3>Model defaults for new sessions</h3>
-            <div className="field">
-              <label>Model</label>
-              <select className="input" value={settings.defaultModel} onChange={(e) => void update({ defaultModel: e.target.value })}>
-                <ModelOptions available={availableModels} />
-              </select>
-            </div>
-            <div className="field">
-              <label>Thinking effort</label>
-              <select className="input" value={settings.defaultEffort} onChange={(e) => void update({ defaultEffort: e.target.value as Effort })}>
-                {EFFORTS.map((e) => (
-                  <option key={e} value={e}>
-                    {e}
-                  </option>
-                ))}
-              </select>
-              <div className="help">Higher effort means deeper reasoning and more output tokens. "high" is a strong default for coding; "xhigh"/"max" for the hardest problems.</div>
-            </div>
-            <div className="field">
-              <label>Refusal fallback</label>
-              <button className={`toggle ${settings.refusalFallback ? 'on' : ''}`} onClick={() => void update({ refusalFallback: !settings.refusalFallback })} aria-label="toggle fallback" />
-              <div className="help">If a safety classifier declines a request, let the API retry it on Anthropic's recommended fallback model (fallbacks: "default"). Billed at that model's rates.</div>
-            </div>
-          </section>
-
-          <section className="field-group">
-            <h3>Agent</h3>
-            <div className="field">
-              <label>Approvals</label>
-              <select className="input" value={settings.approvalMode} onChange={(e) => void update({ approvalMode: e.target.value as ApprovalMode })}>
-                {(Object.keys(APPROVAL_LABELS) as ApprovalMode[]).map((m) => (
-                  <option key={m} value={m}>
-                    {APPROVAL_LABELS[m]}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label>Max requests per run</label>
-              <input className="input" type="number" min={1} max={1000} value={settings.maxStepsPerRun} onChange={(e) => void update({ maxStepsPerRun: num(e.target.value) || 1 })} />
-              <div className="help">The agent pauses after this many model requests in one run; press Continue to keep going.</div>
-            </div>
-            <div className="field">
-              <label>Subagent model</label>
-              <select className="input" value={settings.subagentModel} onChange={(e) => void update({ subagentModel: e.target.value })}>
-                <ModelOptions available={availableModels} />
-              </select>
-            </div>
-            <div className="field">
-              <label>Subagent effort</label>
-              <select className="input" value={settings.subagentEffort} onChange={(e) => void update({ subagentEffort: e.target.value as Effort })}>
-                {EFFORTS.map((e) => (
-                  <option key={e} value={e}>
-                    {e}
-                  </option>
-                ))}
-              </select>
-              <div className="help">Subagents explore the codebase with read-only tools when Claude delegates via the task tool.</div>
-            </div>
-          </section>
-
-          <section className="field-group">
-            <h3>Spending limits (USD, estimated · 0 = no limit)</h3>
-            <div className="field">
-              <label>Per session</label>
-              <input className="input" type="number" min={0} step={0.5} value={settings.limitPerSession} onChange={(e) => void update({ limitPerSession: num(e.target.value) })} />
-            </div>
-            <div className="field">
-              <label>Per day</label>
-              <input className="input" type="number" min={0} step={1} value={settings.limitDaily} onChange={(e) => void update({ limitDaily: num(e.target.value) })} />
-            </div>
-            <div className="field">
-              <label>Per month</label>
-              <input className="input" type="number" min={0} step={5} value={settings.limitMonthly} onChange={(e) => void update({ limitMonthly: num(e.target.value) })} />
-              <div className="help">
-                Checked before every request using Forge's own estimates. A single in-flight request can overshoot slightly. For a hard cap enforced by Anthropic, also set a workspace spend limit in the Console.
-              </div>
-            </div>
-          </section>
-
-          <RemoteSection settings={settings} onChange={onChange} />
-        </div>
+          </div>
         )}
       </motion.div>
     </div>
   )
 }
 
-/** Settings in the Android app: the PC owns the API key and the agent settings. */
+/** Settings in the Android app: the PC owns the API keys and the agent settings. */
 function MobileSettingsBody({ bridge, settings }: { bridge: MobileBridge; settings: PublicSettings }) {
   const [online, setOnline] = useState(true)
+  const [notif, setNotif] = useState<{ permission: string; background: boolean; detail: string } | null>(null)
   useEffect(() => bridge.onConnection(setOnline), [bridge])
+  useEffect(() => {
+    void bridge.notifications?.status().then(setNotif)
+  }, [bridge])
   return (
     <div className="modal-body">
       <section className="field-group">
@@ -292,20 +234,51 @@ function MobileSettingsBody({ bridge, settings }: { bridge: MobileBridge; settin
           </button>
         </div>
       </section>
+      {bridge.notifications && (
+        <section className="field-group">
+          <h3>
+            <Bell size={13} /> Notifications
+          </h3>
+          <div className="key-card">
+            <div className="input-row">
+              <Bell size={15} style={{ color: notif?.permission === 'granted' && notif.background ? 'var(--ok)' : 'var(--warn)' }} />
+              <span className="grow" style={{ fontSize: 13 }}>
+                {notif ? notif.detail : 'Checking…'}
+              </span>
+            </div>
+            {notif && (notif.permission !== 'granted' || !notif.background) && notif.permission !== 'unavailable' && (
+              <button
+                className="btn primary"
+                onClick={async () => {
+                  await bridge.notifications!.enable()
+                  setNotif(await bridge.notifications!.status())
+                }}
+              >
+                <Bell size={14} /> Turn on notifications
+              </button>
+            )}
+            <div className="muted" style={{ fontSize: 12 }}>
+              When Claude asks you a question, a notification appears even when Forge is closed. Forge keeps a small background connection to your PC over Tailscale for this (shown as an ongoing notification). Without it, questions only show up when you open Forge.
+            </div>
+          </div>
+        </section>
+      )}
       <section className="field-group">
         <h3>On the PC</h3>
         <div className="key-card">
           <div className="input-row">
             <KeyRound size={15} style={{ color: settings.hasApiKey ? 'var(--ok)' : 'var(--warn)' }} />
-            <span>{settings.hasApiKey ? 'API key saved on the PC (it never leaves the PC)' : 'No API key yet. Add one in Forge on the PC.'}</span>
+            <span>{settings.hasApiKey ? `${settings.profiles.length} API profile${settings.profiles.length === 1 ? '' : 's'} on the PC (keys never leave the PC)` : 'No API key yet. Add one in Forge on the PC.'}</span>
           </div>
           <div className="muted">
             Approvals: {APPROVAL_LABELS[settings.approvalMode]}
             <br />
             New sessions: {findModel(settings.defaultModel)?.label ?? settings.defaultModel} · {settings.defaultEffort} effort
+            <br />
+            Subagents: {settings.subagents.allowedModels.map((m) => findModel(m)?.label ?? m).join(', ') || 'off'}
           </div>
           <div className="muted" style={{ fontSize: 12 }}>
-            Change these in Forge Settings on the PC.
+            Change these, MCP servers and plugins in Forge Settings on the PC.
           </div>
         </div>
       </section>

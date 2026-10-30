@@ -1,10 +1,12 @@
 import { memo, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ChevronRight, Clock } from 'lucide-react'
-import type { ToolMeta } from '@shared/types'
+import { ArrowUpRight, ChevronRight, Clock } from 'lucide-react'
+import type { SubagentSummary, ToolMeta } from '@shared/types'
+import { modelLabel } from '@shared/models'
 import { DiffView } from './DiffView'
 import { toolDisplay } from './toolInfo'
 import { diffStats, fmtCost, str } from '../lib'
+import { SubagentStatusBadge } from './SubagentStatus'
 
 export interface ToolCardProps {
   name: string
@@ -15,6 +17,9 @@ export interface ToolCardProps {
   meta?: ToolMeta
   state: 'streaming' | 'running' | 'waiting' | 'done' | 'orphan'
   progress?: string[]
+  /** the subagent a task / agent_* call created or addressed */
+  agent?: SubagentSummary
+  onOpenAgent?(id: string): void
 }
 
 function inputPreview(name: string, input: Record<string, unknown>): string | null {
@@ -26,7 +31,7 @@ function inputPreview(name: string, input: Record<string, unknown>): string | nu
   return keys.length ? JSON.stringify(input, null, 2) : null
 }
 
-export const ToolCard = memo(function ToolCard({ name, input, partialInput, result, meta, state, progress }: ToolCardProps) {
+export const ToolCard = memo(function ToolCard({ name, input, partialInput, result, meta, state, progress, agent, onOpenAgent }: ToolCardProps) {
   const d = toolDisplay(name, input)
   const status = state === 'done' ? (meta?.status ?? (result?.isError ? 'error' : 'ok')) : state
   const autoOpen = (name === 'edit_file' || name === 'write_file') && !!meta?.diff
@@ -80,6 +85,19 @@ export const ToolCard = memo(function ToolCard({ name, input, partialInput, resu
         {badge}
         <ChevronRight size={14} style={{ color: 'var(--text-3)', transform: isOpen ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }} />
       </button>
+      {agent && name === 'task' && (
+        <div className="tool-agent">
+          <SubagentStatusBadge status={agent.status} waitingFor={agent.waitingFor} />
+          <span className="muted truncate">
+            {modelLabel(agent.model)} · {agent.mode === 'background' ? 'background' : 'waits'} · {agent.strategy} · {agent.steps}/{agent.maxSteps} steps · {fmtCost(agent.cost)}
+          </span>
+          {onOpenAgent && (
+            <button className="btn sm" onClick={() => onOpenAgent(agent.id)} title="Show this subagent's conversation">
+              Open conversation <ArrowUpRight size={12} />
+            </button>
+          )}
+        </div>
+      )}
       <AnimatePresence initial={false}>
         {isOpen && (
           <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.18 }} style={{ overflow: 'hidden' }}>

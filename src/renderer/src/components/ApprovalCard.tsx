@@ -1,13 +1,25 @@
 import { useEffect } from 'react'
 import { motion } from 'framer-motion'
-import { Check, ShieldAlert, ShieldCheck, X } from 'lucide-react'
+import { ArrowUpRight, Bot, Check, ShieldAlert, ShieldCheck, X } from 'lucide-react'
 import type { ApprovalDecision, ApprovalRequest } from '@shared/types'
 import { DiffView } from './DiffView'
-import { toolDisplay } from './toolInfo'
+import { parseMcpName, toolDisplay } from './toolInfo'
 import { str } from '../lib'
 
-export function ApprovalCard({ request, onDecide }: { request: ApprovalRequest; onDecide(d: ApprovalDecision): void }) {
+function action(r: ApprovalRequest): string {
+  if (r.tool === 'run_command') return 'run a command'
+  if (r.tool === 'write_file') return 'write a file'
+  if (r.tool === 'edit_file') return 'edit a file'
+  if (r.tool === 'agent_integrate') return 'apply a subagent’s worktree changes'
+  if (r.tool === 'agent_discard') return 'remove a subagent’s worktree'
+  const mcp = parseMcpName(r.tool)
+  if (mcp) return `call ${mcp.tool} on MCP server ${mcp.server}`
+  return `use ${r.tool}`
+}
+
+export function ApprovalCard({ request, onDecide, onOpenAgent, queued = 0 }: { request: ApprovalRequest; onDecide(d: ApprovalDecision): void; onOpenAgent?(id: string): void; queued?: number }) {
   const d = toolDisplay(request.tool, request.input)
+  const mcp = parseMcpName(request.tool)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -20,18 +32,32 @@ export function ApprovalCard({ request, onDecide }: { request: ApprovalRequest; 
     return () => window.removeEventListener('keydown', onKey)
   }, [onDecide])
 
-  const always = request.tool === 'run_command' ? 'Always allow commands' : 'Always allow edits'
+  const always = request.tool === 'run_command' ? 'Always allow commands' : mcp ? 'Always allow this tool' : 'Always allow edits'
+  const who = request.agentId ? `Subagent “${request.agentName?.replace(/^subagent\s+"?|"$/g, '') ?? request.agentId.slice(0, 8)}”` : 'Claude'
   return (
     <motion.div className="approval" initial={{ opacity: 0, y: 14, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 10 }} transition={{ type: 'spring', stiffness: 380, damping: 30 }}>
       <div className="approval-head">
-        <ShieldAlert size={18} />
-        <span style={{ flex: 1 }}>Claude wants to {request.tool === 'run_command' ? 'run a command' : request.tool === 'write_file' ? 'write a file' : 'edit a file'}</span>
+        {request.agentId ? <Bot size={18} /> : <ShieldAlert size={18} />}
+        <span style={{ flex: 1 }}>
+          {who} wants to {action(request)}
+          {queued > 0 && <span className="muted"> · {queued} more waiting</span>}
+        </span>
+        {request.agentId && onOpenAgent && (
+          <button className="btn sm" onClick={() => onOpenAgent(request.agentId!)} title="Open the conversation of the agent asking">
+            View <ArrowUpRight size={12} />
+          </button>
+        )}
         <span className={`tool-icon ${d.category}`}>{d.icon}</span>
       </div>
       {request.tool === 'run_command' ? (
         <pre className="codeblock">{str(request.input.command)}</pre>
       ) : request.diff ? (
         <DiffView diff={request.diff} title={request.summary} maxHeight={280} />
+      ) : mcp ? (
+        <>
+          <div className="muted">{request.summary}</div>
+          <pre className="codeblock">{JSON.stringify(request.input, null, 2).slice(0, 8000)}</pre>
+        </>
       ) : (
         <div className="muted">{request.summary}</div>
       )}
@@ -39,7 +65,7 @@ export function ApprovalCard({ request, onDecide }: { request: ApprovalRequest; 
         <button className="btn danger" onClick={() => onDecide('deny')}>
           <X size={14} /> Deny <kbd>N</kbd>
         </button>
-        <button className="btn" onClick={() => onDecide('always')} title="Approve this and future calls of this tool in this session">
+        <button className="btn" onClick={() => onDecide('always')} title="Approve this and future calls of this kind in this session (for the main agent and its subagents)">
           <ShieldCheck size={14} /> {always}
         </button>
         <button className="btn ok" onClick={() => onDecide('approve')}>

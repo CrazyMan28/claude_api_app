@@ -1,5 +1,57 @@
-import type { ApiBlock, ApiMessage } from '@shared/types'
+import type { ApiBlock, ApiMessage, SubagentStatus, SubagentSummary } from '@shared/types'
 import type { TokenUsage } from '@shared/models'
+
+/** Strip Electron's "Error invoking remote method" prefix. */
+export const cleanErr = (e: unknown): string => String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+
+/** A system-generated user turn (background subagent report, hook context). */
+export function isNotificationText(t: string): boolean {
+  return t.startsWith('<subagent-result') || t.startsWith('<forge-notification>')
+}
+
+/** "/plugin:cmd args" for an expanded slash command, or null. */
+export function commandDisplay(t: string): string | null {
+  const m = /^<command-name>(\/[^<]+)<\/command-name>\n<command-args>([\s\S]*)<\/command-args>$/.exec(t)
+  return m ? `${m[1]}${m[2] ? ` ${m[2]}` : ''}` : null
+}
+
+export function parseNotification(t: string): { title: string; body: string; agentId: string | null; status: string | null } {
+  const m = /^<subagent-result agent_id="([^"]*)" status="([^"]*)" description="([^"]*)">\n([\s\S]*?)\n?<\/subagent-result>$/.exec(t.trim())
+  if (m) return { title: `Background subagent "${m[3]}" ${m[2]}`, body: m[4]!, agentId: m[1]!, status: m[2]! }
+  return { title: 'Forge', body: t.replace(/^<forge-notification>\n?|\n?<\/forge-notification>$/g, ''), agentId: null, status: null }
+}
+
+export function fmtDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`
+}
+
+export const ACTIVE_SUBAGENT: SubagentStatus[] = ['queued', 'running', 'waiting']
+
+export function isActive(s: { status: SubagentStatus }): boolean {
+  return ACTIVE_SUBAGENT.includes(s.status)
+}
+
+/** Parent-first order with depth, for the nested subagent tree. */
+export function subagentTree(list: SubagentSummary[]): SubagentSummary[] {
+  const byParent = new Map<string | null, SubagentSummary[]>()
+  for (const a of list) {
+    const k = a.parentId && list.some((x) => x.id === a.parentId) ? a.parentId : null
+    byParent.set(k, [...(byParent.get(k) ?? []), a])
+  }
+  const out: SubagentSummary[] = []
+  const walk = (k: string | null): void => {
+    for (const a of (byParent.get(k) ?? []).sort((x, y) => x.createdAt - y.createdAt)) {
+      out.push(a)
+      walk(a.id)
+    }
+  }
+  walk(null)
+  return out
+}
 
 export function fmtCost(n: number | null | undefined, digits = 4): string {
   if (n === null || n === undefined) return 'unknown'

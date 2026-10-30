@@ -1,8 +1,8 @@
 import type { ReactNode } from 'react'
-import { Bot, FileCode2, FilePen, FilePlus2, FolderTree, GitBranch, GitCompare, History, Search, SearchCode, SquareTerminal, Wrench } from 'lucide-react'
+import { BookOpen, Bot, CircleHelp, FileCode2, FilePen, FilePlus2, FolderTree, GitBranch, GitCompare, GitMerge, History, ListChecks, Plug, Search, SearchCode, SquareTerminal, Trash2, Wrench, XCircle } from 'lucide-react'
 import { str } from '../lib'
 
-export type ToolCategory = 'read' | 'edit' | 'exec' | 'git' | 'agent'
+export type ToolCategory = 'read' | 'edit' | 'exec' | 'git' | 'agent' | 'mcp'
 
 export interface ToolDisplay {
   icon: ReactNode
@@ -11,10 +11,17 @@ export interface ToolDisplay {
   title: ReactNode
 }
 
+/** "mcp__k2_gateway__list_products" → { server: "k2_gateway", tool: "list_products" } */
+export function parseMcpName(name: string): { server: string; tool: string } | null {
+  const m = /^mcp__(.+?)__(.+)$/.exec(name)
+  return m ? { server: m[1]!, tool: m[2]! } : null
+}
+
 /** How each tool call is presented in the chat (e.g. "Read src/app.ts", "Run `npm test`"). */
 export function toolDisplay(name: string, input: Record<string, unknown>): ToolDisplay {
   const s = 14
   const path = str(input.path)
+  const id = str(input.agent_id).slice(0, 8)
   switch (name) {
     case 'read_file':
       return { icon: <FileCode2 size={s} />, category: 'read', label: 'Read', title: <>Read <code>{path}</code></> }
@@ -37,8 +44,41 @@ export function toolDisplay(name: string, input: Record<string, unknown>): ToolD
     case 'git_log':
       return { icon: <History size={s} />, category: 'git', label: 'Git', title: <>git log</> }
     case 'task':
-      return { icon: <Bot size={s} />, category: 'agent', label: 'Subagent', title: <>Subagent: {str(input.description) || 'task'}</> }
-    default:
+      return {
+        icon: <Bot size={s} />,
+        category: 'agent',
+        label: 'Subagent',
+        title: (
+          <>
+            {input.mode === 'background' ? 'Background subagent' : 'Subagent'}: {str(input.description) || 'task'}
+            {input.model ? <span className="muted"> · {str(input.model)}</span> : null}
+          </>
+        )
+      }
+    case 'agent_status':
+      return { icon: <ListChecks size={s} />, category: 'agent', label: 'Subagents', title: <>Check subagents{id ? <> <code>{id}</code></> : null}</> }
+    case 'agent_wait':
+      return { icon: <History size={s} />, category: 'agent', label: 'Wait', title: <>Wait for subagent <code>{id}</code></> }
+    case 'agent_cancel':
+      return { icon: <XCircle size={s} />, category: 'agent', label: 'Cancel', title: <>Cancel subagent <code>{id}</code></> }
+    case 'agent_changes':
+      return { icon: <GitCompare size={s} />, category: 'agent', label: 'Changes', title: <>Review changes of <code>{id}</code></> }
+    case 'agent_integrate':
+      return { icon: <GitMerge size={s} />, category: 'edit', label: 'Integrate', title: <>Integrate worktree of <code>{id}</code></> }
+    case 'agent_discard':
+      return { icon: <Trash2 size={s} />, category: 'edit', label: 'Discard', title: <>Remove worktree of <code>{id}</code></> }
+    case 'agent_retry':
+      return { icon: <Bot size={s} />, category: 'agent', label: 'Retry', title: <>Retry subagent <code>{id}</code></> }
+    case 'load_skill':
+      return { icon: <BookOpen size={s} />, category: 'read', label: 'Skill', title: <>Load skill <code>{str(input.name)}</code></> }
+    case 'read_skill_file':
+      return { icon: <BookOpen size={s} />, category: 'read', label: 'Skill', title: <>Read <code>{str(input.path)}</code> from skill <code>{str(input.skill)}</code></> }
+    case 'ask_user_question':
+      return { icon: <CircleHelp size={s} />, category: 'agent', label: 'Question', title: <>Asked you {Array.isArray(input.questions) && input.questions.length > 1 ? `${input.questions.length} questions` : 'a question'}</> }
+    default: {
+      const mcp = parseMcpName(name)
+      if (mcp) return { icon: <Plug size={s} />, category: 'mcp', label: 'MCP', title: <><span className="muted">{mcp.server} ·</span> {mcp.tool}</> }
       return { icon: <Wrench size={s} />, category: 'read', label: name, title: name }
+    }
   }
 }
