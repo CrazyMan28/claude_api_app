@@ -26,6 +26,28 @@ When a job ends and Claude has not received its result yet, Forge queues a
   result is handed over with your next message;
 * each result is delivered exactly once (the delivery flag is persisted in `jobs/index.json`).
 
+## Subagents and job ownership
+
+Subagents run commands with the same tools and approvals as the main agent. Their commands run
+in their own working directory, which is their isolated git worktree when they use the `worktree`
+strategy.
+
+**Who can manage a job:**
+
+* A subagent can only see and manage its own jobs and the jobs of its nested subagents. Asking
+  for any other job gets "No background job …".
+* The main agent can manage every job of its session.
+
+**Where notifications go:**
+
+* A job's notification goes to the agent that started it.
+* If that agent has already ended, the notification goes to the main agent instead.
+* Before a subagent finishes, it receives the results of jobs that have already ended. A job that
+  is still running keeps running and reports to the main agent later.
+
+**When a subagent is stopped or cancelled,** its jobs and those of its children follow the
+*When a run is stopped* policy.
+
 ## Process supervision
 
 * Windows: commands run in PowerShell; the whole process tree is killed with `taskkill /T /F`.
@@ -52,8 +74,13 @@ When a job ends and Claude has not received its result yet, Forge queues a
 
 The side panel has a **Jobs** tab: every command of the session with status, elapsed time,
 foreground timeout, maximum runtime, exit code and errors. Expand a job for live output, **Stop**
-it, or change its maximum runtime. The Android companion can view and stop jobs (not change
-limits).
+it, or change its maximum runtime. While a subagent is open, the tab shows that agent's jobs.
+
+The tool card that started a background job shows its live status in the conversation: running
+time, exit code or error, and an **Output** button that opens the Jobs tab. Command approval cards
+say when a command will run in the background.
+
+The Android companion can view and stop jobs, but cannot change their limits.
 
 ## Running tests without hanging the shell
 
