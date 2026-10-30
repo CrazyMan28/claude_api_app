@@ -249,6 +249,7 @@ function buildHandlers(): Handlers {
   handle('sessions:delete', z.tuple([id]), async (sid) => {
     agent.stop(sid)
     await agent.subagents.deleteSession(sid)
+    await agent.jobs.deleteSession(sid)
     await sessions.delete(sid)
   })
   handle(

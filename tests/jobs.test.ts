@@ -616,4 +616,25 @@ describe('agent loop integration', () => {
     expect(subJob.agentLabel).toMatch(/subagent/)
     await agent.jobs.terminate(mainJob, 'cancelled')
   })
+
+  it('Agent.shutdown stops running jobs (lifecycle policy) and a restart reports them as interrupted', async () => {
+    await settings.update({ approvalMode: 'auto' })
+    let jobId = ''
+    const streamer = new RoutedStreamer((p, _signal, n) => {
+      if (n === 1) return tool('t1', 'run_command', { command: 'node hang.js', run_in_background: true })
+      jobId = jobIdOf(String(lastBlocks(p)[0]!.content))
+      return text('started')
+    })
+    const agent = makeAgent(streamer)
+    const s = await sessions.create({ projectDir, model: 'claude-opus-5-5', effort: 'high' })
+    await agent.send(s.id, 'serve')
+    const pid = agent.jobs.get(jobId)!.pid!
+    expect(isAlive(pid)).toBe(true)
+    agent.shutdown()
+    await waitFor(() => !isAlive(pid), 15_000)
+    const restarted = makeAgent(streamer)
+    await restarted.init()
+    expect(restarted.jobs.get(jobId)!.status).toBe('interrupted')
+    expect(restarted.jobs.isRunning(jobId)).toBe(false)
+  })
 })
