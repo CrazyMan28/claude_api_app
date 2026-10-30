@@ -40,8 +40,9 @@ Remove-Item $logFull, $exitFile -ErrorAction SilentlyContinue
 Set-Content -Path $bat -Encoding ascii -Value @(
   '@echo off',
   "cd /d `"$Cwd`"",
-  # `call` so that batch shims (npm.cmd, npx.cmd) return here and the exit code is recorded
-  "call $Command > `"$logFull`" 2>&1",
+  # a nested cmd /c runs the whole line (incl. && chains): batch shims such as npm.cmd and
+  # npx.cmd then return normally and the exit code below is always recorded
+  "cmd /d /s /c `"$Command`" > `"$logFull`" 2>&1",
   "echo %ERRORLEVEL% > `"$exitFile`""
 )
 
