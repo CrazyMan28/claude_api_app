@@ -471,6 +471,11 @@ export function App() {
   const modelInfo = current ? findModel(current.model) : undefined
   const isWin = window.forge.platform === 'win32'
   const agentsById = useMemo(() => Object.fromEntries(subagents.map((a) => [a.id, a])), [subagents])
+  const jobsById = useMemo(() => Object.fromEntries(jobs.map((j) => [j.id, j])), [jobs])
+  const openJobs = useCallback(() => {
+    setShowPanel(true)
+    setPanelTab('jobs')
+  }, [])
   const chain = useMemo(() => {
     const out: SubagentSummary[] = []
     let p = viewRec?.parentId ? agentsById[viewRec.parentId] : undefined
@@ -611,6 +616,8 @@ export function App() {
                 agentsById={agentsById}
                 onOpenAgent={(id) => void openAgent(id)}
                 taskFrom={parentLabel}
+                jobsById={jobsById}
+                onOpenJobs={openJobs}
               />
             ) : !hasMessages && !running ? (
               <Welcome
@@ -621,7 +628,7 @@ export function App() {
                 onSuggestion={(t) => void send(t)}
               />
             ) : (
-              current && <Chat session={current} live={viewLive} running={running} runningToolId={runningTools[MAIN] ?? null} waitingToolIds={waitingToolIds} progress={progress} agentsById={agentsById} onOpenAgent={(id) => void openAgent(id)} />
+              current && <Chat session={current} live={viewLive} running={running} runningToolId={runningTools[MAIN] ?? null} waitingToolIds={waitingToolIds} progress={progress} agentsById={agentsById} onOpenAgent={(id) => void openAgent(id)} jobsById={jobsById} onOpenJobs={openJobs} />
             )}
           </div>
 

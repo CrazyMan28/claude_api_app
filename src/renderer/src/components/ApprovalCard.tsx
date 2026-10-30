@@ -50,7 +50,14 @@ export function ApprovalCard({ request, onDecide, onOpenAgent, queued = 0 }: { r
         <span className={`tool-icon ${d.category}`}>{d.icon}</span>
       </div>
       {request.tool === 'run_command' ? (
-        <pre className="codeblock">{str(request.input.command)}</pre>
+        <>
+          <pre className="codeblock">{str(request.input.command)}</pre>
+          {request.input.run_in_background === true && (
+            <div className="muted" data-testid="approval-background">
+              Runs in the background{typeof request.input.max_runtime_seconds === 'number' ? ` (stopped after ${Math.max(1, Math.round(request.input.max_runtime_seconds / 60))} min at most)` : ''}. Claude keeps working and is notified when it ends.
+            </div>
+          )}
+        </>
       ) : request.diff ? (
         <DiffView diff={request.diff} title={request.summary} maxHeight={280} />
       ) : mcp ? (

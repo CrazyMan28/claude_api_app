@@ -1,7 +1,7 @@
 import { memo, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import { Bell, Bot, Brain, ChevronRight, Sparkles, TerminalSquare } from 'lucide-react'
-import type { ApiBlock, MessageUsageRecord, Session, SubagentSummary } from '@shared/types'
+import type { ApiBlock, JobSummary, MessageUsageRecord, Session, SubagentSummary } from '@shared/types'
 import { addUsage, ZERO_USAGE } from '@shared/models'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
@@ -32,6 +32,9 @@ interface Props {
   onOpenAgent?(id: string): void
   /** viewing a subagent: label of the agent that gave it its task */
   taskFrom?: string
+  /** background command jobs of this session, for live status on the tool cards that launched them */
+  jobsById?: Record<string, JobSummary>
+  onOpenJobs?(): void
 }
 
 type Item =
@@ -81,7 +84,7 @@ function NotificationCard({ text, onOpenAgent }: { text: string; onOpenAgent?(id
   )
 }
 
-export const Chat = memo(function Chat({ session, live, running, runningToolId, waitingToolIds, progress, agentsById, onOpenAgent, taskFrom }: Props) {
+export const Chat = memo(function Chat({ session, live, running, runningToolId, waitingToolIds, progress, agentsById, onOpenAgent, taskFrom, jobsById, onOpenJobs }: Props) {
   const { items, results } = useMemo(() => {
     const results = new Map<string, { text: string; isError: boolean }>()
     const usageByIndex = new Map<number, MessageUsageRecord>()
@@ -158,6 +161,11 @@ export const Chat = memo(function Chat({ session, live, running, runningToolId, 
             progress={progress[id]}
             agent={agentId ? agentsById?.[agentId] : undefined}
             onOpenAgent={onOpenAgent}
+            job={(() => {
+              const jid = meta?.jobId ?? (typeof input.job_id === 'string' ? input.job_id : undefined)
+              return jid ? jobsById?.[jid] : Object.values(jobsById ?? {}).find((j) => j.toolUseId === id)
+            })()}
+            onOpenJobs={onOpenJobs}
           />
         )
       }

@@ -15,6 +15,7 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
+    "test:gateway": "vitest run tests/gateway.live.test.ts",
     "dist:win": "electron-vite build && electron-builder --win --publish never",
     "dist:linux": "electron-vite build && electron-builder --linux --publish never",
     "test:e2e": "electron-vite build && node e2e/ui.e2e.mjs",
