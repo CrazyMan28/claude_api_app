@@ -419,9 +419,11 @@ export class SubagentManager {
             slot,
             onWaiting: (w) => setWaiting(w, 'subagent')
           }),
-          skills: host.deps.plugins?.skillApi(mainProjectDir)
+          skills: host.deps.plugins?.skillApi(mainProjectDir),
+          // commands run in this agent's own directory (its worktree for the worktree strategy)
+          jobs: host.jobs.toolApi(sid, identity)
         }),
-        drainInbox: () => this.drainInbox(rec.id),
+        drainInbox: async () => [...this.drainInbox(rec.id), ...(await host.jobs.drainInbox(rec.id))],
         awaitChildren: () => this.awaitChildren(rec.id, slot, signal, (w) => setWaiting(w, 'subagent')),
         stopEvent: 'SubagentStop'
       })
@@ -460,6 +462,9 @@ export class SubagentManager {
     const rec = l.rec
     // Children cannot outlive a failed or cancelled parent.
     for (const c of [...this.live.values()]) if (c.parentKey === rec.id) this.cancel(c.rec.id)
+    // A stopped subagent's background commands follow the stop policy; jobs of agents that
+    // finished normally keep running and report to the main agent.
+    if ((rec.status === 'cancelled' || rec.status === 'interrupted') && !this.shuttingDown) void this.host.jobs.stopForAgent(rec.id)
     if (rec.mode === 'background' && !rec.delivered) {
       // A parent subagent that already ended cannot receive it: the main agent gets it instead.
       let key = l.parentKey
@@ -472,6 +477,25 @@ export class SubagentManager {
     } else {
       this.wake(l.parentKey)
     }
+  }
+
+  isLive(id: string): boolean {
+    return this.live.has(id)
+  }
+
+  /** Is `agentId` the agent `ancestorId` or one of its (nested) subagents. */
+  isWithin(agentId: string | null, ancestorId: string): boolean {
+    let cur = agentId
+    for (let i = 0; cur && i < 20; i++) {
+      if (cur === ancestorId) return true
+      cur = this.store.cached(cur)?.parentId ?? null
+    }
+    return false
+  }
+
+  /** Something arrived for this agent (e.g. a finished command job): wake it if it is waiting. */
+  notify(key: string): void {
+    this.wake(key)
   }
 
   private wake(key: string): void {
@@ -501,7 +525,7 @@ export class SubagentManager {
   /** Implicit join: a subagent does not finish while its background children are still running. */
   private async awaitChildren(key: string, slot: SlotControl, signal: AbortSignal, setWaiting: (w: boolean) => void): Promise<ApiBlock[] | null> {
     for (;;) {
-      const ready = this.drainInbox(key)
+      const ready = [...this.drainInbox(key), ...(await this.host.jobs.drainInbox(key))]
       if (ready.length) return ready
       const active = [...this.live.values()].some((c) => c.parentKey === key && c.rec.mode === 'background')
       if (!active) return null

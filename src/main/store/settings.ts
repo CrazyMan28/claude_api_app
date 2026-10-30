@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, type Effort } from '@shared/models'
-import type { ApprovalMode, PublicSettings, Settings, SubagentSettings } from '@shared/types'
+import type { ApprovalMode, JobSettings, PublicSettings, Settings, SubagentSettings } from '@shared/types'
 import { readJson, writeFileAtomic } from './fsutil'
 import { ProfileStore, type SecretCipher } from './profiles'
 
@@ -19,12 +19,23 @@ export const DEFAULT_SUBAGENTS: SubagentSettings = {
   autoContinue: true
 }
 
+export const DEFAULT_JOBS: JobSettings = {
+  defaultForegroundSeconds: 120,
+  maxForegroundSeconds: 600,
+  defaultMaxRuntimeSeconds: 1800,
+  maxRuntimeCapSeconds: 4 * 3600,
+  maxConcurrentJobs: 8,
+  stopPolicy: 'kill',
+  autoContinue: true
+}
+
 export const DEFAULT_SETTINGS: Settings = {
   defaultModel: DEFAULT_MODEL,
   defaultEffort: DEFAULT_EFFORT,
   approvalMode: 'ask',
   refusalFallback: true,
   subagents: DEFAULT_SUBAGENTS,
+  jobs: DEFAULT_JOBS,
   maxStepsPerRun: 80,
   limitPerSession: 0,
   limitDaily: 0,
@@ -65,6 +76,27 @@ function sanitizeSubagents(patch: unknown, base: SubagentSettings): SubagentSett
   return out
 }
 
+export function sanitizeJobs(patch: unknown, base: JobSettings): JobSettings {
+  const out: JobSettings = { ...base }
+  if (!patch || typeof patch !== 'object') return out
+  const p = patch as Partial<JobSettings>
+  const int = (v: unknown, min: number, max: number): number | undefined => {
+    const n = num(v, min, max)
+    return n === undefined ? undefined : Math.round(n)
+  }
+  out.maxRuntimeCapSeconds = int(p.maxRuntimeCapSeconds, 60, 7 * 86400) ?? out.maxRuntimeCapSeconds
+  out.maxForegroundSeconds = int(p.maxForegroundSeconds, 5, 3600) ?? out.maxForegroundSeconds
+  out.defaultForegroundSeconds = int(p.defaultForegroundSeconds, 1, 3600) ?? out.defaultForegroundSeconds
+  out.defaultMaxRuntimeSeconds = int(p.defaultMaxRuntimeSeconds, 10, 7 * 86400) ?? out.defaultMaxRuntimeSeconds
+  out.maxConcurrentJobs = int(p.maxConcurrentJobs, 1, 64) ?? out.maxConcurrentJobs
+  if (p.stopPolicy === 'kill' || p.stopPolicy === 'keep') out.stopPolicy = p.stopPolicy
+  if (typeof p.autoContinue === 'boolean') out.autoContinue = p.autoContinue
+  // keep the values consistent: defaults within their caps
+  out.defaultForegroundSeconds = Math.min(out.defaultForegroundSeconds, out.maxForegroundSeconds)
+  out.defaultMaxRuntimeSeconds = Math.min(out.defaultMaxRuntimeSeconds, out.maxRuntimeCapSeconds)
+  return out
+}
+
 function sanitize(patch: Partial<Settings>, base: Settings): Settings {
   const out: Settings = { ...base }
   if (typeof patch.defaultModel === 'string' && patch.defaultModel.trim()) out.defaultModel = patch.defaultModel.trim()
@@ -72,6 +104,7 @@ function sanitize(patch: Partial<Settings>, base: Settings): Settings {
   if (patch.approvalMode && APPROVAL_MODES.includes(patch.approvalMode)) out.approvalMode = patch.approvalMode
   if (typeof patch.refusalFallback === 'boolean') out.refusalFallback = patch.refusalFallback
   out.subagents = sanitizeSubagents(patch.subagents, base.subagents)
+  out.jobs = sanitizeJobs(patch.jobs, base.jobs)
   out.maxStepsPerRun = num(patch.maxStepsPerRun, 1, 1000) ?? out.maxStepsPerRun
   out.limitPerSession = num(patch.limitPerSession, 0, 1e6) ?? out.limitPerSession
   out.limitDaily = num(patch.limitDaily, 0, 1e6) ?? out.limitDaily
@@ -124,7 +157,7 @@ export class SettingsStore {
   }
 
   get(): Settings {
-    return { ...this.settings, subagents: { ...this.settings.subagents } }
+    return { ...this.settings, subagents: { ...this.settings.subagents }, jobs: { ...this.settings.jobs } }
   }
 
   /** Key for a profile id; null/undefined selects the default profile. */

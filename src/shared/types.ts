@@ -28,6 +28,8 @@ export interface ToolMeta {
   subagent?: { model: string; usage: TokenUsage; cost: number | null; steps: number }
   /** `task` (and agent_* tools): the subagent this call created or addressed */
   agentId?: string
+  /** run_command / command_* tools: the background job this call started or addressed */
+  jobId?: string
 }
 
 export interface MessageUsageRecord {
@@ -156,6 +158,64 @@ export interface SubagentSettings {
   autoContinue: boolean
 }
 
+// ---------------------------------------------------------------- background command jobs
+
+export type JobStatus = 'running' | 'completed' | 'failed' | 'timed_out' | 'cancelled' | 'interrupted'
+
+export interface JobSettings {
+  /** how long run_command waits in the foreground before moving the command to the background */
+  defaultForegroundSeconds: number
+  /** upper bound for timeout_seconds / command_wait */
+  maxForegroundSeconds: number
+  /** process deadline used when the agent does not pass max_runtime_seconds */
+  defaultMaxRuntimeSeconds: number
+  /** hard cap for max_runtime_seconds and command_extend_timeout */
+  maxRuntimeCapSeconds: number
+  /** running jobs across Forge (foreground commands included) */
+  maxConcurrentJobs: number
+  /** what Stop does to the background jobs of the stopped agent and its subagents */
+  stopPolicy: 'kill' | 'keep'
+  /** start the idle main agent automatically when one of its jobs finishes */
+  autoContinue: boolean
+}
+
+export interface JobSummary {
+  id: string
+  sessionId: string
+  /** null: started by the main agent */
+  agentId: string | null
+  agentLabel: string
+  command: string
+  cwd: string
+  toolUseId: string | null
+  status: JobStatus
+  pid: number | null
+  startedAt: number
+  endedAt: number | null
+  exitCode: number | null
+  foregroundTimeoutSec: number
+  maxRuntimeSec: number
+  /** returned to the agent before it finished (run_in_background or foreground timeout) */
+  background: boolean
+  error: string | null
+  /** characters of output captured so far */
+  outputChars: number
+  /** the agent has received the final result (foreground, command_wait/status or notification) */
+  delivered: boolean
+}
+
+export interface JobOutput {
+  text: string
+  /** where `text` starts in the stream */
+  offset: number
+  /** pass back as `offset` to read only what came after */
+  nextOffset: number
+  /** older output was dropped from memory (bounded buffer) */
+  truncatedBefore: boolean
+  total: number
+  status: JobStatus
+}
+
 // ---------------------------------------------------------------- settings / profiles
 
 export interface Settings {
@@ -165,6 +225,8 @@ export interface Settings {
   /** use `fallbacks: "default"` on models that support it */
   refusalFallback: boolean
   subagents: SubagentSettings
+  /** background command execution (run_command timeouts and jobs) */
+  jobs: JobSettings
   maxStepsPerRun: number
   /** 0 = no limit (USD, estimated) */
   limitPerSession: number
@@ -527,6 +589,7 @@ export type AgentEvent =
   /** legacy inline subagent log line (pre-1.1 sessions only) */
   | { type: 'subagent_progress'; parentToolUseId: string; text: string }
   | { type: 'subagent_update'; agent: SubagentSummary }
+  | { type: 'job_update'; job: JobSummary }
   | { type: 'approval'; request: ApprovalRequest }
   | { type: 'approval_resolved'; requestId: string }
   | { type: 'question'; question: PendingQuestion }
@@ -603,6 +666,12 @@ export interface ForgeApi {
   discardSubagentWorktree(agentId: string): Promise<SubagentSummary>
   subagentGit(agentId: string): Promise<SubagentGitView>
   sessionUsage(sessionId: string): Promise<SessionUsage>
+  // background command jobs
+  listJobs(sessionId: string): Promise<JobSummary[]>
+  jobOutput(jobId: string, offset?: number): Promise<JobOutput>
+  killJob(jobId: string): Promise<JobSummary>
+  /** desktop only: change a running job's maximum runtime (within the Settings cap) */
+  extendJob(jobId: string, maxRuntimeSec: number): Promise<JobSummary>
   // ask_user_question
   pendingQuestions(): Promise<PendingQuestion[]>
   answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<PendingQuestion>

@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { estimateCost, findModel, ZERO_USAGE, addUsage, type Effort, type TokenUsage } from '@shared/models'
@@ -38,6 +39,7 @@ import {
 import { WriteCoordinator } from './coord'
 import { NO_HOOKS, type HookRunner, type McpToolProvider, type PluginRuntime } from './runtime'
 import { SubagentManager } from './subagents'
+import { JobManager } from './jobs'
 import { formatAnswers, validateAnswers } from './questions'
 import { LimitError, describeApiError, isAbort } from './errors'
 
@@ -80,6 +82,10 @@ export interface AgentDeps {
   profileModels?(profileId: string | null): string[] | null
   /** an ask_user_question card is waiting: notify paired phones */
   onQuestion?(q: PendingQuestion): void
+  /** where background job records and output logs live (default: a fresh temp folder) */
+  jobsDir?: string
+  /** live credentials redacted from command output (API keys, OAuth / MCP tokens) */
+  secrets?(): readonly string[]
 }
 
 interface ActiveRun {
@@ -116,7 +122,7 @@ function estimateRequestCost(model: string, system: string, messages: ApiMessage
 }
 
 /** Text blocks marking a system-generated user turn (subagent results etc.). */
-export const NOTIFICATION_TAGS = ['<subagent-result', '<forge-notification>']
+export const NOTIFICATION_TAGS = ['<subagent-result', '<forge-notification>', '<background-job']
 
 export interface LoopOptions {
   sessionId: string
@@ -142,8 +148,8 @@ export interface LoopOptions {
   requestApproval(toolUseId: string, tool: AnyTool, input: Record<string, unknown>, ask: ApprovalAsk): Promise<boolean>
   /** tool-context extras for this agent (subagent api, write coordination...) */
   toolContext(toolUseId: string): Partial<ToolContext>
-  /** completed background subagent reports, as notification blocks */
-  drainInbox(): ApiBlock[]
+  /** completed background subagent reports and command jobs, as notification blocks */
+  drainInbox(): ApiBlock[] | Promise<ApiBlock[]>
   /** subagents: before finishing, wait for running background children; returns their reports */
   awaitChildren?(): Promise<ApiBlock[] | null>
   stopEvent: 'Stop' | 'SubagentStop'
@@ -168,12 +174,28 @@ export class Agent {
   readonly platform: string
   readonly coord = new WriteCoordinator()
   readonly subagents: SubagentManager
+  readonly jobs: JobManager
   readonly worktreeRoot: string
+  /** sessions the user stopped: background results then wait for the next message instead of auto-continuing */
+  private userStopped = new Set<string>()
 
   constructor(readonly deps: AgentDeps) {
     this.platform = deps.platform ?? process.platform
     this.worktreeRoot = deps.worktreeRoot ?? join(tmpdir(), 'forge-worktrees')
     this.subagents = new SubagentManager(this)
+    this.jobs = new JobManager({
+      dataDir: deps.jobsDir ?? mkdtempSync(join(tmpdir(), 'forge-jobs-')),
+      settings: () => this.deps.settings.get().jobs,
+      emit: (sid, ev) => this.deps.emit(sid, ev),
+      secrets: () => this.deps.secrets?.() ?? [],
+      onPending: (sid, key, quiet) => {
+        if (key.startsWith('main:')) {
+          if (!quiet) this.deliverIdle(sid)
+        } else this.subagents.notify(key)
+      },
+      isLiveAgent: (id) => this.subagents.isLive(id),
+      isWithin: (agentId, ancestorId) => this.subagents.isWithin(agentId, ancestorId)
+    })
   }
 
   get hooks(): HookRunner {
@@ -184,6 +206,7 @@ export class Agent {
   async init(): Promise<void> {
     const fixed = await this.deps.subagentStore.recoverInterrupted()
     for (const r of fixed) this.subagents.emitUpdate(r)
+    for (const j of await this.jobs.load()) this.deps.emit(j.sessionId, { type: 'job_update', job: j })
     for (const s of await this.deps.sessions.list()) {
       const full = await this.deps.sessions.get(s.id).catch(() => null)
       const q = full?.pendingQuestion
@@ -215,6 +238,7 @@ export class Agent {
   async send(sessionId: string, text: string): Promise<void> {
     const trimmed = text.trim()
     if (!trimmed) return
+    this.userStopped.delete(sessionId)
     await this.start(sessionId, async (s) => {
       if (s.messages.length === 0 || s.title === 'New session') {
         s.title = trimmed.replace(/\s+/g, ' ').slice(0, 60) || 'New session'
@@ -233,15 +257,22 @@ export class Agent {
       const expanded = await this.deps.plugins?.expandCommand(trimmed, s.projectDir)
       const content: ApiBlock[] = expanded ? expanded.blocks : [{ type: 'text', text: trimmed }]
       for (const c of context) content.push({ type: 'text', text: `<forge-notification>\nContext from a plugin hook:\n${c}\n</forge-notification>` })
-      content.push(...this.subagents.drainInbox(this.subagents.mainKey(sessionId)))
+      content.push(...(await this.drainMain(sessionId)))
       return [{ role: 'user', content }]
     })
   }
 
+  /** Background results for the main agent: finished subagents and command jobs (each once). */
+  private async drainMain(sessionId: string): Promise<ApiBlock[]> {
+    const key = this.subagents.mainKey(sessionId)
+    return [...this.subagents.drainInbox(key), ...(await this.jobs.drainInbox(key))]
+  }
+
   /** Resume after a stop, max_tokens, limit or error. */
   async continueRun(sessionId: string): Promise<void> {
+    this.userStopped.delete(sessionId)
     await this.start(sessionId, async (s) => {
-      const inbox = this.subagents.drainInbox(this.subagents.mainKey(sessionId))
+      const inbox = await this.drainMain(sessionId)
       const last = s.messages[s.messages.length - 1]
       if (inbox.length) return [{ role: 'user', content: inbox }]
       // If the last turn is ours (tool results / a user message), just re-run the request.
@@ -250,27 +281,39 @@ export class Agent {
     })
   }
 
-  /** A background subagent of the main agent finished while the main agent was idle. */
+  /**
+   * A background subagent or command job of the main agent finished. While a run is active the
+   * result is delivered at its next loop boundary; when the main agent is idle it is started
+   * automatically to handle it (unless the user stopped the session or turned that off).
+   */
   deliverIdle(sessionId: string): void {
     if (this.runs.has(sessionId)) return // delivered at the next loop boundary
+    if (this.subagents.shuttingDown || this.jobs.shuttingDown) return
     const settings = this.deps.settings.get()
-    const pending = this.subagents.inboxSize(this.subagents.mainKey(sessionId))
-    if (!pending) return
-    if (!settings.subagents.autoContinue) {
-      this.deps.emit(sessionId, { type: 'notice', level: 'info', message: 'A background subagent finished. Its report will be handed to Claude with your next message (or press Continue).' })
+    const key = this.subagents.mainKey(sessionId)
+    const subs = this.subagents.inboxSize(key)
+    const jobs = this.jobs.pendingCount(key, true)
+    if (!subs && !jobs) return
+    // after Stop, results wait for the next message (no surprise runs)
+    if (this.userStopped.has(sessionId)) return
+    const auto = (subs > 0 && settings.subagents.autoContinue) || (jobs > 0 && settings.jobs.autoContinue)
+    if (!auto) {
+      this.deps.emit(sessionId, { type: 'notice', level: 'info', message: `A background ${subs ? 'subagent' : 'command'} finished. Its result will be handed to Claude with your next message (or press Continue).` })
       return
     }
     void this.start(sessionId, async () => {
-      const blocks = this.subagents.drainInbox(this.subagents.mainKey(sessionId))
+      const blocks = await this.drainMain(sessionId)
       return blocks.length ? [{ role: 'user', content: blocks }] : null
-    }).catch((err) => this.deps.emit(sessionId, { type: 'notice', level: 'warn', message: `Could not hand a subagent report to Claude: ${(err as Error).message}` }))
+    }).catch((err) => this.deps.emit(sessionId, { type: 'notice', level: 'warn', message: `Could not hand a background result to Claude: ${(err as Error).message}` }))
   }
 
-  /** Stop the main run and every subagent of the session. */
+  /** Stop the main run and every subagent of the session (and, per policy, their background jobs). */
   stop(sessionId: string): void {
+    this.userStopped.add(sessionId)
     const run = this.runs.get(sessionId)
     run?.abort.abort()
     this.subagents.cancelSession(sessionId)
+    void this.jobs.stopForSession(sessionId)
     for (const [id, a] of [...this.approvals]) {
       if (a.request.sessionId !== sessionId) continue
       this.approvals.delete(id)
@@ -286,6 +329,8 @@ export class Agent {
   /** App shutdown: abort everything (child processes are killed through the abort signals). */
   shutdown(): void {
     this.subagents.shuttingDown = true
+    // managed processes are killed (synchronously) and recorded as interrupted
+    this.jobs.shutdown()
     for (const id of [...this.runs.keys()]) this.stop(id)
     this.subagents.cancelAll()
   }
@@ -509,9 +554,10 @@ export class Agent {
           withFileLock: (p, fn) => this.coord.withFileLock(p, fn),
           subagents: this.subagents.toolApi({ sessionId, agent, toolUseId, workDir: session.projectDir, mainProjectDir: session.projectDir, model: session.model, profileId }),
           skills: this.deps.plugins?.skillApi(session.projectDir),
+          jobs: this.jobs.toolApi(sessionId, agent),
           askUser: (qs) => this.ask(sessionId, toolUseId, qs, run.abort.signal)
         }),
-        drainInbox: () => this.subagents.drainInbox(agent.key),
+        drainInbox: () => this.drainMain(sessionId),
         stopEvent: 'Stop'
       })
       status = result.status
@@ -545,7 +591,8 @@ export class Agent {
       defaultEffort: sub.defaultEffort,
       customAgents: (this.deps.plugins?.customAgents(projectDir) ?? []).map((a) => ({ name: a.name, description: a.description })),
       canNest: depth + 1 < sub.maxDepth,
-      isMain
+      isMain,
+      jobs: this.deps.settings.get().jobs
     }
   }
 
@@ -722,7 +769,7 @@ export class Agent {
       if (toolUses.length === 0) {
         if (msg.stop_reason === 'max_tokens') return done('max_tokens', 'The response hit the output token limit. Press Continue to let Claude keep going.')
         // Background subagent reports that arrived during this turn: hand them over now.
-        let inbox = o.drainInbox()
+        let inbox = await o.drainInbox()
         if (!inbox.length && o.awaitChildren) inbox = (await o.awaitChildren()) ?? []
         if (inbox.length) {
           const um: ApiMessage = { role: 'user', content: inbox }
@@ -770,7 +817,7 @@ export class Agent {
         results.push({ type: 'tool_result', tool_use_id: tu.id, content: out.content || '(no output)', ...(out.isError ? { is_error: true } : {}) })
       }
       // Safe boundary: tool results first, then any background reports that came in meanwhile.
-      results.push(...o.drainInbox())
+      results.push(...(await o.drainInbox()))
       const um: ApiMessage = { role: 'user', content: results }
       o.messages.push(um)
       await o.onAppend([um])
@@ -812,7 +859,8 @@ export class Agent {
       durationMs: Date.now() - started,
       ...(out.meta?.diff ? { diff: out.meta.diff } : {}),
       ...(out.meta?.path ? { path: out.meta.path } : {}),
-      ...(out.meta?.agentId ? { agentId: out.meta.agentId } : {})
+      ...(out.meta?.agentId ? { agentId: out.meta.agentId } : {}),
+      ...(out.meta?.jobId ? { jobId: out.meta.jobId } : {})
     }
     await o.onToolMeta(tu.id, meta)
     return out

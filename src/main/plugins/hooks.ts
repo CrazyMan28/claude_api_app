@@ -1,8 +1,7 @@
-import { spawn } from 'node:child_process'
 import { isAbsolute, join } from 'node:path'
 import type { ApprovalMode } from '@shared/types'
 import type { HookEvent, HookInput, HookResult, HookRunner } from '../agent/runtime'
-import { shellFor } from '../agent/exec'
+import { runProcess, shellFor } from '../agent/exec'
 import type { HookDef } from './manifest'
 
 export interface ActiveHook {
@@ -80,45 +79,17 @@ interface ProcResult {
   timedOut: boolean
 }
 
-function runHookProcess(command: string, cwd: string, env: NodeJS.ProcessEnv, stdin: string, timeoutMs: number, signal: AbortSignal): Promise<ProcResult> {
-  return new Promise((resolve) => {
-    // PowerShell -Command reports any failing native program as exit code 1; hooks rely on the
-    // exact code (2 = block), so pass the program's own exit code through.
-    const sh = shellFor(process.platform === 'win32' ? `${command}\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }` : command)
-    let stdout = ''
-    let stderr = ''
-    let timedOut = false
-    const child = spawn(sh.file, sh.args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-    const kill = (): void => {
-      try {
-        child.kill('SIGKILL')
-      } catch {
-        /* already gone */
-      }
-    }
-    const timer = setTimeout(() => {
-      timedOut = true
-      kill()
-    }, timeoutMs)
-    const onAbort = (): void => kill()
-    signal.addEventListener('abort', onAbort, { once: true })
-    child.stdout.on('data', (d: Buffer) => {
-      if (stdout.length < 200_000) stdout += d.toString()
-    })
-    child.stderr.on('data', (d: Buffer) => {
-      if (stderr.length < 200_000) stderr += d.toString()
-    })
-    child.on('error', (e) => {
-      stderr += e.message
-    })
-    child.on('close', (code) => {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-      resolve({ code, stdout, stderr, timedOut })
-    })
-    child.stdin.on('error', () => undefined)
-    child.stdin.end(stdin)
-  })
+/**
+ * Hook commands run under the same supervisor as agent commands: hard timeout, whole process
+ * tree killed on timeout/stop, and the result is returned even if a descendant keeps the
+ * output pipes open (a hook can never hang the agent loop).
+ */
+async function runHookProcess(command: string, cwd: string, env: NodeJS.ProcessEnv, stdin: string, timeoutMs: number, signal: AbortSignal): Promise<ProcResult> {
+  // PowerShell -Command reports any failing native program as exit code 1; hooks rely on the
+  // exact code (2 = block), so pass the program's own exit code through.
+  const sh = shellFor(process.platform === 'win32' ? `${command}\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }` : command)
+  const r = await runProcess(sh.file, sh.args, { cwd, env, replaceEnv: true, stdin, timeoutMs, signal })
+  return { code: r.exitCode, stdout: r.stdout.slice(0, 200_000), stderr: r.stderr.slice(0, 200_000), timedOut: r.timedOut }
 }
 
 /**

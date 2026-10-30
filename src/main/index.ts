@@ -296,6 +296,16 @@ function buildHandlers(): Handlers {
   handle('subagents:discard', z.tuple([id]), (aid) => agent.subagents.uiDiscard(aid))
   handle('subagents:git', z.tuple([id]), (aid) => agent.subagents.gitView(aid))
   handle('usage:session', z.tuple([id]), (sid) => ledger.sessionUsage(sid))
+  const jobId = z.string().regex(/^job-[0-9a-f]{8}$/)
+  handle('jobs:list', z.tuple([id]), (sid) => agent.jobs.list(sid))
+  handle('jobs:output', z.tuple([jobId, z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional()]), (jid, offset) => agent.jobs.output(jid, { offset, maxChars: 100_000 }))
+  handle('jobs:kill', z.tuple([jobId]), async (jid) => {
+    // quiet: the agent learns about it with the next message instead of being started for it
+    const r = await agent.jobs.terminate(jid, 'cancelled', { quiet: true, note: 'Cancelled by the user.' })
+    if (!r) throw new Error('That job no longer exists.')
+    return r
+  })
+  handle('jobs:extend', z.tuple([jobId, z.number().int().min(1).max(7 * 86400)]), (jid, secs) => agent.jobs.extend(jid, secs))
 
   handle('mcp:list', z.tuple([dir.nullable()]).or(none), async (d?: string | null) => ({
     servers: mcp.views(),
@@ -439,6 +449,9 @@ app.whenReady().then(async () => {
     subagentStore,
     emit,
     worktreeRoot: join(dataDir(), 'worktrees'),
+    jobsDir: join(dataDir(), 'jobs'),
+    // redacted from command output before it is stored, shown or sent to the model
+    secrets: () => [...settings.profiles.list().map((p) => settings.getApiKey(p.id) ?? ''), ...mcpStore.allSecretValues()].filter((s) => s.length >= 8),
     mcp,
     plugins,
     profileModels: (pid) => profileModels.get(pid ?? settings.profiles.defaultId() ?? '') ?? null,

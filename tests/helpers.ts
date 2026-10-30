@@ -89,7 +89,8 @@ export class RoutedStreamer implements MessageStreamer {
   }
 }
 
-export async function waitFor(cond: () => boolean | Promise<boolean>, ms = 5000): Promise<void> {
+// generous default: the full suite runs files in parallel and spawns many git processes
+export async function waitFor(cond: () => boolean | Promise<boolean>, ms = 20_000): Promise<void> {
   const start = Date.now()
   while (!(await cond())) {
     if (Date.now() - start > ms) throw new Error('timeout waiting for condition')

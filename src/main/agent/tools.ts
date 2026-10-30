@@ -5,12 +5,13 @@ import { glob } from 'tinyglobby'
 import { createTwoFilesPatch } from 'diff'
 import type Anthropic from '@anthropic-ai/sdk'
 import { EFFORTS, findModel } from '@shared/models'
-import type { ApprovalMode, QuestionItem, ToolMeta } from '@shared/types'
+import type { ApprovalMode, JobSettings, QuestionItem, ToolMeta } from '@shared/types'
 import { displayPath, resolveInProject } from './pathsafe'
 import { runProcess, shellFor, shellName, truncateMiddle } from './exec'
 import { git } from './git'
 
-export type ToolKind = 'read' | 'edit' | 'exec' | 'agent' | 'mcp' | 'question'
+/** 'job': managing background jobs the agent already started (with approval) */
+export type ToolKind = 'read' | 'edit' | 'exec' | 'agent' | 'mcp' | 'question' | 'job'
 
 export interface ToolOutput {
   content: string
@@ -58,6 +59,29 @@ export interface SubagentToolApi {
   retry(agentId: string, mode: 'wait' | 'background', signal: AbortSignal): Promise<ToolOutput>
 }
 
+export interface JobRunArgs {
+  command: string
+  /** absolute, already confined to the agent's directory */
+  cwd: string
+  toolUseId: string | null
+  timeoutSeconds?: number
+  maxRuntimeSeconds?: number
+  background?: boolean
+}
+
+/** Background command jobs of one agent (implemented by the JobManager; ownership enforced there). */
+export interface JobToolApi {
+  limits(): JobSettings
+  /** start a command; `onEnd` runs when the process really ends (releases write coordination) */
+  run(args: JobRunArgs, signal: AbortSignal, onEnd?: () => void): Promise<ToolOutput>
+  status(jobId: string): Promise<ToolOutput>
+  output(jobId: string, o: { stream?: 'combined' | 'stdout' | 'stderr'; offset?: number; maxChars?: number }): Promise<ToolOutput>
+  wait(jobId: string, seconds: number, signal: AbortSignal): Promise<ToolOutput>
+  kill(jobId: string): Promise<ToolOutput>
+  extend(jobId: string, maxRuntimeSeconds: number): Promise<ToolOutput>
+  list(includeFinished: boolean): Promise<ToolOutput>
+}
+
 export interface SkillToolApi {
   load(name: string): Promise<ToolOutput>
   readFile(name: string, path: string): Promise<ToolOutput>
@@ -79,6 +103,8 @@ export interface ToolContext {
   withFileLock?<T>(absPath: string, fn: () => Promise<T>): Promise<T>
   subagents?: SubagentToolApi
   skills?: SkillToolApi
+  /** background command jobs of this agent */
+  jobs?: JobToolApi
   /** main agent only */
   askUser?(questions: QuestionItem[]): Promise<ToolOutput>
 }
@@ -92,6 +118,8 @@ export interface ToolEnv {
   customAgents: { name: string; description: string }[]
   canNest: boolean
   isMain: boolean
+  /** command timeout settings (for the run_command description) */
+  jobs?: JobSettings
 }
 
 export interface ToolDef<S extends z.ZodType> {
@@ -355,21 +383,48 @@ const runCommand = defineTool({
   name: 'run_command',
   kind: 'exec',
   get description() {
-    return `Run a shell command in the project directory using ${shellName()}. Use for builds, tests, package managers and git. Commands are non-interactive; stdout and stderr are returned.`
+    return `Run a shell command in the project directory using ${shellName()}. Use for builds, tests, package managers and git. Commands are non-interactive (no stdin); stdout and stderr are returned.`
+  },
+  describe(env) {
+    const j = env.jobs
+    return [
+      `Run a shell command in the project directory using ${shellName()}. Use for builds, tests, package managers and git. Commands are non-interactive (no stdin); stdout and stderr are returned.`,
+      j
+        ? `timeout_seconds (default ${j.defaultForegroundSeconds}, max ${j.maxForegroundSeconds}) is how long to wait in the foreground. A command still running after that is NOT killed: it continues as a background job and you get its job id right away, then a <background-job> notification when it ends.`
+        : 'timeout_seconds is how long to wait for the command.',
+      j
+        ? `run_in_background: true starts it as a background job immediately (dev servers, long test suites, watchers). max_runtime_seconds (default ${j.defaultMaxRuntimeSeconds}, max ${j.maxRuntimeCapSeconds}) is the real deadline: the process tree is terminated after it.`
+        : '',
+      'Manage jobs with command_status, command_output, command_wait, command_kill, command_extend_timeout and command_list. Background commands need the same approval as foreground ones.'
+    ]
+      .filter(Boolean)
+      .join('\n')
   },
   schema: z
     .object({
       command: z.string().min(1).describe('The command line to run'),
-      timeout_seconds: z.number().int().min(1).max(1800).optional().describe('Timeout in seconds (default 120)'),
+      timeout_seconds: z.number().int().min(1).max(3600).optional().describe('Foreground wait in seconds before the command moves to the background (it keeps running)'),
+      run_in_background: z.boolean().optional().describe('Start as a background job and return its id immediately'),
+      max_runtime_seconds: z.number().int().min(1).max(7 * 86400).optional().describe('Hard deadline for the process; it is terminated after this'),
       cwd: z.string().optional().describe('Working directory relative to the project root (default root)')
     })
     .strict(),
   async run(input, ctx) {
     const cwd = await resolveInProject(ctx.projectDir, input.cwd ?? '.')
-    const ok = await ctx.requestApproval({ summary: input.command })
+    const ok = await ctx.requestApproval({ summary: input.run_in_background ? `${input.command}  (in the background)` : input.command })
     if (!ok) return { content: 'The user denied running this command.', isError: true, meta: { status: 'denied' } }
     const guard = ctx.beginWrite?.()
     if (guard && 'error' in guard) return { content: guard.error, isError: true }
+    if (ctx.jobs) {
+      // The write lease (shared-folder coordination) is held until the process really ends,
+      // also when it continues in the background.
+      const release = guard && 'release' in guard ? guard.release : undefined
+      return ctx.jobs.run(
+        { command: input.command, cwd, toolUseId: ctx.toolUseId, timeoutSeconds: input.timeout_seconds, maxRuntimeSeconds: input.max_runtime_seconds, background: input.run_in_background },
+        ctx.signal,
+        release
+      )
+    }
     try {
       const sh = shellFor(input.command)
       const r = await runProcess(sh.file, sh.args, { cwd, timeoutMs: (input.timeout_seconds ?? 120) * 1000, signal: ctx.signal })
@@ -419,6 +474,79 @@ const gitLogTool = defineTool({
   async run(input, ctx) {
     const r = await git(ctx.projectDir, ['log', `-n${input.count ?? 20}`, '--oneline', '--decorate'], ctx.signal)
     return r.ok ? { content: r.out.trim() || 'No commits yet.' } : { content: r.err, isError: true }
+  }
+})
+
+// ---------------------------------------------------------------- background command jobs
+
+const noJobs: ToolOutput = { content: 'Background jobs are not available here.', isError: true }
+const jobId = z.string().regex(/^job-[0-9a-f]{8}$/).describe('The job id returned by run_command')
+
+const commandStatusTool = defineTool({
+  name: 'command_status',
+  kind: 'job',
+  description: 'Status of a background command job: running or how it ended, elapsed time, exit code, maximum runtime.',
+  schema: z.object({ job_id: jobId }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.status(input.job_id) : noJobs
+  }
+})
+
+const commandOutputTool = defineTool({
+  name: 'command_output',
+  kind: 'job',
+  description:
+    'Read the captured output of a background job. Without offset you get the latest output; pass the returned next_offset as offset later to read only what was printed since (incremental).',
+  schema: z
+    .object({
+      job_id: jobId,
+      stream: z.enum(['combined', 'stdout', 'stderr']).optional().describe('Default combined (stdout and stderr interleaved)'),
+      offset: z.number().int().min(0).optional().describe('Character offset to read from (next_offset of a previous call)'),
+      max_chars: z.number().int().min(100).max(200_000).optional().describe('Default 20000')
+    })
+    .strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.output(input.job_id, { stream: input.stream, offset: input.offset, maxChars: input.max_chars }) : noJobs
+  }
+})
+
+const commandWaitTool = defineTool({
+  name: 'command_wait',
+  kind: 'job',
+  description: 'Wait for a background job to finish, at most timeout_seconds. If it is still running then, its status is returned (it keeps running) instead of waiting longer.',
+  schema: z.object({ job_id: jobId, timeout_seconds: z.number().int().min(1).max(3600).optional().describe('Default 60; capped by Settings') }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.wait(input.job_id, input.timeout_seconds ?? 60, ctx.signal) : noJobs
+  }
+})
+
+const commandKillTool = defineTool({
+  name: 'command_kill',
+  kind: 'job',
+  description: 'Stop a background job: terminates its process and all child processes. Its captured output stays readable.',
+  schema: z.object({ job_id: jobId }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.kill(input.job_id) : noJobs
+  }
+})
+
+const commandExtendTool = defineTool({
+  name: 'command_extend_timeout',
+  kind: 'job',
+  description: "Change a running job's maximum runtime (total seconds since it started), within the limit set in Settings.",
+  schema: z.object({ job_id: jobId, max_runtime_seconds: z.number().int().min(1).max(7 * 86400) }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.extend(input.job_id, input.max_runtime_seconds) : noJobs
+  }
+})
+
+const commandListTool = defineTool({
+  name: 'command_list',
+  kind: 'job',
+  description: 'List your background jobs: running ones and finished ones whose result you have not seen (include_finished for all recent jobs).',
+  schema: z.object({ include_finished: z.boolean().optional() }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.list(!!input.include_finished) : noJobs
   }
 })
 
@@ -629,11 +757,13 @@ const askUserQuestionTool = defineTool({
 export type AnyTool = ToolDef<any>
 
 export const CORE_TOOLS: AnyTool[] = [readFile, writeFile, editFile, listDir, globTool, grepTool, runCommand, gitStatusTool, gitDiffTool, gitLogTool]
+/** background job management (available wherever run_command is) */
+export const JOB_TOOLS: AnyTool[] = [commandStatusTool, commandOutputTool, commandWaitTool, commandKillTool, commandExtendTool, commandListTool]
 export const AGENT_TOOLS: AnyTool[] = [taskTool, agentStatusTool, agentWaitTool, agentCancelTool, agentChangesTool, agentIntegrateTool, agentDiscardTool, agentRetryTool]
 export const SKILL_TOOLS: AnyTool[] = [loadSkillTool, readSkillFileTool]
 export const QUESTION_TOOL: AnyTool = askUserQuestionTool
 /** Everything a main agent with a project can get (MCP tools are added per session). */
-export const ALL_TOOLS: AnyTool[] = [...CORE_TOOLS, ...AGENT_TOOLS, ...SKILL_TOOLS, QUESTION_TOOL]
+export const ALL_TOOLS: AnyTool[] = [...CORE_TOOLS, ...JOB_TOOLS, ...AGENT_TOOLS, ...SKILL_TOOLS, QUESTION_TOOL]
 
 /** Claude Code tool names (used by plugin agents and hooks) mapped to Forge tools. */
 export const CLAUDE_TOOL_ALIASES: Record<string, string[]> = {
@@ -667,7 +797,7 @@ export interface ToolSetOptions {
  */
 export function buildToolSet(o: ToolSetOptions): AnyTool[] {
   if (!o.hasProject) return []
-  let tools: AnyTool[] = [...CORE_TOOLS]
+  let tools: AnyTool[] = [...CORE_TOOLS, ...JOB_TOOLS]
   if (o.canDelegate) tools.push(...AGENT_TOOLS)
   else tools.push(...AGENT_TOOLS.filter((t) => t.name !== 'task' && t.name !== 'agent_retry'))
   if (o.hasSkills) tools.push(...SKILL_TOOLS)
@@ -684,6 +814,7 @@ export function buildToolSet(o: ToolSetOptions): AnyTool[] {
       (t) =>
         names.has(t.name) ||
         (t.kind === 'agent' && names.has('task')) ||
+        (t.kind === 'job' && names.has('run_command')) ||
         (t.kind === 'read' && (t.name.startsWith('git_') || t.name.endsWith('_skill') || t.name === 'read_skill_file')) ||
         [...names].some((n) => n.endsWith('*') && t.name.startsWith(n.slice(0, -1)))
     )
@@ -717,7 +848,8 @@ export function apiToolDefs(tools: AnyTool[], env?: ToolEnv): Anthropic.Beta.Bet
 
 /** Decide whether a tool call needs a prompt, runs automatically, or is refused. */
 export function approvalPolicy(mode: ApprovalMode, kind: ToolKind, opts: { trustedReadOnly?: boolean } = {}): 'allow' | 'ask' | 'deny' {
-  if (kind === 'read' || kind === 'agent' || kind === 'question') return 'allow'
+  // 'job': status/output/wait/kill/extend of processes the agent already got approval to start
+  if (kind === 'read' || kind === 'agent' || kind === 'question' || kind === 'job') return 'allow'
   if (kind === 'mcp' && opts.trustedReadOnly) return 'allow'
   switch (mode) {
     case 'auto':

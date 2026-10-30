@@ -82,6 +82,10 @@ export function remoteMethods(h: Handlers, knownProjects: () => Promise<string[]
     'subagents:retry': m(z.tuple([id]), call('subagents:retry')),
     'subagents:git': m(z.tuple([id]), call('subagents:git')),
     'usage:session': m(z.tuple([id]), call('usage:session')),
+    // background jobs: the phone may view and cancel them (not extend their runtime)
+    'jobs:list': m(z.tuple([id]), call('jobs:list')),
+    'jobs:output': m(z.tuple([z.string().regex(/^job-[0-9a-f]{8}$/), z.number().int().min(0).optional()]), call('jobs:output')),
+    'jobs:kill': m(z.tuple([z.string().regex(/^job-[0-9a-f]{8}$/)]), call('jobs:kill')),
     'plugins:commands': m(z.tuple([dir.nullable()]), async ([d]) => {
       await known(d)
       return h['plugins:commands']!(d)
