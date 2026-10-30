@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ChevronDown, CircleDollarSign, FolderOpen, Menu, PanelRight, PanelRightClose, ShieldCheck, WifiOff, X } from 'lucide-react'
-import type { AgentEvent, ApprovalDecision, ApprovalRequest, PublicSettings, Session, SessionSummary } from '@shared/types'
+import type { AgentEvent, ApprovalDecision, ApprovalRequest, JobSummary, PublicSettings, Session, SessionSummary } from '@shared/types'
 import { EFFORTS, findModel, type Effort } from '@shared/models'
 import { Sidebar } from './components/Sidebar'
 import { Chat, type LiveState } from './components/Chat'
@@ -31,6 +31,8 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
   const [progress, setProgress] = useState<Record<string, string[]>>({})
   const [notices, setNotices] = useState<Notice[]>([])
+  /** commands (background jobs) of the open session */
+  const [jobs, setJobs] = useState<JobSummary[]>([])
   const [showSettings, setShowSettings] = useState(false)
   const [showPanel, setShowPanel] = useState(() => window.innerWidth >= 1280)
   const [availableModels, setAvailableModels] = useState<string[] | null>(null)
@@ -71,6 +73,23 @@ export function App() {
     setNotices([])
     stickRef.current = true
   }, [])
+
+  // the open session's jobs (live updates arrive as job_update events)
+  const currentId = current?.id ?? null
+  useEffect(() => {
+    setJobs([])
+    if (!currentId) return
+    let cancelled = false
+    window.forge
+      .listJobs(currentId)
+      .then((list) => {
+        if (!cancelled) setJobs(list)
+      })
+      .catch(() => undefined) // older PC build without background jobs
+    return () => {
+      cancelled = true
+    }
+  }, [currentId])
 
   /** Runs and approvals may have started elsewhere (on the PC or another phone). */
   const syncRunState = useCallback(async () => {
@@ -204,6 +223,17 @@ export function App() {
         case 'notice':
           pushNotice(ev.level, ev.message)
           break
+        case 'job_update': {
+          const j = ev.job
+          setJobs((list) => {
+            const i = list.findIndex((x) => x.id === j.id)
+            if (i === -1) return [...list, j]
+            const next = list.slice()
+            next[i] = j
+            return next
+          })
+          break
+        }
         case 'run_end':
           liveRef.current = null
           setLive(null)
@@ -456,12 +486,12 @@ export function App() {
                   <X size={16} />
                 </button>
               </div>
-              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} />
+              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} jobs={jobs} />
             </motion.div>
           )}
           {showPanel && !mobile && (
             <motion.div key="panel" initial={{ width: 0, opacity: 0 }} animate={{ width: 'auto', opacity: 1 }} exit={{ width: 0, opacity: 0 }} transition={{ duration: 0.22 }} style={{ display: 'flex', minHeight: 0, overflow: 'hidden' }}>
-              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} />
+              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} jobs={jobs} />
             </motion.div>
           )}
         </AnimatePresence>

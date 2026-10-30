@@ -1,21 +1,25 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { BarChart3, ExternalLink, FileDiff, GitBranch, RefreshCw } from 'lucide-react'
-import type { GitCommit, GitStatus, PublicSettings, Session, UsageSummary } from '@shared/types'
+import { BarChart3, ExternalLink, FileDiff, GitBranch, RefreshCw, SquareTerminal } from 'lucide-react'
+import type { GitCommit, GitStatus, JobSummary, PublicSettings, Session, UsageSummary } from '@shared/types'
 import { addUsage, ZERO_USAGE } from '@shared/models'
 import { DiffView } from './DiffView'
+import { JobsTab } from './JobsTab'
 import { diffStats, fmtCost, fmtTokens, totalIn } from '../lib'
 
-type Tab = 'changes' | 'git' | 'usage'
+type Tab = 'changes' | 'git' | 'usage' | 'jobs'
 
 interface Props {
   session: Session | null
   settings: PublicSettings | null
   running: boolean
   refreshKey: number
+  /** the session's commands (background jobs) */
+  jobs: JobSummary[]
 }
 
-export function SidePanel({ session, settings, running, refreshKey }: Props) {
+export function SidePanel({ session, settings, running, refreshKey, jobs }: Props) {
   const [tab, setTab] = useState<Tab>('changes')
+  const runningJobs = jobs.filter((j) => j.status === 'running').length
   const changes = useMemo(() => {
     if (!session) return []
     // latest diff per file, in order of first change
@@ -46,11 +50,15 @@ export function SidePanel({ session, settings, running, refreshKey }: Props) {
         <button className={`tab ${tab === 'usage' ? 'on' : ''}`} onClick={() => setTab('usage')}>
           <BarChart3 size={14} /> Usage
         </button>
+        <button className={`tab ${tab === 'jobs' ? 'on' : ''}`} onClick={() => setTab('jobs')} data-testid="jobs-tab">
+          <SquareTerminal size={14} /> Jobs {jobs.length > 0 && <span className={`count ${runningJobs ? 'live' : ''}`}>{runningJobs || jobs.length}</span>}
+        </button>
       </div>
       <div className="panel-body">
         {tab === 'changes' && <ChangesTab changes={changes} />}
         {tab === 'git' && <GitTab dir={session?.projectDir ?? null} running={running} refreshKey={refreshKey} />}
         {tab === 'usage' && <UsageTab session={session} settings={settings} refreshKey={refreshKey} />}
+        {tab === 'jobs' && <JobsTab jobs={jobs} settings={settings} />}
       </div>
     </aside>
   )

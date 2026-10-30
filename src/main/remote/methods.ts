@@ -8,6 +8,7 @@ export type Handlers = Record<string, (...args: any[]) => unknown>
 const id = z.string().min(1).max(200)
 const text = z.string().max(200_000)
 const dir = z.string().min(1).max(4096)
+const jobId = z.string().regex(/^job-[0-9a-f]{8}$/)
 const sessionPatch = z
   .object({
     model: z.string().min(1).max(200).optional(),
@@ -66,6 +67,10 @@ export function remoteMethods(h: Handlers, knownProjects: () => Promise<string[]
       return h['git:log']!(d)
     }),
     'usage:summary': m(z.tuple([]), call('usage:summary')),
+    // background jobs: the phone may view and cancel them (not extend their runtime)
+    'jobs:list': m(z.tuple([id]), call('jobs:list')),
+    'jobs:output': m(z.tuple([jobId, z.number().int().min(0).optional()]), call('jobs:output')),
+    'jobs:kill': m(z.tuple([jobId]), call('jobs:kill')),
     'projects:list': m(z.tuple([]), () => knownProjects()),
     'device:unpair': m(z.tuple([]), (_args, ctx) => unpair(ctx.deviceId))
   }

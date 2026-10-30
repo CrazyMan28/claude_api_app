@@ -1,11 +1,11 @@
 import { memo, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Brain, ChevronRight, Sparkles } from 'lucide-react'
+import { Brain, ChevronRight, Sparkles, TerminalSquare } from 'lucide-react'
 import type { ApiBlock, MessageUsageRecord, Session } from '@shared/types'
 import { addUsage, ZERO_USAGE } from '@shared/models'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
-import { blocks, fmtCost, fmtTokens, str, toolResultText, totalIn } from '../lib'
+import { blocks, fmtCost, fmtTokens, isNotificationText, parseNotification, str, toolResultText, totalIn } from '../lib'
 
 export interface LiveBlock {
   index: number
@@ -40,6 +40,27 @@ interface AssistantItem {
   blocks: ApiBlock[]
   usage: MessageUsageRecord[]
 }
+/** a finished background command job, handed to Claude by Forge */
+interface NoticeItem {
+  kind: 'notice'
+  key: string
+  text: string
+}
+
+function NotificationCard({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  const n = parseNotification(text)
+  return (
+    <motion.div className={`sys-note ${n.status === 'completed' ? 'ok' : n.status ? 'warn' : ''}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
+      <div className="sys-note-head" onClick={() => setOpen(!open)}>
+        <TerminalSquare size={14} />
+        <span className="grow">{n.title}</span>
+        <ChevronRight size={13} style={{ transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }} />
+      </div>
+      {open && <pre className="codeblock">{n.body}</pre>}
+    </motion.div>
+  )
+}
 
 function Thinking({ text, live }: { text: string; live?: boolean }) {
   const [open, setOpen] = useState(false)
@@ -61,15 +82,19 @@ export const Chat = memo(function Chat({ session, live, running, runningToolId, 
     const results = new Map<string, { text: string; isError: boolean }>()
     const usageByIndex = new Map<number, MessageUsageRecord>()
     for (const u of session.usage) usageByIndex.set(u.index, u)
-    const items: (UserItem | AssistantItem)[] = []
+    const items: (UserItem | AssistantItem | NoticeItem)[] = []
     session.messages.forEach((m, i) => {
       const bs = blocks(m)
       if (m.role === 'user') {
         for (const b of bs) {
           if (b.type === 'tool_result') results.set(str(b.tool_use_id), { text: toolResultText(b.content), isError: !!b.is_error })
         }
-        const text = bs.filter((b) => b.type === 'text').map((b) => str(b.text)).join('\n')
+        const texts = bs.filter((b) => b.type === 'text').map((b) => str(b.text))
+        const text = texts.filter((t) => !isNotificationText(t)).join('\n')
         if (text) items.push({ kind: 'user', key: `u${i}`, text })
+        texts.forEach((t, j) => {
+          if (isNotificationText(t)) items.push({ kind: 'notice', key: `n${i}-${j}`, text: t })
+        })
         return
       }
       const prev = items[items.length - 1]
@@ -137,7 +162,9 @@ export const Chat = memo(function Chat({ session, live, running, runningToolId, 
   return (
     <div className="chat">
       {items.map((it, idx) =>
-        it.kind === 'user' ? (
+        it.kind === 'notice' ? (
+          <NotificationCard key={it.key} text={it.text} />
+        ) : it.kind === 'user' ? (
           <motion.div key={it.key} className="msg-user" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}>
             {it.text}
           </motion.div>

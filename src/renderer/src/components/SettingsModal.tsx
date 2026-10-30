@@ -4,6 +4,7 @@ import { CheckCircle2, ExternalLink, Eye, EyeOff, KeyRound, Loader2, LogOut, Mon
 import type { ApiKeyTestResult, ApprovalMode, MobileBridge, PublicSettings, Settings } from '@shared/types'
 import { EFFORTS, MODELS, findModel, type Effort } from '@shared/models'
 import { RemoteSection } from './RemoteSection'
+import { CommandsSection } from './settings/CommandsSection'
 
 interface Props {
   settings: PublicSettings
@@ -253,6 +254,8 @@ export function SettingsModal({ settings, availableModels, onClose, onChange, on
               </div>
             </div>
           </section>
+
+          <CommandsSection settings={settings} update={(patch) => update({ jobs: { ...settings.jobs, ...patch } })} />
 
           <RemoteSection settings={settings} onChange={onChange} />
         </div>

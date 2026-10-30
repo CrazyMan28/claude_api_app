@@ -4,12 +4,13 @@ import { z } from 'zod'
 import { glob } from 'tinyglobby'
 import { createTwoFilesPatch } from 'diff'
 import type Anthropic from '@anthropic-ai/sdk'
-import type { ApprovalMode, ToolMeta } from '@shared/types'
+import type { ApprovalMode, JobSettings, ToolMeta } from '@shared/types'
 import { displayPath, resolveInProject } from './pathsafe'
 import { runProcess, shellFor, shellName, truncateMiddle } from './exec'
 import { git } from './git'
 
-export type ToolKind = 'read' | 'edit' | 'exec' | 'agent'
+/** 'job': managing background jobs the agent already started (with approval) */
+export type ToolKind = 'read' | 'edit' | 'exec' | 'agent' | 'job'
 
 export interface ToolOutput {
   content: string
@@ -22,6 +23,39 @@ export interface ApprovalAsk {
   diff?: string
 }
 
+/** Who is calling a tool (job ownership). */
+export interface AgentIdentity {
+  /** null for the main agent */
+  id: string | null
+  /** "main:<sessionId>" for the main agent */
+  key: string
+  label: string
+  isMain: boolean
+}
+
+export interface JobRunArgs {
+  command: string
+  /** absolute, already confined to the project */
+  cwd: string
+  toolUseId: string | null
+  timeoutSeconds?: number
+  maxRuntimeSeconds?: number
+  background?: boolean
+}
+
+/** Background command jobs of one agent (implemented by the JobManager; ownership enforced there). */
+export interface JobToolApi {
+  limits(): JobSettings
+  /** start a command; `onEnd` runs when the process really ends */
+  run(args: JobRunArgs, signal: AbortSignal, onEnd?: () => void): Promise<ToolOutput>
+  status(jobId: string): Promise<ToolOutput>
+  output(jobId: string, o: { stream?: 'combined' | 'stdout' | 'stderr'; offset?: number; maxChars?: number }): Promise<ToolOutput>
+  wait(jobId: string, seconds: number, signal: AbortSignal): Promise<ToolOutput>
+  kill(jobId: string): Promise<ToolOutput>
+  extend(jobId: string, maxRuntimeSeconds: number): Promise<ToolOutput>
+  list(includeFinished: boolean): Promise<ToolOutput>
+}
+
 export interface ToolContext {
   projectDir: string
   signal: AbortSignal
@@ -29,6 +63,8 @@ export interface ToolContext {
   /** Resolves true when the user (or the approval mode) allows the action. */
   requestApproval(ask: ApprovalAsk): Promise<boolean>
   runSubagent?(prompt: string, description: string): Promise<ToolOutput>
+  /** background command jobs of this agent (main agent only) */
+  jobs?: JobToolApi
 }
 
 interface ToolDef<S extends z.ZodType> {
@@ -261,19 +297,32 @@ const runCommand = defineTool({
   name: 'run_command',
   kind: 'exec',
   get description() {
-    return `Run a shell command in the project directory using ${shellName()}. Use for builds, tests, package managers and git. Commands are non-interactive; stdout and stderr are returned.`
+    return [
+      `Run a shell command in the project directory using ${shellName()}. Use for builds, tests, package managers and git. Commands are non-interactive (no stdin); stdout and stderr are returned.`,
+      'timeout_seconds is how long to wait in the foreground (default and maximum are set in Forge Settings). A command still running after that is NOT killed: it continues as a background job and you get its job id right away, then a <background-job> notification when it ends.',
+      'run_in_background: true starts it as a background job immediately (dev servers, long test suites, watchers). max_runtime_seconds is the real deadline: the process and its child processes are terminated after it.',
+      'Manage jobs with command_status, command_output, command_wait, command_kill, command_extend_timeout and command_list. Background commands need the same approval as foreground ones.'
+    ].join('\n')
   },
   schema: z
     .object({
       command: z.string().min(1).describe('The command line to run'),
-      timeout_seconds: z.number().int().min(1).max(1800).optional().describe('Timeout in seconds (default 120)'),
+      timeout_seconds: z.number().int().min(1).max(3600).optional().describe('Foreground wait in seconds before the command moves to the background (it keeps running)'),
+      run_in_background: z.boolean().optional().describe('Start as a background job and return its id immediately'),
+      max_runtime_seconds: z.number().int().min(1).max(7 * 86400).optional().describe('Hard deadline for the process; it is terminated after this'),
       cwd: z.string().optional().describe('Working directory relative to the project root (default root)')
     })
     .strict(),
   async run(input, ctx) {
     const cwd = await resolveInProject(ctx.projectDir, input.cwd ?? '.')
-    const ok = await ctx.requestApproval({ summary: input.command })
+    const ok = await ctx.requestApproval({ summary: input.run_in_background ? `${input.command}  (in the background)` : input.command })
     if (!ok) return { content: 'The user denied running this command.', isError: true, meta: { status: 'denied' } }
+    if (ctx.jobs) {
+      return ctx.jobs.run(
+        { command: input.command, cwd, toolUseId: ctx.toolUseId, timeoutSeconds: input.timeout_seconds, maxRuntimeSeconds: input.max_runtime_seconds, background: input.run_in_background },
+        ctx.signal
+      )
+    }
     const sh = shellFor(input.command)
     const r = await runProcess(sh.file, sh.args, { cwd, timeoutMs: (input.timeout_seconds ?? 120) * 1000, signal: ctx.signal })
     const parts: string[] = []
@@ -322,6 +371,79 @@ const gitLogTool = defineTool({
   }
 })
 
+// ---------------------------------------------------------------- background command jobs
+
+const noJobs: ToolOutput = { content: 'Background jobs are not available here.', isError: true }
+const jobId = z.string().regex(/^job-[0-9a-f]{8}$/).describe('The job id returned by run_command')
+
+const commandStatusTool = defineTool({
+  name: 'command_status',
+  kind: 'job',
+  description: 'Status of a background command job: running or how it ended, elapsed time, exit code, maximum runtime.',
+  schema: z.object({ job_id: jobId }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.status(input.job_id) : noJobs
+  }
+})
+
+const commandOutputTool = defineTool({
+  name: 'command_output',
+  kind: 'job',
+  description:
+    'Read the captured output of a background job. Without offset you get the latest output; pass the returned next_offset as offset later to read only what was printed since (incremental).',
+  schema: z
+    .object({
+      job_id: jobId,
+      stream: z.enum(['combined', 'stdout', 'stderr']).optional().describe('Default combined (stdout and stderr interleaved)'),
+      offset: z.number().int().min(0).optional().describe('Character offset to read from (next_offset of a previous call)'),
+      max_chars: z.number().int().min(100).max(200_000).optional().describe('Default 20000')
+    })
+    .strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.output(input.job_id, { stream: input.stream, offset: input.offset, maxChars: input.max_chars }) : noJobs
+  }
+})
+
+const commandWaitTool = defineTool({
+  name: 'command_wait',
+  kind: 'job',
+  description: 'Wait for a background job to finish, at most timeout_seconds. If it is still running then, its status is returned (it keeps running) instead of waiting longer.',
+  schema: z.object({ job_id: jobId, timeout_seconds: z.number().int().min(1).max(3600).optional().describe('Default 60; capped by Settings') }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.wait(input.job_id, input.timeout_seconds ?? 60, ctx.signal) : noJobs
+  }
+})
+
+const commandKillTool = defineTool({
+  name: 'command_kill',
+  kind: 'job',
+  description: 'Stop a background job: terminates its process and all child processes. Its captured output stays readable.',
+  schema: z.object({ job_id: jobId }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.kill(input.job_id) : noJobs
+  }
+})
+
+const commandExtendTool = defineTool({
+  name: 'command_extend_timeout',
+  kind: 'job',
+  description: "Change a running job's maximum runtime (total seconds since it started), within the limit set in Settings.",
+  schema: z.object({ job_id: jobId, max_runtime_seconds: z.number().int().min(1).max(7 * 86400) }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.extend(input.job_id, input.max_runtime_seconds) : noJobs
+  }
+})
+
+const commandListTool = defineTool({
+  name: 'command_list',
+  kind: 'job',
+  description: 'List your background jobs: running ones and finished ones whose result you have not seen (include_finished for all recent jobs).',
+  schema: z.object({ include_finished: z.boolean().optional() }).strict(),
+  async run(input, ctx) {
+    return ctx.jobs ? ctx.jobs.list(!!input.include_finished) : noJobs
+  }
+})
+
 const taskTool = defineTool({
   name: 'task',
   kind: 'agent',
@@ -342,7 +464,10 @@ const taskTool = defineTool({
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyTool = ToolDef<any>
 
-export const ALL_TOOLS: AnyTool[] = [readFile, writeFile, editFile, listDir, globTool, grepTool, runCommand, gitStatusTool, gitDiffTool, gitLogTool, taskTool]
+/** background job management (available wherever run_command is) */
+export const JOB_TOOLS: AnyTool[] = [commandStatusTool, commandOutputTool, commandWaitTool, commandKillTool, commandExtendTool, commandListTool]
+export const ALL_TOOLS: AnyTool[] = [readFile, writeFile, editFile, listDir, globTool, grepTool, runCommand, gitStatusTool, gitDiffTool, gitLogTool, ...JOB_TOOLS, taskTool]
+/** read-only research subagents: no commands, so no jobs either */
 export const SUBAGENT_TOOLS: AnyTool[] = ALL_TOOLS.filter((t) => t.kind === 'read')
 
 export function toolByName(tools: AnyTool[], name: string): AnyTool | undefined {
@@ -365,7 +490,8 @@ export function apiToolDefs(tools: AnyTool[]): Anthropic.Beta.BetaTool[] {
 
 /** Decide whether a tool call needs a prompt, runs automatically, or is refused. */
 export function approvalPolicy(mode: ApprovalMode, kind: ToolKind): 'allow' | 'ask' | 'deny' {
-  if (kind === 'read' || kind === 'agent') return 'allow'
+  // 'job': status/output/wait/kill/extend of processes the agent already got approval to start
+  if (kind === 'read' || kind === 'agent' || kind === 'job') return 'allow'
   switch (mode) {
     case 'auto':
       return 'allow'
