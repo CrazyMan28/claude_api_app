@@ -9,6 +9,17 @@ on:
 permissions:
   contents: write
 
+# Artifact storage is a quota on this private repository; the default 90-day
+# retention filled it (~470 MB per run) and made every upload step fail.
+# Binaries only hand off to the release job (the GitHub Release keeps them),
+# screenshots are diagnostics, so both are kept briefly.
+env:
+  BINARY_RETENTION_DAYS: 3
+  SCREENSHOT_RETENTION_DAYS: 7
+# Binary uploads are required only on a push to main (the release job needs
+# them); elsewhere a failed upload (e.g. quota) must not fail a green build.
+# Screenshot uploads are diagnostics and never fail a job.
+
 concurrency:
   group: build-${{ github.ref }}
   # never cancel a main build: each push to main publishes a release
@@ -36,10 +47,12 @@ jobs:
           xvfb-run -a -s "-screen 0 1600x1000x24" node e2e/mobile.e2e.mjs
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: screenshots-linux
           path: e2e/screenshots/
           if-no-files-found: ignore
+          retention-days: ${{ env.SCREENSHOT_RETENTION_DAYS }}
 
   build-windows:
     runs-on: windows-latest
@@ -70,18 +83,22 @@ jobs:
         shell: bash
         run: ls -la dist
       - uses: actions/upload-artifact@v4
+        continue-on-error: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         with:
           name: Forge-Windows-1.0.${{ github.run_number }}
           path: |
             dist/Forge-Setup-*.exe
             dist/Forge-Portable-*.exe
           if-no-files-found: error
+          retention-days: ${{ env.BINARY_RETENTION_DAYS }}
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: screenshots-windows
           path: e2e/screenshots/
           if-no-files-found: ignore
+          retention-days: ${{ env.SCREENSHOT_RETENTION_DAYS }}
 
   build-linux:
     runs-on: ubuntu-latest
@@ -104,18 +121,22 @@ jobs:
       - name: List build output
         run: ls -la dist
       - uses: actions/upload-artifact@v4
+        continue-on-error: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         with:
           name: Forge-Linux-1.0.${{ github.run_number }}
           path: |
             dist/Forge-*.AppImage
             dist/Forge-*.deb
           if-no-files-found: error
+          retention-days: ${{ env.BINARY_RETENTION_DAYS }}
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: screenshots-linux-packaged
           path: e2e/screenshots/
           if-no-files-found: ignore
+          retention-days: ${{ env.SCREENSHOT_RETENTION_DAYS }}
 
   build-android:
     runs-on: ubuntu-latest
@@ -167,10 +188,12 @@ jobs:
           cp "$apk" "dist-android/Forge-Android-1.0.${{ github.run_number }}.apk"
           ls -la dist-android
       - uses: actions/upload-artifact@v4
+        continue-on-error: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         with:
           name: Forge-Android-1.0.${{ github.run_number }}
           path: dist-android/*.apk
           if-no-files-found: error
+          retention-days: ${{ env.BINARY_RETENTION_DAYS }}
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

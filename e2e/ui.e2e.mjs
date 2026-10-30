@@ -42,6 +42,17 @@ async function launch(dataDir = userData) {
 
 const step = (s) => console.log(`✓ ${s}`)
 
+// App.tsx opens the side panel at startup only if the window is at least 1280px
+// wide at the first render. Whether setViewportSize() in launch() lands before
+// that render is a race (and a small CI display opens the window narrower), so
+// the panel can start closed, e.g. it failed on a Windows runner: open it.
+async function ensureSidePanel() {
+  if (await win.locator('.side-panel').count()) return
+  console.log('  (side panel was closed at startup; opening it)')
+  await win.click('button[title="Toggle side panel (Ctrl+B)"]')
+  await win.waitForSelector('.side-panel')
+}
+
 let { app, win } = await launch()
 await win.waitForSelector('.modal', { timeout: 15000 })
 step('settings opens automatically when no API key is saved')
@@ -118,6 +129,7 @@ await win.waitForSelector('.tool-body:has-text("[exit code: 0]")')
 step('continue resumed; run_command approved with the keyboard and its output shown')
 await win.screenshot({ path: join(shots, '05d-command-output.png') })
 
+await ensureSidePanel()
 await win.click('.tab:has-text("Usage")')
 await win.waitForSelector('.stat-card')
 await win.screenshot({ path: join(shots, '06-usage.png') })
@@ -162,7 +174,7 @@ assert.ok(subReq.params.tools.some((t) => t.name === 'write_file'), 'subagents i
 assert.ok(!subReq.params.tools.some((t) => t.name === 'ask_user_question'), 'subagents never get ask_user_question')
 await win.waitForSelector('.tool-agent:has-text("Open conversation")')
 step('main agent delegated to a Sonnet subagent and used its report')
-if (!(await win.locator('.side-panel').count())) await win.click('button[title="Toggle side panel (Ctrl+B)"]')
+await ensureSidePanel()
 await win.click('.tab:has-text("Subagents")')
 await win.waitForSelector('[data-testid="subagent-list"] .agent-row:has-text("Review hello.py")')
 await win.waitForSelector('.agent-row:has-text("Review hello.py") [data-status="completed"]')
