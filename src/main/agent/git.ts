@@ -1,11 +1,12 @@
 import type { GitCommit, GitStatus } from '@shared/types'
 import { runProcess } from './exec'
 
-export async function git(dir: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; out: string; err: string }> {
+export async function git(dir: string, args: string[], signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; out: string; err: string }> {
   const r = await runProcess('git', ['-c', 'core.quotepath=off', '-c', 'color.ui=never', ...args], {
     cwd: dir,
-    timeoutMs: 60_000,
-    signal
+    timeoutMs: 120_000,
+    signal,
+    env
   })
   return { ok: r.exitCode === 0, out: r.stdout, err: r.stderr.trim() || (r.exitCode === null ? 'git could not be started' : '') }
 }

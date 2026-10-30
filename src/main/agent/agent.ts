@@ -1,5 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { estimateCost, findModel, ZERO_USAGE, addUsage, type Effort, type TokenUsage } from '@shared/models'
 import type {
   AgentEvent,
@@ -8,6 +10,9 @@ import type {
   ApprovalDecision,
   ApprovalRequest,
   MessageUsageRecord,
+  PendingQuestion,
+  QuestionAnswer,
+  QuestionItem,
   RunEndStatus,
   Session,
   ToolMeta
@@ -15,8 +20,26 @@ import type {
 import type { SettingsStore } from '../store/settings'
 import type { SessionStore } from '../store/sessions'
 import type { Ledger } from '../store/ledger'
+import type { SubagentStore } from '../store/subagents'
 import { systemPrompt } from './prompt'
-import { ALL_TOOLS, SUBAGENT_TOOLS, apiToolDefs, approvalPolicy, executeTool, toolByName, type AnyTool, type ToolOutput } from './tools'
+import {
+  apiToolDefs,
+  approvalPolicy,
+  buildToolSet,
+  executeTool,
+  toolByName,
+  type AgentIdentity,
+  type AnyTool,
+  type ApprovalAsk,
+  type ToolContext,
+  type ToolEnv,
+  type ToolOutput
+} from './tools'
+import { WriteCoordinator } from './coord'
+import { NO_HOOKS, type HookRunner, type McpToolProvider, type PluginRuntime } from './runtime'
+import { SubagentManager } from './subagents'
+import { formatAnswers, validateAnswers } from './questions'
+import { LimitError, describeApiError, isAbort } from './errors'
 
 type BetaMessage = Anthropic.Beta.BetaMessage
 type BetaParams = Anthropic.Beta.MessageCreateParamsNonStreaming
@@ -44,20 +67,32 @@ export interface AgentDeps {
   settings: SettingsStore
   sessions: SessionStore
   ledger: Ledger
-  /** Returns null when no API key is configured. */
-  streamer(): MessageStreamer | null
+  subagentStore: SubagentStore
+  /** Returns null when the profile (null = default) has no usable API key. */
+  streamer(profileId: string | null): MessageStreamer | null
   emit(sessionId: string, ev: AgentEvent): void
   platform?: string
+  /** where subagent worktrees are created (default: the OS temp dir) */
+  worktreeRoot?: string
+  mcp?: McpToolProvider
+  plugins?: PluginRuntime
+  /** model ids the profile's key can use (from its last test); null when unknown */
+  profileModels?(profileId: string | null): string[] | null
+  /** an ask_user_question card is waiting: notify paired phones */
+  onQuestion?(q: PendingQuestion): void
 }
 
 interface ActiveRun {
   abort: AbortController
-  approvals: Map<string, (ok: boolean) => void>
-  /** the open approval requests, so a client that connects mid-run can show them */
-  requests: Map<string, ApprovalRequest>
 }
 
-export class LimitError extends Error {}
+interface PendingApproval {
+  request: ApprovalRequest
+  resolve: (ok: boolean) => void
+  onAlways: () => void
+}
+
+export { LimitError, describeApiError, isAbort }
 
 export function toTokenUsage(u: Anthropic.Beta.BetaUsage | undefined): TokenUsage {
   if (!u) return { ...ZERO_USAGE }
@@ -73,48 +108,48 @@ export function toTokenUsage(u: Anthropic.Beta.BetaUsage | undefined): TokenUsag
   }
 }
 
-/** Human-readable explanation for an API failure, using the SDK's typed errors. */
-export function describeApiError(err: unknown): string {
-  if (err instanceof Anthropic.AuthenticationError) return 'Authentication failed (401): the API key was rejected. Check it in Settings.'
-  if (err instanceof Anthropic.PermissionDeniedError) return `Permission denied (403): ${err.message}`
-  if (err instanceof Anthropic.NotFoundError) return `Not found (404): ${err.message}. The selected model may not be available to your organization.`
-  if (err instanceof Anthropic.RateLimitError) return `Rate limited (429) after automatic retries: ${err.message}`
-  if (err instanceof Anthropic.BadRequestError) {
-    const hint = /credit balance/i.test(err.message)
-      ? ' Your Console organization has no usable credits for this request. Check Billing at platform.claude.com.'
-      : ''
-    return `Request rejected (400): ${err.message}.${hint}`
-  }
-  if (err instanceof Anthropic.InternalServerError) return `Anthropic API error (${err.status}): ${err.message}. Try again shortly.`
-  if (err instanceof Anthropic.APIConnectionTimeoutError) return 'The request to the Anthropic API timed out.'
-  if (err instanceof Anthropic.APIConnectionError) return `Could not reach the Anthropic API: ${err.message}`
-  if (err instanceof Anthropic.APIError) return `Anthropic API error${err.status ? ` (${err.status})` : ''}: ${err.message}`
-  return err instanceof Error ? err.message : String(err)
+/** Conservative pre-request estimate so concurrent agents see each other's in-flight spend. */
+function estimateRequestCost(model: string, system: string, messages: ApiMessage[]): number {
+  let chars = system.length
+  for (const m of messages) chars += typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content).length
+  return estimateCost(model, { input: Math.ceil(chars / 4), output: 4000, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }) ?? 0
 }
 
-function isAbort(err: unknown, signal: AbortSignal): boolean {
-  return signal.aborted || err instanceof Anthropic.APIUserAbortError || (err as Error)?.name === 'AbortError'
-}
+/** Text blocks marking a system-generated user turn (subagent results etc.). */
+export const NOTIFICATION_TAGS = ['<subagent-result', '<forge-notification>']
 
-
-interface LoopOptions {
+export interface LoopOptions {
   sessionId: string
+  agent: AgentIdentity
+  profileId: string | null
   model: string
   effort: Effort
   messages: ApiMessage[]
-  tools: AnyTool[]
+  /** recomputed before every request (MCP servers can come and go) */
+  tools(): AnyTool[]
+  toolEnv(): ToolEnv
   system: string
   projectDir: string | null
   signal: AbortSignal
   maxSteps: number
-  parentToolUseId?: string
-  /** persist appended messages (main loop) */
+  streamer: MessageStreamer
+  emit(ev: AgentEvent): void
+  /** persist appended messages */
   onAppend(msgs: ApiMessage[], usage?: MessageUsageRecord): Promise<void>
   onToolMeta(id: string, meta: ToolMeta): Promise<void>
-  requestApproval(toolUseId: string, tool: AnyTool, input: Record<string, unknown>, summary: string, diff?: string): Promise<boolean>
+  onUsage?(u: TokenUsage, cost: number | null, model: string, step: number): Promise<void>
+  onToolStart?(name: string, input: Record<string, unknown>): void
+  requestApproval(toolUseId: string, tool: AnyTool, input: Record<string, unknown>, ask: ApprovalAsk): Promise<boolean>
+  /** tool-context extras for this agent (subagent api, write coordination...) */
+  toolContext(toolUseId: string): Partial<ToolContext>
+  /** completed background subagent reports, as notification blocks */
+  drainInbox(): ApiBlock[]
+  /** subagents: before finishing, wait for running background children; returns their reports */
+  awaitChildren?(): Promise<ApiBlock[] | null>
+  stopEvent: 'Stop' | 'SubagentStop'
 }
 
-interface LoopResult {
+export interface LoopResult {
   status: RunEndStatus
   error?: string
   usage: TokenUsage
@@ -125,15 +160,44 @@ interface LoopResult {
 
 export class Agent {
   private runs = new Map<string, ActiveRun>()
+  private approvals = new Map<string, PendingApproval>()
   private alwaysAllow = new Map<string, Set<string>>()
-  private readonly platform: string
+  private questions = new Map<string, { q: PendingQuestion; resolve: (r: { status: 'answered' | 'cancelled'; answers?: QuestionAnswer[]; by?: 'desktop' | 'phone'; stopped?: boolean }) => void }>()
+  /** pending questions persisted by a previous app session (answering resumes the run) */
+  private orphanQuestions = new Map<string, PendingQuestion>()
+  readonly platform: string
+  readonly coord = new WriteCoordinator()
+  readonly subagents: SubagentManager
+  readonly worktreeRoot: string
 
-  constructor(private readonly deps: AgentDeps) {
+  constructor(readonly deps: AgentDeps) {
     this.platform = deps.platform ?? process.platform
+    this.worktreeRoot = deps.worktreeRoot ?? join(tmpdir(), 'forge-worktrees')
+    this.subagents = new SubagentManager(this)
+  }
+
+  get hooks(): HookRunner {
+    return this.deps.plugins?.hooks ?? NO_HOOKS
+  }
+
+  /** Startup recovery: interrupted subagents and questions that were waiting when Forge closed. */
+  async init(): Promise<void> {
+    const fixed = await this.deps.subagentStore.recoverInterrupted()
+    for (const r of fixed) this.subagents.emitUpdate(r)
+    for (const s of await this.deps.sessions.list()) {
+      const full = await this.deps.sessions.get(s.id).catch(() => null)
+      const q = full?.pendingQuestion
+      if (q && q.status === 'pending') this.orphanQuestions.set(q.id, q)
+    }
   }
 
   isRunning(sessionId: string): boolean {
     return this.runs.has(sessionId)
+  }
+
+  /** main run or any active subagent */
+  isBusy(sessionId: string): boolean {
+    return this.runs.has(sessionId) || this.subagents.hasActive(sessionId)
   }
 
   runningSessionIds(): string[] {
@@ -141,7 +205,11 @@ export class Agent {
   }
 
   pendingApprovals(): ApprovalRequest[] {
-    return [...this.runs.values()].flatMap((r) => [...r.requests.values()])
+    return [...this.approvals.values()].map((a) => a.request)
+  }
+
+  pendingQuestions(): PendingQuestion[] {
+    return [...[...this.questions.values()].map((x) => x.q), ...this.orphanQuestions.values()]
   }
 
   async send(sessionId: string, text: string): Promise<void> {
@@ -151,73 +219,240 @@ export class Agent {
       if (s.messages.length === 0 || s.title === 'New session') {
         s.title = trimmed.replace(/\s+/g, ' ').slice(0, 60) || 'New session'
       }
-      return [{ role: 'user', content: [{ type: 'text', text: trimmed }] }]
+      const signal = new AbortController().signal
+      const context: string[] = []
+      if (s.messages.length === 0) {
+        const start = await this.hooks.run('SessionStart', { sessionId, projectDir: s.projectDir, agentId: null }, signal)
+        for (const n of start.notices) this.deps.emit(sessionId, { type: 'notice', level: 'info', message: n })
+        context.push(...start.context)
+      }
+      const prompt = await this.hooks.run('UserPromptSubmit', { sessionId, projectDir: s.projectDir, agentId: null, prompt: trimmed }, signal)
+      for (const n of prompt.notices) this.deps.emit(sessionId, { type: 'notice', level: 'info', message: n })
+      if (prompt.block) throw new Error(`A plugin hook blocked this message: ${prompt.block}`)
+      context.push(...prompt.context)
+      const expanded = await this.deps.plugins?.expandCommand(trimmed, s.projectDir)
+      const content: ApiBlock[] = expanded ? expanded.blocks : [{ type: 'text', text: trimmed }]
+      for (const c of context) content.push({ type: 'text', text: `<forge-notification>\nContext from a plugin hook:\n${c}\n</forge-notification>` })
+      content.push(...this.subagents.drainInbox(this.subagents.mainKey(sessionId)))
+      return [{ role: 'user', content }]
     })
   }
 
   /** Resume after a stop, max_tokens, limit or error. */
   async continueRun(sessionId: string): Promise<void> {
     await this.start(sessionId, async (s) => {
+      const inbox = this.subagents.drainInbox(this.subagents.mainKey(sessionId))
       const last = s.messages[s.messages.length - 1]
+      if (inbox.length) return [{ role: 'user', content: inbox }]
       // If the last turn is ours (tool results / a user message), just re-run the request.
       if (!last || last.role === 'user') return []
       return [{ role: 'user', content: [{ type: 'text', text: 'Continue from where you left off.' }] }]
     })
   }
 
+  /** A background subagent of the main agent finished while the main agent was idle. */
+  deliverIdle(sessionId: string): void {
+    if (this.runs.has(sessionId)) return // delivered at the next loop boundary
+    const settings = this.deps.settings.get()
+    const pending = this.subagents.inboxSize(this.subagents.mainKey(sessionId))
+    if (!pending) return
+    if (!settings.subagents.autoContinue) {
+      this.deps.emit(sessionId, { type: 'notice', level: 'info', message: 'A background subagent finished. Its report will be handed to Claude with your next message (or press Continue).' })
+      return
+    }
+    void this.start(sessionId, async () => {
+      const blocks = this.subagents.drainInbox(this.subagents.mainKey(sessionId))
+      return blocks.length ? [{ role: 'user', content: blocks }] : null
+    }).catch((err) => this.deps.emit(sessionId, { type: 'notice', level: 'warn', message: `Could not hand a subagent report to Claude: ${(err as Error).message}` }))
+  }
+
+  /** Stop the main run and every subagent of the session. */
   stop(sessionId: string): void {
     const run = this.runs.get(sessionId)
-    if (!run) return
-    run.abort.abort()
-    for (const [id, resolve] of run.approvals) {
-      this.pendingAlways.delete(id)
-      resolve(false)
+    run?.abort.abort()
+    this.subagents.cancelSession(sessionId)
+    for (const [id, a] of [...this.approvals]) {
+      if (a.request.sessionId !== sessionId) continue
+      this.approvals.delete(id)
+      a.resolve(false)
     }
-    run.approvals.clear()
-    run.requests.clear()
+    for (const [id, x] of [...this.questions]) {
+      if (x.q.sessionId !== sessionId) continue
+      this.questions.delete(id)
+      x.resolve({ status: 'cancelled', stopped: true })
+    }
+  }
+
+  /** App shutdown: abort everything (child processes are killed through the abort signals). */
+  shutdown(): void {
+    this.subagents.shuttingDown = true
+    for (const id of [...this.runs.keys()]) this.stop(id)
+    this.subagents.cancelAll()
   }
 
   respondApproval(requestId: string, decision: ApprovalDecision): void {
-    for (const run of this.runs.values()) {
-      const resolve = run.approvals.get(requestId)
-      if (resolve) {
-        run.approvals.delete(requestId)
-        run.requests.delete(requestId)
-        resolve(decision !== 'deny')
-        if (decision === 'always') {
-          // handled by the caller-side closure via pendingAlways
-          this.pendingAlways.get(requestId)?.()
-        }
-        this.pendingAlways.delete(requestId)
-        return
-      }
-    }
+    const a = this.approvals.get(requestId)
+    if (!a) return
+    this.approvals.delete(requestId)
+    if (decision === 'always') a.onAlways()
+    a.resolve(decision !== 'deny')
   }
 
-  private pendingAlways = new Map<string, () => void>()
+  // ------------------------------------------------------------ questions
 
-  private checkLimits(sessionId: string): void {
+  private async ask(sessionId: string, toolUseId: string, items: QuestionItem[], signal: AbortSignal): Promise<ToolOutput> {
+    const session = await this.deps.sessions.get(sessionId)
+    if (!session) return { content: 'Session not found.', isError: true }
+    const q: PendingQuestion = { id: randomUUID(), sessionId, toolUseId, questions: items, createdAt: Date.now(), status: 'pending' }
+    session.pendingQuestion = q
+    await this.deps.sessions.save(session)
+    const result = await new Promise<{ status: 'answered' | 'cancelled'; answers?: QuestionAnswer[]; by?: 'desktop' | 'phone'; stopped?: boolean }>((resolve) => {
+      const onAbort = (): void => {
+        if (this.questions.delete(q.id)) resolve({ status: 'cancelled', stopped: true })
+      }
+      this.questions.set(q.id, {
+        q,
+        resolve: (r) => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(r)
+        }
+      })
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.deps.emit(sessionId, { type: 'question', question: q })
+      this.deps.onQuestion?.(q)
+    })
+    const final: PendingQuestion = { ...q, status: result.status, ...(result.answers ? { answers: result.answers } : {}), ...(result.by ? { answeredBy: result.by } : {}) }
+    session.pendingQuestion = null
+    await this.deps.sessions.save(session)
+    this.deps.emit(sessionId, { type: 'question_resolved', question: final })
+    if (result.status === 'answered') return { content: formatAnswers(q.questions, result.answers ?? []) }
+    if (result.stopped) return { content: 'The run was stopped before the user answered.', isError: true, meta: { status: 'interrupted' } }
+    return { content: 'The user dismissed the question without answering. Continue with your best judgement, or ask differently if it is essential.' }
+  }
+
+  /**
+   * Answer a pending question from the PC or a phone. The first valid submission wins; later
+   * ones get an error, so a question resolves exactly once.
+   */
+  async answerQuestion(questionId: string, answers: QuestionAnswer[], by: 'desktop' | 'phone'): Promise<PendingQuestion> {
+    const live = this.questions.get(questionId)
+    if (live) {
+      const clean = validateAnswers(live.q.questions, answers)
+      if (!this.questions.delete(questionId)) throw new Error('This question was already answered.')
+      live.resolve({ status: 'answered', answers: clean, by })
+      return { ...live.q, status: 'answered', answers: clean, answeredBy: by }
+    }
+    const orphan = this.orphanQuestions.get(questionId)
+    if (!orphan) throw new Error('This question was already answered or is no longer open.')
+    const clean = validateAnswers(orphan.questions, answers)
+    this.orphanQuestions.delete(questionId)
+    const final: PendingQuestion = { ...orphan, status: 'answered', answers: clean, answeredBy: by }
+    // The run that asked was lost when Forge closed: answer its tool call and resume.
+    await this.start(orphan.sessionId, async (s) => {
+      s.pendingQuestion = null
+      return []
+    }, { [orphan.toolUseId]: formatAnswers(orphan.questions, clean) }).catch((err) => {
+      this.orphanQuestions.set(questionId, orphan)
+      throw err
+    })
+    this.deps.emit(orphan.sessionId, { type: 'question_resolved', question: final })
+    return final
+  }
+
+  async cancelQuestion(questionId: string): Promise<PendingQuestion> {
+    const live = this.questions.get(questionId)
+    if (live) {
+      this.questions.delete(questionId)
+      live.resolve({ status: 'cancelled' })
+      return { ...live.q, status: 'cancelled' }
+    }
+    const orphan = this.orphanQuestions.get(questionId)
+    if (!orphan) throw new Error('This question is no longer open.')
+    this.orphanQuestions.delete(questionId)
+    const s = await this.deps.sessions.get(orphan.sessionId)
+    if (s) {
+      s.pendingQuestion = null
+      await this.deps.sessions.save(s)
+    }
+    const final: PendingQuestion = { ...orphan, status: 'cancelled' }
+    this.deps.emit(orphan.sessionId, { type: 'question_resolved', question: final })
+    return final
+  }
+
+  // ------------------------------------------------------------ limits
+
+  /** Spending limits, checked before every request. Reservations of other in-flight requests count. */
+  checkLimits(sessionId: string, agentId: string | null): void {
     const s = this.deps.settings.get()
     const L = this.deps.ledger
     const fmt = (n: number): string => `$${n.toFixed(2)}`
-    if (s.limitPerSession > 0 && L.spentInSession(sessionId) >= s.limitPerSession)
-      throw new LimitError(`Session spending limit reached (${fmt(s.limitPerSession)} estimated). Raise it in Settings to continue.`)
-    if (s.limitDaily > 0 && L.spentToday() >= s.limitDaily)
+    if (s.limitPerSession > 0 && L.committed({ sessionId }) >= s.limitPerSession)
+      throw new LimitError(`Session spending limit reached (${fmt(s.limitPerSession)} estimated, subagents included). Raise it in Settings to continue.`)
+    if (s.limitDaily > 0 && L.committed('today') >= s.limitDaily)
       throw new LimitError(`Daily spending limit reached (${fmt(s.limitDaily)} estimated). Raise it in Settings to continue.`)
-    if (s.limitMonthly > 0 && L.spentThisMonth() >= s.limitMonthly)
+    if (s.limitMonthly > 0 && L.committed('month') >= s.limitMonthly)
       throw new LimitError(`Monthly spending limit reached (${fmt(s.limitMonthly)} estimated). Raise it in Settings to continue.`)
+    if (agentId) {
+      const sub = s.subagents
+      if (sub.limitPerSubagent > 0 && L.committed({ agentId }) >= sub.limitPerSubagent)
+        throw new LimitError(`This subagent reached its spending limit (${fmt(sub.limitPerSubagent)} estimated).`)
+      if (sub.limitSubagentsPerSession > 0 && L.committed({ subagentsOf: sessionId }) >= sub.limitSubagentsPerSession)
+        throw new LimitError(`The subagents of this session reached their combined spending limit (${fmt(sub.limitSubagentsPerSession)} estimated).`)
+    }
   }
 
-  private async start(sessionId: string, prepare: (s: Session) => Promise<ApiMessage[]>): Promise<void> {
+  // ------------------------------------------------------------ runs
+
+  /** Give dangling tool_use blocks (left by a crash or a closed app) a result so history stays valid. */
+  private repairDangling(session: Session, answers: Record<string, string> = {}): ApiMessage | null {
+    const last = session.messages[session.messages.length - 1]
+    if (!last || last.role !== 'assistant' || typeof last.content === 'string') return null
+    const uses = last.content.filter((b) => b.type === 'tool_use')
+    if (!uses.length) return null
+    const content: ApiBlock[] = uses.map((u) => {
+      const id = String(u.id)
+      if (answers[id] !== undefined) return { type: 'tool_result', tool_use_id: id, content: answers[id] }
+      session.toolMeta[id] ??= { status: 'interrupted' }
+      return { type: 'tool_result', tool_use_id: id, is_error: true, content: 'This tool call was interrupted (the run stopped or Forge was closed before it finished).' }
+    })
+    if (session.pendingQuestion && !answers[session.pendingQuestion.toolUseId]) {
+      this.orphanQuestions.delete(session.pendingQuestion.id)
+      session.pendingQuestion = null
+    }
+    return { role: 'user', content }
+  }
+
+  private async start(sessionId: string, prepare: (s: Session) => Promise<ApiMessage[] | null>, answers?: Record<string, string>): Promise<void> {
     if (this.runs.has(sessionId)) throw new Error('This session is already running.')
     // Claim the session synchronously so two quick sends can't both start a run.
-    const run: ActiveRun = { abort: new AbortController(), approvals: new Map(), requests: new Map() }
+    const run: ActiveRun = { abort: new AbortController() }
     this.runs.set(sessionId, run)
     const session = await this.deps.sessions.get(sessionId).catch(() => null)
-    const streamer = this.deps.streamer()
-    if (!session || !streamer) {
+    if (!session) {
       this.runs.delete(sessionId)
-      throw new Error(!session ? 'Session not found.' : 'Add your Anthropic API key in Settings first.')
+      throw new Error('Session not found.')
+    }
+    const profileId = session.profileId ?? null
+    if (profileId && !this.deps.settings.profiles.exists(profileId)) {
+      this.runs.delete(sessionId)
+      throw new Error("This session's API profile was removed. Choose another profile for it first.")
+    }
+    const streamer = this.deps.streamer(profileId)
+    if (!streamer) {
+      this.runs.delete(sessionId)
+      throw new Error(profileId ? `The API profile "${this.deps.settings.profiles.name(profileId)}" has no usable key. Fix it in Settings.` : 'Add your Anthropic API key in Settings first.')
+    }
+    let fresh: ApiMessage[] | null
+    const repair = this.repairDangling(session, answers)
+    try {
+      fresh = await prepare(session)
+    } catch (err) {
+      this.runs.delete(sessionId)
+      throw err
+    }
+    if (fresh === null) {
+      this.runs.delete(sessionId)
+      return
     }
     const emit = (ev: AgentEvent): void => this.deps.emit(sessionId, ev)
     emit({ type: 'run_start' })
@@ -225,25 +460,40 @@ export class Agent {
     let status: RunEndStatus = 'completed'
     let error: string | undefined
     try {
-      const fresh = await prepare(session)
-      if (fresh.length) {
-        session.messages.push(...fresh)
+      const all = [...(repair ? [repair] : []), ...fresh]
+      if (all.length) {
+        session.messages.push(...all)
         await this.deps.sessions.save(session)
-        emit({ type: 'messages_appended', messages: fresh })
+        emit({ type: 'messages_appended', messages: all })
       }
       if (session.messages.length === 0) return
       const settings = this.deps.settings.get()
-      const tools = session.projectDir ? ALL_TOOLS : []
-      const result = await this.loop(streamer, {
+      await Promise.all([this.deps.mcp?.ensureConnected?.(session.projectDir).catch(() => undefined), this.deps.plugins?.warmProject?.(session.projectDir).catch(() => undefined)])
+      const agent: AgentIdentity = { id: null, key: this.subagents.mainKey(sessionId), label: 'the main agent', isMain: true, depth: 0 }
+      const canDelegate = settings.subagents.maxDepth >= 1 && settings.subagents.allowedModels.length > 0
+      const skills = this.deps.plugins?.skills(session.projectDir) ?? []
+      const result = await this.loop({
         sessionId,
+        agent,
+        profileId,
         model: session.model,
         effort: session.effort,
         messages: session.messages,
-        tools,
-        system: systemPrompt({ projectDir: session.projectDir, platform: this.platform }),
+        tools: () =>
+          buildToolSet({
+            isMain: true,
+            hasProject: !!session.projectDir,
+            canDelegate: this.deps.settings.get().subagents.maxDepth >= 1 && this.deps.settings.get().subagents.allowedModels.length > 0,
+            hasSkills: skills.length > 0,
+            mcpTools: this.deps.mcp?.toolsFor(session.projectDir) ?? []
+          }),
+        toolEnv: () => this.toolEnv(session.projectDir, 0, true),
+        system: systemPrompt({ projectDir: session.projectDir, platform: this.platform, skills, canDelegate }),
         projectDir: session.projectDir,
         signal: run.abort.signal,
         maxSteps: settings.maxStepsPerRun,
+        streamer,
+        emit,
         onAppend: async (msgs, usage) => {
           if (usage) session.usage.push(usage)
           await this.deps.sessions.save(session)
@@ -253,8 +503,16 @@ export class Agent {
           session.toolMeta[id] = meta
           emit({ type: 'tool_meta', toolUseId: id, meta })
         },
-        requestApproval: (toolUseId, tool, input, summary, diff) =>
-          this.approve(sessionId, run, toolUseId, tool, input, summary, diff)
+        requestApproval: (toolUseId, tool, input, ask) => this.approve(sessionId, agent, toolUseId, tool, input, ask, run.abort.signal),
+        toolContext: (toolUseId) => ({
+          beginWrite: session.projectDir ? () => this.coord.beginWrite(session.projectDir!, agent) : undefined,
+          withFileLock: (p, fn) => this.coord.withFileLock(p, fn),
+          subagents: this.subagents.toolApi({ sessionId, agent, toolUseId, workDir: session.projectDir, mainProjectDir: session.projectDir, model: session.model, profileId }),
+          skills: this.deps.plugins?.skillApi(session.projectDir),
+          askUser: (qs) => this.ask(sessionId, toolUseId, qs, run.abort.signal)
+        }),
+        drainInbox: () => this.subagents.drainInbox(agent.key),
+        stopEvent: 'Stop'
       })
       status = result.status
       error = result.error
@@ -273,46 +531,77 @@ export class Agent {
       session.lastStop = status
       await this.deps.sessions.save(session).catch(() => undefined)
       emit({ type: 'run_end', status, error })
+      // a background report may have arrived after the last loop boundary
+      if (status === 'completed') setImmediate(() => this.deliverIdle(sessionId))
     }
   }
 
-  private async approve(
-    sessionId: string,
-    run: ActiveRun,
-    toolUseId: string,
-    tool: AnyTool,
-    input: Record<string, unknown>,
-    summary: string,
-    diff?: string
-  ): Promise<boolean> {
-    const policy = approvalPolicy(this.deps.settings.get().approvalMode, tool.kind)
+  toolEnv(projectDir: string | null, depth: number, isMain: boolean): ToolEnv {
+    const sub = this.deps.settings.get().subagents
+    return {
+      allowedModels: sub.allowedModels,
+      allowedEfforts: sub.allowedEfforts,
+      defaultModel: sub.defaultModel,
+      defaultEffort: sub.defaultEffort,
+      customAgents: (this.deps.plugins?.customAgents(projectDir) ?? []).map((a) => ({ name: a.name, description: a.description })),
+      canNest: depth + 1 < sub.maxDepth,
+      isMain
+    }
+  }
+
+  /** Approval through the session's broker; identifies the requesting agent. */
+  async approve(sessionId: string, agent: AgentIdentity, toolUseId: string, tool: AnyTool, input: Record<string, unknown>, ask: ApprovalAsk, signal: AbortSignal, onWaiting?: (waiting: boolean) => void): Promise<boolean> {
+    const kind = ask.kind ?? tool.kind
+    const policy = approvalPolicy(this.deps.settings.get().approvalMode, kind, { trustedReadOnly: tool.trustedReadOnly })
     if (policy === 'allow') return true
     if (policy === 'deny') {
-      this.deps.emit(sessionId, { type: 'notice', level: 'warn', message: `Read-only mode: blocked ${tool.name}.` })
+      this.deps.emit(sessionId, { type: 'notice', level: 'warn', message: `Read-only mode: blocked ${tool.name}${agent.isMain ? '' : ` (${agent.label})`}.` })
       return false
     }
-    // "Always allow" covers the whole category: all file edits, or all commands.
-    if (this.alwaysAllow.get(sessionId)?.has(tool.kind)) return true
-    if (run.abort.signal.aborted) return false
-    const request: ApprovalRequest = { requestId: randomUUID(), sessionId, toolUseId, tool: tool.name, summary, input, diff }
+    // "Always allow" covers a whole category for the session, for the main agent and all subagents.
+    const alwaysKey = kind === 'mcp' ? `mcp:${tool.name}` : kind
+    if (this.alwaysAllow.get(sessionId)?.has(alwaysKey)) return true
+    if (signal.aborted) return false
+    const request: ApprovalRequest = {
+      requestId: randomUUID(),
+      sessionId,
+      toolUseId,
+      tool: tool.name,
+      summary: ask.summary,
+      input,
+      diff: ask.diff,
+      kind,
+      ...(agent.isMain ? {} : { agentId: agent.id, agentName: agent.label })
+    }
+    onWaiting?.(true)
     const ok = await new Promise<boolean>((resolve) => {
-      run.approvals.set(request.requestId, resolve)
-      run.requests.set(request.requestId, request)
-      this.pendingAlways.set(request.requestId, () => {
-        const set = this.alwaysAllow.get(sessionId) ?? new Set<string>()
-        set.add(tool.kind)
-        this.alwaysAllow.set(sessionId, set)
+      const onAbort = (): void => {
+        if (this.approvals.delete(request.requestId)) resolve(false)
+      }
+      this.approvals.set(request.requestId, {
+        request,
+        resolve: (v) => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(v)
+        },
+        onAlways: () => {
+          const set = this.alwaysAllow.get(sessionId) ?? new Set<string>()
+          set.add(alwaysKey)
+          this.alwaysAllow.set(sessionId, set)
+        }
       })
+      signal.addEventListener('abort', onAbort, { once: true })
       this.deps.emit(sessionId, { type: 'approval', request })
     })
+    onWaiting?.(false)
     this.deps.emit(sessionId, { type: 'approval_resolved', requestId: request.requestId })
-    return ok && !run.abort.signal.aborted
+    return ok && !signal.aborted
   }
 
   /** Models for which the API rejected the beta `fallbacks` parameter; we stop sending it. */
   private fallbackRejected = new Set<string>()
 
-  private buildParams(o: LoopOptions): BetaParams {
+  private buildParams(o: LoopOptions, tools: AnyTool[]): BetaParams {
     const settings = this.deps.settings.get()
     const info = findModel(o.model)
     const fallback = settings.refusalFallback && !!info?.supportsDefaultFallback && !this.fallbackRejected.has(o.model)
@@ -326,7 +615,7 @@ export class Agent {
       // Automatic caching of the growing conversation tail.
       cache_control: { type: 'ephemeral' }
     }
-    if (o.tools.length) params.tools = apiToolDefs(o.tools)
+    if (tools.length) params.tools = apiToolDefs(tools, o.toolEnv())
     if (fallback) {
       params.betas = ['server-side-fallback-2026-07-01']
       params.fallbacks = 'default'
@@ -335,71 +624,73 @@ export class Agent {
   }
 
   /** One streamed request, retrying (max twice) only when a tool input arrived as unparseable JSON. */
-  private async request(streamer: MessageStreamer, o: LoopOptions, partial: Map<number, string>): Promise<BetaMessage> {
-    const emit = (ev: AgentEvent): void => {
-      if (o.parentToolUseId) return // subagents report progress per step instead
-      this.deps.emit(o.sessionId, ev)
-    }
+  private async request(o: LoopOptions, tools: AnyTool[], partial: Map<number, string>): Promise<BetaMessage> {
     for (let attempt = 0; ; attempt++) {
-      emit({ type: 'stream_start', model: o.model })
+      o.emit({ type: 'stream_start', model: o.model })
       partial.clear()
       try {
-        const msg = await streamer.stream(this.buildParams(o), o.signal, (ev) => {
+        const msg = await o.streamer.stream(this.buildParams(o, tools), o.signal, (ev) => {
           if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
             partial.set(ev.index, (partial.get(ev.index) ?? '') + ev.delta.text)
           }
           if (ev.type === 'content_block_start') {
             const b = ev.content_block as { type: string; name?: string; id?: string }
-            emit({ type: 'block_start', index: ev.index, blockType: b.type, name: b.name, id: b.id })
+            o.emit({ type: 'block_start', index: ev.index, blockType: b.type, name: b.name, id: b.id })
           } else if (ev.type === 'content_block_delta') {
             const d = ev.delta
-            if (d.type === 'text_delta') emit({ type: 'text_delta', index: ev.index, text: d.text })
-            else if (d.type === 'thinking_delta') emit({ type: 'thinking_delta', index: ev.index, text: d.thinking })
-            else if (d.type === 'input_json_delta') emit({ type: 'input_delta', index: ev.index, partial: d.partial_json })
+            if (d.type === 'text_delta') o.emit({ type: 'text_delta', index: ev.index, text: d.text })
+            else if (d.type === 'thinking_delta') o.emit({ type: 'thinking_delta', index: ev.index, text: d.thinking })
+            else if (d.type === 'input_json_delta') o.emit({ type: 'input_delta', index: ev.index, partial: d.partial_json })
           }
         })
-        emit({ type: 'stream_end' })
+        o.emit({ type: 'stream_end' })
         return msg
       } catch (err) {
-        emit({ type: 'stream_end' })
+        o.emit({ type: 'stream_end' })
         // `fallbacks` is a beta parameter: if the API rejects it, drop it rather than failing the run.
-        if (err instanceof Anthropic.BadRequestError && /fallback/i.test(err.message) && !this.fallbackRejected.has(o.model) && this.buildParams(o).fallbacks) {
+        if (err instanceof Anthropic.BadRequestError && /fallback/i.test(err.message) && !this.fallbackRejected.has(o.model) && this.buildParams(o, tools).fallbacks) {
           this.fallbackRejected.add(o.model)
-          this.deps.emit(o.sessionId, { type: 'notice', level: 'warn', message: 'The API rejected the refusal-fallback option for this model; continuing without it.' })
+          o.emit({ type: 'notice', level: 'warn', message: 'The API rejected the refusal-fallback option for this model; continuing without it.' })
           continue
         }
         if (err instanceof Anthropic.APIError || isAbort(err, o.signal) || attempt >= 2) throw err
-        this.deps.emit(o.sessionId, { type: 'notice', level: 'warn', message: 'A tool call arrived malformed; retrying the request.' })
+        o.emit({ type: 'notice', level: 'warn', message: 'A tool call arrived malformed; retrying the request.' })
       }
     }
   }
 
-  private async loop(streamer: MessageStreamer, o: LoopOptions): Promise<LoopResult> {
+  /** The agent loop, shared by the main agent and subagents. */
+  async loop(o: LoopOptions): Promise<LoopResult> {
     let usage: TokenUsage = { ...ZERO_USAGE }
     let cost: number | null = 0
     let steps = 0
     let truncatedTools = 0
+    let stopHookContinuations = 0
     let finalText = ''
     const done = (status: RunEndStatus, error?: string): LoopResult => ({ status, error, usage, cost, steps, finalText })
 
     for (;;) {
       if (o.signal.aborted) return done('stopped')
-      if (steps >= o.maxSteps) return done('max_steps', `Stopped after ${o.maxSteps} model requests (the per-run step limit in Settings). Press Continue to keep going.`)
-      this.checkLimits(o.sessionId)
+      if (steps >= o.maxSteps) return done('max_steps', `Stopped after ${o.maxSteps} model requests (the per-${o.agent.isMain ? 'run' : 'subagent'} step limit in Settings).${o.agent.isMain ? ' Press Continue to keep going.' : ''}`)
+      this.checkLimits(o.sessionId, o.agent.id)
       steps++
 
+      const tools = o.tools()
       const partial = new Map<number, string>()
+      const release = this.deps.ledger.reserve(o.sessionId, o.agent.id, estimateRequestCost(o.model, o.system, o.messages))
       let msg: BetaMessage
       try {
-        msg = await this.request(streamer, o, partial)
+        msg = await this.request(o, tools, partial)
       } catch (err) {
+        release()
         // Stopped mid-stream: keep the text the user already saw (marked as interrupted)
         // instead of silently discarding it. Thinking and partial tool calls are dropped.
         const text = [...partial.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]).join('\n\n').trim()
-        if (isAbort(err, o.signal) && text && !o.parentToolUseId) {
+        if (isAbort(err, o.signal) && text) {
           const kept: ApiMessage = { role: 'assistant', content: [{ type: 'text', text: `${text}\n\n*[stopped by user]*` }] }
           o.messages.push(kept)
           await o.onAppend([kept])
+          finalText = text
         }
         throw err
       }
@@ -407,7 +698,9 @@ export class Agent {
       const c = estimateCost(msg.model, u)
       usage = addUsage(usage, u)
       cost = cost === null || c === null ? null : cost + c
-      await this.deps.ledger.record({ ts: Date.now(), sessionId: o.sessionId, model: msg.model, usage: u, cost: c, subagent: !!o.parentToolUseId })
+      await this.deps.ledger.record({ ts: Date.now(), sessionId: o.sessionId, model: msg.model, usage: u, cost: c, profileId: o.profileId, agentId: o.agent.id })
+      release()
+      await o.onUsage?.(u, c, msg.model, steps)
 
       const content = msg.content as unknown as ApiBlock[]
       const textNow = content.filter((b) => b.type === 'text').map((b) => String(b.text ?? '')).join('\n').trim()
@@ -428,6 +721,26 @@ export class Agent {
       if (msg.stop_reason === 'pause_turn') continue
       if (toolUses.length === 0) {
         if (msg.stop_reason === 'max_tokens') return done('max_tokens', 'The response hit the output token limit. Press Continue to let Claude keep going.')
+        // Background subagent reports that arrived during this turn: hand them over now.
+        let inbox = o.drainInbox()
+        if (!inbox.length && o.awaitChildren) inbox = (await o.awaitChildren()) ?? []
+        if (inbox.length) {
+          const um: ApiMessage = { role: 'user', content: inbox }
+          o.messages.push(um)
+          await o.onAppend([um])
+          continue
+        }
+        if (stopHookContinuations < 2) {
+          const r = await this.hooks.run(o.stopEvent, { sessionId: o.sessionId, projectDir: o.projectDir, agentId: o.agent.id }, o.signal)
+          for (const n of r.notices) o.emit({ type: 'notice', level: 'info', message: n })
+          if (r.block) {
+            stopHookContinuations++
+            const um: ApiMessage = { role: 'user', content: [{ type: 'text', text: `<forge-notification>\nA plugin ${o.stopEvent} hook asked you to continue:\n${r.block}\n</forge-notification>` }] }
+            o.messages.push(um)
+            await o.onAppend([um])
+            continue
+          }
+        }
         return done('completed')
       }
 
@@ -453,77 +766,55 @@ export class Agent {
           await o.onToolMeta(tu.id, { status: 'interrupted' })
           continue
         }
-        const out = await this.runTool(streamer, o, tu)
+        const out = await this.runTool(o, tools, tu)
         results.push({ type: 'tool_result', tool_use_id: tu.id, content: out.content || '(no output)', ...(out.isError ? { is_error: true } : {}) })
       }
+      // Safe boundary: tool results first, then any background reports that came in meanwhile.
+      results.push(...o.drainInbox())
       const um: ApiMessage = { role: 'user', content: results }
       o.messages.push(um)
       await o.onAppend([um])
     }
   }
 
-  private async runTool(streamer: MessageStreamer, o: LoopOptions, tu: Anthropic.Beta.BetaToolUseBlock): Promise<ToolOutput> {
+  private async runTool(o: LoopOptions, tools: AnyTool[], tu: Anthropic.Beta.BetaToolUseBlock): Promise<ToolOutput> {
     const started = Date.now()
-    const tool = toolByName(o.tools, tu.name)
-    if (!o.parentToolUseId) this.deps.emit(o.sessionId, { type: 'tool_running', toolUseId: tu.id, name: tu.name })
+    const tool = toolByName(tools, tu.name)
+    const input = (tu.input ?? {}) as Record<string, unknown>
+    o.emit({ type: 'tool_running', toolUseId: tu.id, name: tu.name })
+    o.onToolStart?.(tu.name, input)
     let out: ToolOutput
     if (!tool || !o.projectDir) {
       out = { content: `Unknown tool: ${tu.name}`, isError: true }
     } else {
-      const input = (tu.input ?? {}) as Record<string, unknown>
-      out = await executeTool(tool, input, {
-        projectDir: o.projectDir,
-        signal: o.signal,
-        toolUseId: tu.id,
-        requestApproval: (ask) => o.requestApproval(tu.id, tool, input, ask.summary, ask.diff),
-        runSubagent: o.parentToolUseId ? undefined : (prompt, description) => this.subagent(streamer, o, tu.id, prompt, description)
-      })
+      const pre = await this.hooks.run('PreToolUse', { sessionId: o.sessionId, projectDir: o.projectDir, agentId: o.agent.id, toolName: tool.name, toolInput: input }, o.signal)
+      for (const n of pre.notices) o.emit({ type: 'notice', level: 'info', message: n })
+      if (pre.block) {
+        out = { content: `A plugin hook blocked this tool call: ${pre.block}`, isError: true, meta: { status: 'denied' } }
+      } else {
+        const ctx: ToolContext = {
+          projectDir: o.projectDir,
+          signal: o.signal,
+          toolUseId: tu.id,
+          agent: o.agent,
+          requestApproval: (ask) => o.requestApproval(tu.id, tool, input, ask),
+          ...o.toolContext(tu.id)
+        }
+        if (!o.agent.isMain) delete ctx.askUser
+        out = await executeTool(tool, input, ctx)
+        const post = await this.hooks.run(out.isError ? 'PostToolUseFailure' : 'PostToolUse', { sessionId: o.sessionId, projectDir: o.projectDir, agentId: o.agent.id, toolName: tool.name, toolInput: input, toolResponse: { content: out.content.slice(0, 20_000), isError: !!out.isError } }, o.signal)
+        for (const n of post.notices) o.emit({ type: 'notice', level: 'info', message: n })
+        if (post.block && !out.isError) out = { ...out, content: `${out.content}\n\n[A plugin hook flagged this result: ${post.block}]` }
+      }
     }
     const meta: ToolMeta = {
       status: out.meta?.status ?? (out.isError ? (o.signal.aborted ? 'interrupted' : 'error') : 'ok'),
       durationMs: Date.now() - started,
       ...(out.meta?.diff ? { diff: out.meta.diff } : {}),
       ...(out.meta?.path ? { path: out.meta.path } : {}),
-      ...(out.meta?.subagent ? { subagent: out.meta.subagent } : {})
+      ...(out.meta?.agentId ? { agentId: out.meta.agentId } : {})
     }
     await o.onToolMeta(tu.id, meta)
     return out
   }
-
-  private async subagent(streamer: MessageStreamer, parent: LoopOptions, toolUseId: string, prompt: string, description: string): Promise<ToolOutput> {
-    const settings = this.deps.settings.get()
-    const emit = (text: string): void => this.deps.emit(parent.sessionId, { type: 'subagent_progress', parentToolUseId: toolUseId, text })
-    emit(`Subagent started: ${description} (${settings.subagentModel}, ${settings.subagentEffort} effort)`)
-    const messages: ApiMessage[] = [{ role: 'user', content: prompt }]
-    const res = await this.loop(streamer, {
-      sessionId: parent.sessionId,
-      model: settings.subagentModel,
-      effort: settings.subagentEffort,
-      messages,
-      tools: SUBAGENT_TOOLS,
-      system: systemPrompt({ projectDir: parent.projectDir, platform: this.platform, subagent: true }),
-      projectDir: parent.projectDir,
-      signal: parent.signal,
-      maxSteps: 40,
-      parentToolUseId: toolUseId,
-      onAppend: async (msgs) => {
-        for (const m of msgs) {
-          if (m.role !== 'assistant' || typeof m.content === 'string') continue
-          for (const b of m.content) {
-            if (b.type === 'tool_use') emit(`→ ${String(b.name)} ${JSON.stringify(b.input).slice(0, 140)}`)
-          }
-        }
-      },
-      onToolMeta: async () => undefined,
-      requestApproval: async () => false
-    })
-    const meta = { subagent: { model: settings.subagentModel, usage: res.usage, cost: res.cost, steps: res.steps } }
-    if (res.status === 'stopped') return { content: 'Subagent was stopped by the user.', isError: true, meta: { ...meta, status: 'interrupted' } }
-    if (res.status !== 'completed') {
-      return { content: `Subagent ended early (${res.status}): ${res.error ?? ''}\n\nPartial findings:\n${res.finalText}`, isError: true, meta }
-    }
-    emit(`Subagent finished in ${res.steps} steps`)
-    return { content: res.finalText || '(subagent returned no text)', meta }
-  }
 }
-
