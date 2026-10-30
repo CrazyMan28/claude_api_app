@@ -2,7 +2,7 @@
 // drives it like a user and saves screenshots to e2e/screenshots.
 // Run: npm run build && xvfb-run -a node e2e/ui.e2e.mjs
 import { _electron as electron } from 'playwright-core'
-import { mkdtempSync, mkdirSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -52,7 +52,10 @@ await win.waitForSelector('.test-result.ok', { timeout: 15000 })
 assert.match(await win.textContent('.test-result.ok'), /Key works/)
 step('API key saved (encrypted) and tested')
 await win.screenshot({ path: join(shots, '02-key-saved.png') })
-assert.ok(!readFileSync(join(userData, 'api-key.bin')).toString('utf8').includes('sk-ant'), 'key must not be stored in plaintext')
+const keyFiles = readdirSync(join(userData, 'profile-keys'))
+assert.equal(keyFiles.length, 1, 'one encrypted key file for the first profile')
+assert.ok(!readFileSync(join(userData, 'profile-keys', keyFiles[0])).toString('utf8').includes('sk-ant'), 'key must not be stored in plaintext')
+assert.ok(!readFileSync(join(userData, 'api-profiles.json'), 'utf8').includes('e2e-test-key'), 'profile metadata must not contain the key')
 await win.keyboard.press('Escape')
 
 await win.waitForSelector('.welcome')

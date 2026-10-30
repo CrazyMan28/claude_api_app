@@ -4,7 +4,7 @@
 // Run: npm run build && npm run build:mobile && xvfb-run -a node e2e/mobile.e2e.mjs
 import { _electron as electron, chromium } from 'playwright-core'
 import { createServer } from 'node:http'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,9 +27,9 @@ const step = (s) => console.log(`✓ ${s}`)
 // static server for the phone's web layer (what Capacitor serves inside the APK)
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' }
 const web = createServer((req, res) => {
-  const path = normalize(decodeURIComponent((req.url ?? '/').split('?')[0])).replace(/^(\.\.[/\\])+/, '')
-  const file = join(www, path === '/' ? 'index.html' : path)
-  if (!file.startsWith(www) || !existsSync(file)) return res.writeHead(404).end()
+  const path = normalize(decodeURIComponent((req.url ?? '/').split('?')[0])).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '')
+  const file = join(www, path || 'index.html')
+  if (!file.startsWith(www) || !existsSync(file) || !statSync(file).isFile()) return res.writeHead(404).end()
   res.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(readFileSync(file))
 })
 await new Promise((r) => web.listen(0, '127.0.0.1', r))
@@ -84,6 +84,7 @@ try {
   await pc.click('.chip:has-text("Choose project folder")')
   await pc.waitForSelector(`.chip:has-text("${basename(project)}")`)
   await pc.click('button[title="Settings (Ctrl+,)"]')
+  await pc.click('.settings-tab[data-tab="phone"]')
   await pc.click('[aria-label="toggle phone access"]')
   await pc.waitForSelector('.remote-status.ok', { timeout: 15000 })
   await pc.click('button:has-text("Pair a phone")')
@@ -167,6 +168,7 @@ try {
   await phone.keyboard.press('Escape')
 
   await pc.click('button[title="Settings (Ctrl+,)"]')
+  await pc.click('.settings-tab[data-tab="phone"]')
   await pc.click('.device-row button[title="Remove this phone"]')
   await phone.waitForSelector('.pair-screen:has-text("removed")', { timeout: 15000 })
   step('removing the phone on the PC disconnects it immediately')
