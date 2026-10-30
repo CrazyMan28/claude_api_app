@@ -1,16 +1,22 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, session as electronSession, shell } from 'electron'
 import { join } from 'node:path'
+import { z } from 'zod'
 import Anthropic from '@anthropic-ai/sdk'
 import { EFFORTS } from '@shared/models'
-import type { AgentEvent, ApiKeyTestResult, ApprovalDecision, Session, Settings } from '@shared/types'
+import type { AgentEvent, ApiKeyTestResult, ApprovalDecision, ApprovalRequest, McpServerInput, PendingQuestion, Session, Settings } from '@shared/types'
 import { SettingsStore, type SecretCipher } from './store/settings'
 import { SessionStore } from './store/sessions'
 import { Ledger } from './store/ledger'
+import { SubagentStore } from './store/subagents'
 import { Agent, describeApiError, sdkStreamer } from './agent/agent'
+import { redactSecrets } from './agent/exec'
 import { gitDiff, gitLog, gitStatus } from './agent/git'
+import { McpStore } from './mcp/store'
+import { McpManager } from './mcp/manager'
+import { PluginManager } from './plugins/manager'
 import { DeviceStore } from './remote/devices'
 import { RemoteController } from './remote/controller'
-import { remoteMethods, type Handlers } from './remote/methods'
+import { answersSchema, remoteMethods, type Handlers } from './remote/methods'
 
 // Smoke-test hooks (used by CI/e2e only): isolated data dir.
 if (process.env.FORGE_USER_DATA) app.setPath('userData', process.env.FORGE_USER_DATA)
@@ -36,10 +42,47 @@ const cipher = (): SecretCipher => (!app.isPackaged && process.env.FORGE_E2E_TES
 let settings: SettingsStore
 let sessions: SessionStore
 let ledger: Ledger
+let subagentStore: SubagentStore
 let agent: Agent
+let mcpStore: McpStore
+let mcp: McpManager
+let plugins: PluginManager
 let devices: DeviceStore
 let remote: RemoteController
 let mainWindow: BrowserWindow | null = null
+/** model ids each profile's key can list (used to validate delegation); filled by Test or on demand */
+const profileModels = new Map<string, string[]>()
+const profileModelsFetchedAt = new Map<string, number>()
+const profileModelsInflight = new Map<string, Promise<string[] | null>>()
+const PROFILE_MODELS_TTL_MS = 60 * 60 * 1000
+
+/** The model list of a profile's key: cached for an hour, fetched (bounded) when unknown. Null = unknown. */
+function modelsForProfile(pid: string | null): Promise<string[] | null> {
+  const id = pid ?? settings.profiles.defaultId()
+  if (!id) return Promise.resolve(null)
+  const cached = profileModels.get(id)
+  if (cached && Date.now() - (profileModelsFetchedAt.get(id) ?? 0) < PROFILE_MODELS_TTL_MS) return Promise.resolve(cached)
+  const running = profileModelsInflight.get(id)
+  if (running) return running
+  const key = settings.getApiKey(id)
+  if (!key) return Promise.resolve(cached ?? null)
+  const p = (async () => {
+    try {
+      const client = new Anthropic({ apiKey: key, authToken: null, baseURL: process.env.FORGE_API_BASE_URL || 'https://api.anthropic.com', maxRetries: 1, timeout: 10_000 })
+      const ids: string[] = []
+      for await (const m of client.models.list({ limit: 100 })) ids.push(m.id)
+      profileModels.set(id, ids)
+      profileModelsFetchedAt.set(id, Date.now())
+      return ids
+    } catch {
+      return cached ?? null // unknown: the API itself will reject a model the key cannot use
+    } finally {
+      profileModelsInflight.delete(id)
+    }
+  })()
+  profileModelsInflight.set(id, p)
+  return p
+}
 
 function makeClient(apiKey: string): Anthropic {
   return new Anthropic({
@@ -56,12 +99,54 @@ function makeClient(apiKey: string): Anthropic {
 function emit(sessionId: string, ev: AgentEvent): void {
   mainWindow?.webContents.send('agent:event', sessionId, ev)
   remote?.broadcast({ type: 'agent', sessionId, ev })
+  if (ev.type === 'question_resolved') remote?.notify({ kind: 'question_resolved', sessionId, refId: ev.question.id, title: 'Forge', body: 'Question answered' })
+  if (ev.type === 'approval') onApproval(sessionId, ev.request)
+  if (ev.type === 'approval_resolved' && notifiedApprovals.delete(ev.requestId)) remote?.notify({ kind: 'approval_resolved', sessionId, refId: ev.requestId, title: 'Forge', body: 'Approval handled' })
+}
+
+/** Every live credential (API keys, MCP tokens / headers / env), for redaction. Main process only. */
+function liveSecrets(): string[] {
+  return [...settings.profiles.list().map((p) => settings.getApiKey(p.id) ?? ''), ...mcpStore.allSecretValues()].filter((s) => s.length >= 8)
+}
+
+/** approval requests that were pushed to phones (so their notification is withdrawn when handled) */
+const notifiedApprovals = new Set<string>()
+
+/**
+ * An approval is waiting. Phones get a background notification only while nobody is looking at
+ * Forge on the PC (the card is right there otherwise). The phone shows the same approval card
+ * and the same rules apply; nothing about the request changes.
+ */
+function onApproval(sessionId: string, req: ApprovalRequest): void {
+  if (!remote || !settings.get().remote.enabled || devices.list().length === 0) return
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) return
+  notifiedApprovals.add(req.requestId)
+  const who = req.agentName ? ` (${req.agentName})` : ''
+  // the summary can be a full command line: never put credentials on a lock screen
+  const summary = redactSecrets(req.summary, liveSecrets()).replace(/\s+/g, ' ').slice(0, 200)
+  remote.notify({ kind: 'approval', sessionId, refId: req.requestId, title: 'Forge — Approval needed', body: `${summary}${who}` })
 }
 
 /** Tell every client (this window and paired phones) to reload the session list. */
 function sessionsChanged(): void {
   mainWindow?.webContents.send('sessions:changed')
   remote?.broadcast({ type: 'sessions' })
+}
+
+function configChanged(what: 'mcp' | 'plugins' | 'settings'): void {
+  mainWindow?.webContents.send('config:changed', what)
+  remote?.broadcast({ type: 'config', what })
+}
+
+/** ask_user_question: notify paired phones (background delivery) and say honestly whether anyone is listening. */
+function onQuestion(q: PendingQuestion): void {
+  if (!remote || !settings.get().remote.enabled) return
+  const n = q.questions.length
+  const body = `Claude has ${n === 1 ? 'a question' : `${n} questions`}${n === 1 ? `: ${q.questions[0]!.question}` : ' about your task.'}`
+  const r = remote.notify({ kind: 'question', sessionId: q.sessionId, refId: q.id, title: 'Forge — Input required', body: redactSecrets(body, liveSecrets()) })
+  if (devices.list().length > 0 && r.listening === 0 && r.online === 0) {
+    emit(q.sessionId, { type: 'notice', level: 'info', message: 'Your paired phone is not connected right now, so it will only see this question when Forge opens on the phone (or its background notifications reconnect).' })
+  }
 }
 
 async function knownProjects(): Promise<string[]> {
@@ -109,116 +194,272 @@ function createWindow(): void {
   else void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
-async function newSession(projectDir?: string | null): Promise<Session> {
+async function newSession(projectDir?: string | null, profileId?: string | null): Promise<Session> {
   const s = settings.get()
   const dir = projectDir === undefined ? s.lastProjectDir : projectDir
-  return sessions.create({ projectDir: dir ?? null, model: s.defaultModel, effort: s.defaultEffort })
+  if (profileId && !settings.profiles.exists(profileId)) throw new Error('That API profile does not exist.')
+  return sessions.create({ projectDir: dir ?? null, model: s.defaultModel, effort: s.defaultEffort, profileId: profileId ?? settings.profiles.defaultId() })
 }
+
+async function testKey(key: string | null, profileId: string | null): Promise<ApiKeyTestResult> {
+  if (!key) return { ok: false, message: 'No API key saved for this profile.' }
+  const client = makeClient(key)
+  try {
+    const ids: string[] = []
+    for await (const m of client.models.list({ limit: 100 })) ids.push(m.id)
+    // A 1-token request on the cheapest model confirms the key can actually bill
+    // (listing models works even when the organization has no usable credits).
+    await client.messages.create({ model: 'claude-haiku-5-5', max_tokens: 32, output_config: { effort: 'low' }, messages: [{ role: 'user', content: 'Reply with OK.' }] })
+    if (profileId) {
+      profileModels.set(profileId, ids)
+      profileModelsFetchedAt.set(profileId, Date.now())
+    }
+    return { ok: true, message: `Key works. ${ids.length} models available to your organization.`, models: ids }
+  } catch (err) {
+    return { ok: false, message: describeApiError(err) }
+  }
+}
+
+// ---------------------------------------------------------------- IPC (every argument validated)
+
+const uuid = z.string().regex(/^[0-9a-f-]{36}$/)
+const id = z.string().min(1).max(300)
+const dir = z.string().min(1).max(4096)
+const str = (max: number) => z.string().max(max)
+
+const mcpInput = z
+  .object({
+    name: str(100),
+    transport: z.enum(['http', 'sse', 'stdio']),
+    url: str(2000).optional(),
+    command: str(1000).optional(),
+    args: z.array(str(4000)).max(64).optional(),
+    cwd: str(4096).optional(),
+    env: z.record(str(100), str(8000)).optional(),
+    oauth: z.boolean(),
+    oauthScopes: str(500).optional(),
+    oauthClientId: str(500).optional(),
+    headers: z.record(str(100), str(8192)).optional(),
+    removeHeaders: z.array(str(100)).max(50).optional(),
+    bearerToken: str(8192).nullable().optional(),
+    enabledByDefault: z.boolean(),
+    trustReadOnlyHints: z.boolean(),
+    preset: z.enum(['k2-gateway']).nullable().optional()
+  })
+  .strict()
 
 function buildHandlers(): Handlers {
   const h: Handlers = {}
-  const handle = <A extends unknown[], R>(channel: string, fn: (...args: A) => Promise<R> | R): void => {
-    h[channel] = fn as Handlers[string]
-  }
-  handle('settings:get', () => settings.publicView())
-  handle('apikey:set', (key: string) => settings.setApiKey(String(key)))
-  handle('apikey:clear', () => settings.clearApiKey())
-  handle('apikey:test', async (): Promise<ApiKeyTestResult> => {
-    const key = settings.getApiKey()
-    if (!key) return { ok: false, message: 'No API key saved yet.' }
-    const client = makeClient(key)
-    try {
-      const ids: string[] = []
-      for await (const m of client.models.list({ limit: 100 })) ids.push(m.id)
-      // A 1-token request on the cheapest model confirms the key can actually bill
-      // (listing models works even when the organization has no usable credits).
-      await client.messages.create({ model: 'claude-haiku-5-5', max_tokens: 32, output_config: { effort: 'low' }, messages: [{ role: 'user', content: 'Reply with OK.' }] })
-      return { ok: true, message: `Key works. ${ids.length} models available to your organization.`, models: ids }
-    } catch (err) {
-      return { ok: false, message: describeApiError(err) }
+  const handle = <S extends z.ZodType<unknown[]>>(channel: string, args: S, fn: (...a: z.infer<S>) => unknown): void => {
+    h[channel] = (...raw: unknown[]) => {
+      while (raw.length && raw[raw.length - 1] === undefined) raw.pop()
+      const parsed = args.safeParse(raw)
+      if (!parsed.success) throw new Error(`Invalid arguments for ${channel}.`)
+      return fn(...(parsed.data as z.infer<S>))
     }
-  })
-  handle('sessions:list', () => sessions.list())
-  handle('sessions:get', (id: string) => sessions.get(id))
-  handle('sessions:create', (opts?: { projectDir?: string | null }) => newSession(opts?.projectDir))
-  handle('sessions:rename', (id: string, title: string) => sessions.rename(id, title))
-  handle('sessions:delete', async (id: string) => {
-    agent.stop(id)
-    await agent.jobs.deleteSession(id)
-    await sessions.delete(id)
-  })
-  handle('sessions:update', async (id: string, patch: Partial<Pick<Session, 'model' | 'effort' | 'projectDir'>>) => {
-    const s = await sessions.get(id)
-    if (!s) return null
-    if (agent.isRunning(id)) throw new Error('Stop the agent before changing session settings.')
-    if (typeof patch.model === 'string' && patch.model.trim()) s.model = patch.model.trim()
-    if (patch.effort && EFFORTS.includes(patch.effort)) s.effort = patch.effort
-    if (patch.projectDir === null || typeof patch.projectDir === 'string') {
-      s.projectDir = patch.projectDir
-      await settings.update({ lastProjectDir: patch.projectDir })
-    }
-    await sessions.save(s)
-    return s
-  })
-  handle('agent:send', (id: string, text: string) => {
-    void agent.send(id, String(text)).catch((err) => emit(id, { type: 'run_end', status: 'error', error: (err as Error).message }))
-  })
-  handle('agent:continue', (id: string) => {
-    void agent.continueRun(id).catch((err) => emit(id, { type: 'run_end', status: 'error', error: (err as Error).message }))
-  })
-  handle('agent:stop', (id: string) => agent.stop(id))
-  handle('agent:running', (id: string) => agent.isRunning(id))
-  handle('agent:approval', (requestId: string, decision: ApprovalDecision) => agent.respondApproval(requestId, decision))
-  handle('agent:runningSessions', () => agent.runningSessionIds())
-  handle('agent:pendingApprovals', () => agent.pendingApprovals())
-  // background command jobs
-  const jobId = (v: unknown): string => {
-    if (typeof v !== 'string' || !/^job-[0-9a-f]{8}$/.test(v)) throw new Error('Invalid job id.')
-    return v
   }
-  handle('jobs:list', (sid: string) => agent.jobs.list(String(sid)))
-  handle('jobs:output', (jid: string, offset?: number) => {
-    const off = offset === undefined || offset === null ? undefined : Number(offset)
-    if (off !== undefined && (!Number.isInteger(off) || off < 0)) throw new Error('Invalid offset.')
-    return agent.jobs.output(jobId(jid), { offset: off, maxChars: 100_000 })
+  const none = z.tuple([])
+
+  handle('settings:get', none, () => settings.publicView())
+  handle('settings:update', z.tuple([z.record(z.string(), z.unknown())]), async (patch) => {
+    const view = await settings.update(patch as Partial<Settings>)
+    if (patch.remote) await remote.refresh()
+    agent.subagents.sem.pump()
+    return view
   })
-  handle('jobs:kill', async (jid: string) => {
+  // legacy single-key API (still used by the first-run form): the default profile
+  handle('apikey:set', z.tuple([str(500)]), (key) => settings.setApiKey(key))
+  handle('apikey:clear', none, () => settings.clearApiKey())
+  handle('apikey:test', none, () => testKey(settings.getApiKey(null), settings.profiles.defaultId()))
+  handle('profiles:add', z.tuple([str(100), str(500)]), async (name, key) => {
+    await settings.profiles.add(name, key)
+    return settings.publicView()
+  })
+  handle('profiles:rename', z.tuple([uuid, str(100)]), async (pid, name) => {
+    await settings.profiles.rename(pid, name)
+    return settings.publicView()
+  })
+  handle('profiles:replaceKey', z.tuple([uuid, str(500)]), async (pid, key) => {
+    const busy = (await sessions.list()).filter((s) => (s.profileId ?? settings.profiles.defaultId()) === pid && agent.isBusy(s.id))
+    if (busy.length) throw new Error('A session using this profile is running. Stop it before replacing the key.')
+    await settings.profiles.replaceKey(pid, key)
+    profileModels.delete(pid)
+    return settings.publicView()
+  })
+  handle('profiles:delete', z.tuple([uuid]), async (pid) => {
+    const busy = (await sessions.list()).filter((s) => (s.profileId ?? settings.profiles.defaultId()) === pid && agent.isBusy(s.id))
+    if (busy.length) throw new Error('A session using this profile is running. Stop it first.')
+    await settings.profiles.delete(pid)
+    profileModels.delete(pid)
+    return settings.publicView()
+  })
+  handle('profiles:setDefault', z.tuple([uuid]), async (pid) => {
+    await settings.profiles.setDefault(pid)
+    return settings.publicView()
+  })
+  handle('profiles:test', z.tuple([uuid]), (pid) => testKey(settings.getApiKey(pid), pid))
+  handle('profiles:completeMigration', z.tuple([str(100).nullable()]), async (name) => {
+    await settings.profiles.completeMigration(name)
+    return settings.publicView()
+  })
+
+  handle('sessions:list', none, () => sessions.list())
+  handle('sessions:get', z.tuple([id]), (sid) => sessions.get(sid))
+  handle('sessions:create', z.tuple([z.object({ projectDir: dir.nullable().optional(), profileId: uuid.nullable().optional() }).strict().optional()]), (opts) => newSession(opts?.projectDir, opts?.profileId))
+  handle('sessions:rename', z.tuple([id, str(500)]), (sid, title) => sessions.rename(sid, title))
+  handle('sessions:delete', z.tuple([id]), async (sid) => {
+    await agent.deleteSession(sid)
+    await sessions.delete(sid)
+  })
+  handle(
+    'sessions:update',
+    z.tuple([id, z.object({ model: str(200).optional(), effort: z.enum(EFFORTS as [string, ...string[]]).optional(), projectDir: dir.nullable().optional(), profileId: uuid.nullable().optional() }).strict()]),
+    async (sid, patch) => {
+      const s = await sessions.get(sid)
+      if (!s) return null
+      if (agent.isRunning(sid)) throw new Error('Stop the agent before changing session settings.')
+      if (patch.profileId !== undefined) {
+        // never switch credentials under a running request, a subagent included
+        if (agent.isBusy(sid)) throw new Error('This session or one of its subagents is still running. Stop it before switching the API profile.')
+        if (patch.profileId !== null && !settings.profiles.exists(patch.profileId)) throw new Error('That API profile does not exist.')
+        s.profileId = patch.profileId
+      }
+      if (typeof patch.model === 'string' && patch.model.trim()) s.model = patch.model.trim()
+      if (patch.effort && EFFORTS.includes(patch.effort as never)) s.effort = patch.effort as Session['effort']
+      if (patch.projectDir === null || typeof patch.projectDir === 'string') {
+        s.projectDir = patch.projectDir
+        await settings.update({ lastProjectDir: patch.projectDir })
+      }
+      await sessions.save(s)
+      return s
+    }
+  )
+  handle('agent:send', z.tuple([id, str(200_000)]), (sid, text) => {
+    void agent.send(sid, text).catch((err) => emit(sid, { type: 'run_end', status: 'error', error: (err as Error).message }))
+  })
+  handle('agent:continue', z.tuple([id]), (sid) => {
+    void agent.continueRun(sid).catch((err) => emit(sid, { type: 'run_end', status: 'error', error: (err as Error).message }))
+  })
+  handle('agent:stop', z.tuple([id]), (sid) => agent.stop(sid))
+  handle('agent:running', z.tuple([id]), (sid) => agent.isRunning(sid))
+  handle('agent:approval', z.tuple([id, z.enum(['approve', 'deny', 'always'])]), (rid, decision) => agent.respondApproval(rid, decision as ApprovalDecision))
+  handle('agent:runningSessions', none, () => agent.runningSessionIds())
+  handle('agent:pendingApprovals', none, () => agent.pendingApprovals())
+  handle('agent:pendingQuestions', none, () => agent.pendingQuestions())
+  handle('agent:answerQuestion', z.tuple([id, answersSchema, z.enum(['desktop', 'phone']).optional()]), (qid, answers, by) => agent.answerQuestion(qid, answers, by ?? 'desktop'))
+  handle('agent:cancelQuestion', z.tuple([id]), (qid) => agent.cancelQuestion(qid))
+
+  handle('subagents:list', z.tuple([id]), (sid) => agent.subagents.list(sid))
+  handle('subagents:get', z.tuple([id]), (aid) => agent.subagents.get(aid))
+  handle('subagents:cancel', z.tuple([id]), (aid) => agent.subagents.uiCancel(aid))
+  handle('subagents:retry', z.tuple([id]), (aid) => agent.subagents.uiRetry(aid))
+  handle('subagents:discard', z.tuple([id]), (aid) => agent.subagents.uiDiscard(aid))
+  handle('subagents:git', z.tuple([id]), (aid) => agent.subagents.gitView(aid))
+  handle('usage:session', z.tuple([id]), (sid) => ledger.sessionUsage(sid, (pid) => settings.profiles.name(pid) ?? 'Removed profile'))
+  const jobId = z.string().regex(/^job-[0-9a-f]{8}$/)
+  handle('jobs:list', z.tuple([id]), (sid) => agent.jobs.list(sid))
+  handle('jobs:output', z.tuple([jobId, z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional()]), (jid, offset) => agent.jobs.output(jid, { offset, maxChars: 100_000 }))
+  handle('jobs:kill', z.tuple([jobId]), async (jid) => {
     // quiet: the agent learns about it with the next message instead of being started for it
-    const r = await agent.jobs.terminate(jobId(jid), 'cancelled', { quiet: true, note: 'Cancelled by the user.' })
+    const r = await agent.jobs.terminate(jid, 'cancelled', { quiet: true, note: 'Cancelled by the user.' })
     if (!r) throw new Error('That job no longer exists.')
     return r
   })
-  handle('jobs:extend', (jid: string, secs: number) => {
-    const n = Number(secs)
-    if (!Number.isInteger(n) || n < 1) throw new Error('Invalid runtime.')
-    return agent.jobs.extend(jobId(jid), n)
+  handle('jobs:extend', z.tuple([jobId, z.number().int().min(1).max(7 * 86400)]), (jid, secs) => agent.jobs.extend(jid, secs))
+
+  handle('mcp:list', z.tuple([dir.nullable()]).or(none), async (d?: string | null) => ({
+    servers: mcp.views(),
+    project: d ? { projectDir: d, overrides: mcpStore.projectOverrides(d) } : null
+  }))
+  handle('mcp:save', z.tuple([mcpInput, z.string().uuid().optional()]), async (input, sid) => {
+    const cfg = await mcpStore.save(input as McpServerInput, sid)
+    await mcp.disconnect(cfg.id, 'The server settings changed while this call was running.')
+    if (cfg.enabled) void mcp.connect(cfg.id).catch(() => undefined)
+    return mcp.view(cfg.id)
   })
-  handle('projects:list', () => knownProjects())
-  handle('dialog:pickDirectory', async () => {
+  handle('mcp:remove', z.tuple([z.string().uuid()]), async (sid) => {
+    await mcp.disconnect(sid)
+    await mcpStore.remove(sid)
+    configChanged('mcp')
+  })
+  handle('mcp:setEnabled', z.tuple([z.string().uuid(), z.boolean()]), async (sid, enabled) => {
+    await mcpStore.setEnabled(sid, enabled)
+    if (!enabled) await mcp.disconnect(sid)
+    else void mcp.connect(sid).catch(() => undefined)
+    return mcp.view(sid)
+  })
+  handle('mcp:authorizeStdio', z.tuple([z.string().uuid(), z.boolean()]), async (sid, ok) => {
+    await mcpStore.setStdioAuthorized(sid, ok)
+    if (!ok) await mcp.disconnect(sid)
+    return mcp.view(sid)
+  })
+  handle('mcp:test', z.tuple([z.string().uuid()]), (sid) => mcp.test(sid))
+  handle('mcp:signIn', z.tuple([z.string().uuid()]), (sid) => mcp.signIn(sid))
+  handle('mcp:signOut', z.tuple([z.string().uuid()]), (sid) => mcp.signOut(sid))
+  handle('mcp:tools', z.tuple([z.string().uuid()]), async (sid) => {
+    if (!mcp.isConnected(sid)) await mcp.connect(sid).catch(() => undefined)
+    return mcp.listTools(sid)
+  })
+  handle('mcp:setProjectServer', z.tuple([dir, z.string().uuid(), z.boolean().nullable()]), async (d, sid, enabled) => {
+    const overrides = await mcpStore.setProjectServer(d, sid, enabled)
+    configChanged('mcp')
+    return { projectDir: d, overrides }
+  })
+
+  handle('plugins:marketplaces', none, () => plugins.marketplaces())
+  handle('plugins:addMarketplace', z.tuple([str(1000)]), (src) => plugins.addMarketplace(src))
+  handle('plugins:refreshMarketplace', z.tuple([z.string().uuid()]), (mid) => plugins.refreshMarketplace(mid))
+  handle('plugins:removeMarketplace', z.tuple([z.string().uuid()]), (mid) => plugins.removeMarketplace(mid))
+  handle('plugins:trustMarketplace', z.tuple([z.string().uuid(), z.boolean()]), (mid, t) => plugins.trustMarketplace(mid, t))
+  handle('plugins:installed', none, () => plugins.installed())
+  handle('plugins:install', z.tuple([z.string().uuid(), str(100)]), async (mid, name) => {
+    const v = await plugins.install(mid, name)
+    configChanged('mcp')
+    return v
+  })
+  handle('plugins:uninstall', z.tuple([str(250)]), async (pid) => {
+    for (const s of mcpStore.list().filter((x) => x.pluginId === pid)) await mcp.disconnect(s.id)
+    await plugins.uninstall(pid)
+    configChanged('mcp')
+  })
+  handle('plugins:update', z.tuple([str(250)]), async (pid) => {
+    const v = await plugins.update(pid)
+    configChanged('mcp')
+    return v
+  })
+  handle('plugins:setEnabled', z.tuple([str(250), z.boolean()]), (pid, e) => plugins.setEnabled(pid, e))
+  handle('plugins:setScope', z.tuple([str(250), z.enum(['user', 'project']), z.array(dir).max(100)]), (pid, scope, projects) => plugins.setScope(pid, scope, projects))
+  handle('plugins:approveHooks', z.tuple([str(250), z.boolean()]), (pid, ok) => plugins.approveHooks(pid, ok))
+  handle('plugins:commands', z.tuple([dir.nullable()]), async (d) => {
+    await plugins.warmProject(d)
+    return plugins.listCommands(d)
+  })
+  handle('plugins:skills', z.tuple([dir.nullable()]), async (d) => {
+    await plugins.warmProject(d)
+    return plugins.skills(d)
+  })
+
+  handle('projects:list', none, () => knownProjects())
+  handle('dialog:pickDirectory', none, async () => {
     if (process.env.FORGE_E2E_PROJECT_DIR) return process.env.FORGE_E2E_PROJECT_DIR // automated UI tests only
     const r = await dialog.showOpenDialog(mainWindow!, { properties: ['openDirectory', 'createDirectory'], title: 'Choose project folder' })
     return r.canceled || !r.filePaths[0] ? null : r.filePaths[0]
   })
-  handle('git:status', (dir: string) => gitStatus(dir))
-  handle('git:diff', (dir: string, file?: string, staged?: boolean) => gitDiff(dir, file, staged))
-  handle('git:log', (dir: string) => gitLog(dir))
-  handle('usage:summary', () => ledger.summary())
-  handle('shell:openExternal', async (url: string) => {
-    const allowed = ['https://platform.claude.com', 'https://console.anthropic.com', 'https://docs.claude.com', 'https://support.claude.com']
+  handle('git:status', z.tuple([dir]), (d) => gitStatus(d))
+  handle('git:diff', z.tuple([dir, str(4096).optional(), z.boolean().optional()]), (d, file, staged) => gitDiff(d, file, staged))
+  handle('git:log', z.tuple([dir]), (d) => gitLog(d))
+  handle('usage:summary', none, () => ledger.summary(new Date(), (pid) => settings.profiles.name(pid) ?? 'Removed profile'))
+  handle('shell:openExternal', z.tuple([str(2000)]), async (url) => {
+    const allowed = ['https://platform.claude.com', 'https://console.anthropic.com', 'https://docs.claude.com', 'https://support.claude.com', 'https://github.com']
     if (allowed.some((a) => url === a || url.startsWith(a + '/'))) await shell.openExternal(url)
   })
-  handle('settings:update', async (patch: Partial<Settings>) => {
-    const view = await settings.update(patch)
-    if (patch.remote) await remote.refresh()
-    return view
-  })
-  handle('remote:status', async () => {
+  handle('remote:status', none, async () => {
     await remote.refresh()
     return remote.status()
   })
-  handle('remote:startPairing', () => remote.startPairing())
-  handle('remote:revoke', async (id: string) => {
-    await remote.revoke(String(id))
+  handle('remote:startPairing', none, () => remote.startPairing())
+  handle('remote:revoke', z.tuple([id]), async (did) => {
+    await remote.revoke(did)
     return remote.status()
   })
   // Session list changes are pushed to every client, wherever they came from.
@@ -227,6 +468,14 @@ function buildHandlers(): Handlers {
     h[ch] = async (...args: unknown[]) => {
       const r = await fn(...args)
       sessionsChanged()
+      return r
+    }
+  }
+  for (const ch of ['settings:update', 'profiles:add', 'profiles:rename', 'profiles:replaceKey', 'profiles:delete', 'profiles:setDefault', 'profiles:completeMigration', 'apikey:set', 'apikey:clear']) {
+    const fn = h[ch]!
+    h[ch] = async (...args: unknown[]) => {
+      const r = await fn(...args)
+      configChanged('settings')
       return r
     }
   }
@@ -241,26 +490,38 @@ app.whenReady().then(async () => {
   settings = new SettingsStore(dataDir(), cipher())
   sessions = new SessionStore(dataDir())
   ledger = new Ledger(dataDir())
+  subagentStore = new SubagentStore(dataDir())
   devices = new DeviceStore(dataDir())
-  await Promise.all([settings.load(), ledger.load(), devices.load()])
+  mcpStore = new McpStore(dataDir(), cipher())
+  await Promise.all([settings.load(), ledger.load(), devices.load(), mcpStore.load()])
+  mcp = new McpManager(mcpStore, {
+    version: app.getVersion(),
+    onChange: () => configChanged('mcp'),
+    // OAuth authorization pages open in the system browser (validated https/loopback URL)
+    openExternal: (url) => shell.openExternal(url)
+  })
+  plugins = new PluginManager(dataDir(), { settings, mcpStore, onChange: () => configChanged('plugins') })
+  await plugins.load()
   agent = new Agent({
     settings,
     sessions,
     ledger,
+    subagentStore,
     emit,
-    streamer: () => {
-      const key = settings.getApiKey()
-      return key ? sdkStreamer(makeClient(key)) : null
-    },
+    worktreeRoot: join(dataDir(), 'worktrees'),
     jobsDir: join(dataDir(), 'jobs'),
     // redacted from command output before it is stored, shown or sent to the model
-    secrets: () => {
-      const k = settings.getApiKey()
-      return k ? [k] : []
+    secrets: liveSecrets,
+    mcp,
+    plugins,
+    profileModels: (pid) => modelsForProfile(pid),
+    onQuestion,
+    streamer: (profileId) => {
+      const key = settings.getApiKey(profileId)
+      return key ? sdkStreamer(makeClient(key)) : null
     }
   })
-  // jobs of a previous run are no longer supervised: recorded as interrupted, never "running"
-  await agent.init().catch(() => undefined)
+  await agent.init()
   // Strict CSP for the renderer (no remote code, no inline scripts).
   electronSession.defaultSession.webRequest.onHeadersReceived((details, cb) => {
     cb({
@@ -275,23 +536,32 @@ app.whenReady().then(async () => {
   const handlers = buildHandlers()
   remote = new RemoteController({
     devices,
-    methods: remoteMethods(handlers, knownProjects, (id) => remote.revoke(id)),
+    methods: remoteMethods(handlers, knownProjects, (did) => remote.revoke(did)),
     settings: () => settings.get().remote,
     onChange: () => {},
     ...(remoteLoopbackForTests ? { findAddress: () => '127.0.0.1', dnsName: async () => null, allowPeer: (a) => a === '127.0.0.1' || a === '::ffff:127.0.0.1' } : {})
   })
   remote.watch()
+  // questions still waiting from before the restart: queue their phone notification again
+  for (const q of agent.pendingQuestions()) onQuestion(q)
   registerIpc(handlers)
   createWindow()
+  // startup notices (e.g. subagent results from before the restart) once the UI can show them
+  mainWindow?.webContents.once('did-finish-load', () => {
+    setTimeout(() => {
+      for (const n of agent.takeStartupNotices()) emit(n.sessionId, n.ev)
+    }, 1500)
+  })
+  // connect enabled MCP servers in the background (never opens a browser)
+  for (const s of mcpStore.list()) if (s.enabled && !(s.transport === 'stdio' && !s.stdioAuthorized)) void mcp.connect(s.id).catch(() => undefined)
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
 
 app.on('before-quit', () => {
-  // Lifecycle policy: running commands are stopped (with their child processes) when Forge
-  // quits and recorded as interrupted; nothing keeps running unsupervised.
   agent?.shutdown()
+  void mcp?.disposeAll()
   void remote?.dispose()
 })
 

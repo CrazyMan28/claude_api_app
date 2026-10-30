@@ -4,13 +4,14 @@ import { z } from 'zod'
 import { glob } from 'tinyglobby'
 import { createTwoFilesPatch } from 'diff'
 import type Anthropic from '@anthropic-ai/sdk'
-import type { ApprovalMode, JobSettings, ToolMeta } from '@shared/types'
+import { EFFORTS, findModel } from '@shared/models'
+import type { ApprovalMode, JobSettings, QuestionItem, ToolMeta } from '@shared/types'
 import { displayPath, resolveInProject } from './pathsafe'
 import { runProcess, shellFor, shellName, truncateMiddle } from './exec'
 import { git } from './git'
 
 /** 'job': managing background jobs the agent already started (with approval) */
-export type ToolKind = 'read' | 'edit' | 'exec' | 'agent' | 'job'
+export type ToolKind = 'read' | 'edit' | 'exec' | 'agent' | 'mcp' | 'question' | 'job'
 
 export interface ToolOutput {
   content: string
@@ -21,21 +22,46 @@ export interface ToolOutput {
 export interface ApprovalAsk {
   summary: string
   diff?: string
+  /** approval category when it differs from the tool's own kind (e.g. integrating a worktree is an edit) */
+  kind?: ToolKind
 }
 
-/** Who is calling a tool (job ownership). */
+/** Who is calling a tool. */
 export interface AgentIdentity {
   /** null for the main agent */
   id: string | null
-  /** "main:<sessionId>" for the main agent */
+  /** stable key for locks: the agent id, or "main:<sessionId>" */
   key: string
   label: string
   isMain: boolean
+  depth: number
+}
+
+export interface SpawnArgs {
+  description: string
+  prompt: string
+  model?: string
+  effort?: string
+  mode: 'wait' | 'background'
+  strategy: 'shared' | 'worktree' | 'serialized'
+  agentType?: string
+}
+
+/** Orchestration operations the agent tools call into (implemented by the SubagentManager). */
+export interface SubagentToolApi {
+  spawn(args: SpawnArgs, signal: AbortSignal): Promise<ToolOutput>
+  status(agentId?: string): Promise<ToolOutput>
+  wait(agentId: string, timeoutSeconds: number, signal: AbortSignal): Promise<ToolOutput>
+  cancel(agentId: string): Promise<ToolOutput>
+  changes(agentId: string): Promise<ToolOutput>
+  integrate(agentId: string, approve: (ask: ApprovalAsk) => Promise<boolean>): Promise<ToolOutput>
+  discard(agentId: string, approve: (ask: ApprovalAsk) => Promise<boolean>): Promise<ToolOutput>
+  retry(agentId: string, mode: 'wait' | 'background', signal: AbortSignal): Promise<ToolOutput>
 }
 
 export interface JobRunArgs {
   command: string
-  /** absolute, already confined to the project */
+  /** absolute, already confined to the agent's directory */
   cwd: string
   toolUseId: string | null
   timeoutSeconds?: number
@@ -46,7 +72,7 @@ export interface JobRunArgs {
 /** Background command jobs of one agent (implemented by the JobManager; ownership enforced there). */
 export interface JobToolApi {
   limits(): JobSettings
-  /** start a command; `onEnd` runs when the process really ends */
+  /** start a command; `onEnd` runs when the process really ends (releases write coordination) */
   run(args: JobRunArgs, signal: AbortSignal, onEnd?: () => void): Promise<ToolOutput>
   status(jobId: string): Promise<ToolOutput>
   output(jobId: string, o: { stream?: 'combined' | 'stdout' | 'stderr'; offset?: number; maxChars?: number }): Promise<ToolOutput>
@@ -56,29 +82,64 @@ export interface JobToolApi {
   list(includeFinished: boolean): Promise<ToolOutput>
 }
 
+export interface SkillToolApi {
+  load(name: string): Promise<ToolOutput>
+  readFile(name: string, path: string): Promise<ToolOutput>
+}
+
 export interface ToolContext {
   projectDir: string
   signal: AbortSignal
   toolUseId: string
+  agent: AgentIdentity
   /** Resolves true when the user (or the approval mode) allows the action. */
   requestApproval(ask: ApprovalAsk): Promise<boolean>
-  runSubagent?(prompt: string, description: string): Promise<ToolOutput>
-  /** background command jobs of this agent (main agent only) */
+  /**
+   * Shared-directory write coordination: returns an error when another agent holds the
+   * project's exclusive writer lease. Worktree agents and the main agent's own tree pass.
+   */
+  beginWrite?(): { error: string } | { release: () => void }
+  /** serialize writes to one file across agents */
+  withFileLock?<T>(absPath: string, fn: () => Promise<T>): Promise<T>
+  subagents?: SubagentToolApi
+  skills?: SkillToolApi
+  /** background command jobs of this agent */
   jobs?: JobToolApi
+  /** main agent only */
+  askUser?(questions: QuestionItem[]): Promise<ToolOutput>
 }
 
-interface ToolDef<S extends z.ZodType> {
+/** Values tool descriptions depend on (allowlists, custom agents...). */
+export interface ToolEnv {
+  allowedModels: string[]
+  allowedEfforts: string[]
+  defaultModel: string
+  defaultEffort: string
+  customAgents: { name: string; description: string }[]
+  canNest: boolean
+  isMain: boolean
+  /** command timeout settings (for the run_command description) */
+  jobs?: JobSettings
+}
+
+export interface ToolDef<S extends z.ZodType> {
   name: string
   kind: ToolKind
   description: string
+  /** dynamic description (e.g. lists the allowed subagent models) */
+  describe?(env: ToolEnv): string
   schema: S
+  /** raw JSON schema for the API (MCP tools); otherwise derived from `schema` */
+  jsonSchema?: Record<string, unknown>
+  /** MCP: tool declared readOnlyHint and the server is trusted to say so */
+  trustedReadOnly?: boolean
   run(input: z.infer<S>, ctx: ToolContext): Promise<ToolOutput>
 }
 
 const IGNORE = ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/out/**', '**/.next/**', '**/__pycache__/**', '**/.venv/**']
 const MAX_READ_CHARS = 250_000
 
-function defineTool<S extends z.ZodType>(d: ToolDef<S>): ToolDef<S> {
+export function defineTool<S extends z.ZodType>(d: ToolDef<S>): ToolDef<S> {
   return d
 }
 
@@ -94,9 +155,23 @@ async function readTextFile(abs: string): Promise<string> {
   return buf.toString('utf8')
 }
 
+async function readIfExists(abs: string): Promise<string | null> {
+  try {
+    return await readTextFile(abs)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw err
+  }
+}
+
 function makeDiff(path: string, before: string, after: string): string {
   return createTwoFilesPatch(`a/${path}`, `b/${path}`, before, after, '', '', { context: 3 })
 }
+
+const lock = <T>(ctx: ToolContext, abs: string, fn: () => Promise<T>): Promise<T> => (ctx.withFileLock ? ctx.withFileLock(abs, fn) : fn())
+
+const CHANGED_MSG = (rel: string): string =>
+  `${rel} changed after you read it (another agent or the user edited it while this change waited), so the write was not applied. Read the file again and redo the change.`
 
 const readFile = defineTool({
   name: 'read_file',
@@ -137,21 +212,23 @@ const writeFile = defineTool({
   async run(input, ctx) {
     const abs = await resolveInProject(ctx.projectDir, input.path)
     const rel = displayPath(ctx.projectDir, abs)
-    let before = ''
-    let existed = true
-    try {
-      before = await readTextFile(abs)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') existed = false
-      else throw err
-    }
-    const diff = makeDiff(rel, before, input.content)
-    const ok = await ctx.requestApproval({ summary: `${existed ? 'Overwrite' : 'Create'} ${rel}`, diff })
+    const before = await readIfExists(abs)
+    const diff = makeDiff(rel, before ?? '', input.content)
+    const ok = await ctx.requestApproval({ summary: `${before !== null ? 'Overwrite' : 'Create'} ${rel}`, diff })
     if (!ok) return { content: 'The user denied this file write.', isError: true, meta: { status: 'denied', path: rel, diff } }
-    await fs.mkdir(dirname(abs), { recursive: true })
-    await fs.writeFile(abs, input.content, 'utf8')
-    const lines = input.content.split('\n').length
-    return { content: `${existed ? 'Overwrote' : 'Created'} ${rel} (${lines} lines).`, meta: { path: rel, diff } }
+    const guard = ctx.beginWrite?.()
+    if (guard && 'error' in guard) return { content: guard.error, isError: true, meta: { path: rel } }
+    try {
+      return await lock(ctx, abs, async () => {
+        if ((await readIfExists(abs)) !== before) return { content: CHANGED_MSG(rel), isError: true, meta: { path: rel } }
+        await fs.mkdir(dirname(abs), { recursive: true })
+        await fs.writeFile(abs, input.content, 'utf8')
+        const lines = input.content.split('\n').length
+        return { content: `${before !== null ? 'Overwrote' : 'Created'} ${rel} (${lines} lines).`, meta: { path: rel, diff } }
+      })
+    } finally {
+      if (guard && 'release' in guard) guard.release()
+    }
   }
 })
 
@@ -196,8 +273,17 @@ const editFile = defineTool({
     const diff = makeDiff(rel, before, after)
     const ok = await ctx.requestApproval({ summary: `Edit ${rel}`, diff })
     if (!ok) return { content: 'The user denied this edit.', isError: true, meta: { status: 'denied', path: rel, diff } }
-    await fs.writeFile(abs, after, 'utf8')
-    return { content: `Edited ${rel} (${input.replace_all ? count : 1} replacement${count > 1 && input.replace_all ? 's' : ''}).`, meta: { path: rel, diff } }
+    const guard = ctx.beginWrite?.()
+    if (guard && 'error' in guard) return { content: guard.error, isError: true, meta: { path: rel } }
+    try {
+      return await lock(ctx, abs, async () => {
+        if ((await readIfExists(abs)) !== before) return { content: CHANGED_MSG(rel), isError: true, meta: { path: rel } }
+        await fs.writeFile(abs, after, 'utf8')
+        return { content: `Edited ${rel} (${input.replace_all ? count : 1} replacement${count > 1 && input.replace_all ? 's' : ''}).`, meta: { path: rel, diff } }
+      })
+    } finally {
+      if (guard && 'release' in guard) guard.release()
+    }
   }
 })
 
@@ -297,12 +383,22 @@ const runCommand = defineTool({
   name: 'run_command',
   kind: 'exec',
   get description() {
+    return `Run a shell command in the project directory using ${shellName()}. Use for builds, tests, package managers and git. Commands are non-interactive (no stdin); stdout and stderr are returned.`
+  },
+  describe(env) {
+    const j = env.jobs
     return [
       `Run a shell command in the project directory using ${shellName()}. Use for builds, tests, package managers and git. Commands are non-interactive (no stdin); stdout and stderr are returned.`,
-      'timeout_seconds is how long to wait in the foreground (default and maximum are set in Forge Settings). A command still running after that is NOT killed: it continues as a background job and you get its job id right away, then a <background-job> notification when it ends.',
-      'run_in_background: true starts it as a background job immediately (dev servers, long test suites, watchers). max_runtime_seconds is the real deadline: the process and its child processes are terminated after it.',
+      j
+        ? `timeout_seconds (default ${j.defaultForegroundSeconds}, max ${j.maxForegroundSeconds}) is how long to wait in the foreground. A command still running after that is NOT killed: it continues as a background job and you get its job id right away, then a <background-job> notification when it ends.`
+        : 'timeout_seconds is how long to wait for the command.',
+      j
+        ? `run_in_background: true starts it as a background job immediately (dev servers, long test suites, watchers). max_runtime_seconds (default ${j.defaultMaxRuntimeSeconds}, max ${j.maxRuntimeCapSeconds}) is the real deadline: the process tree is terminated after it.`
+        : '',
       'Manage jobs with command_status, command_output, command_wait, command_kill, command_extend_timeout and command_list. Background commands need the same approval as foreground ones.'
-    ].join('\n')
+    ]
+      .filter(Boolean)
+      .join('\n')
   },
   schema: z
     .object({
@@ -317,21 +413,31 @@ const runCommand = defineTool({
     const cwd = await resolveInProject(ctx.projectDir, input.cwd ?? '.')
     const ok = await ctx.requestApproval({ summary: input.run_in_background ? `${input.command}  (in the background)` : input.command })
     if (!ok) return { content: 'The user denied running this command.', isError: true, meta: { status: 'denied' } }
+    const guard = ctx.beginWrite?.()
+    if (guard && 'error' in guard) return { content: guard.error, isError: true }
     if (ctx.jobs) {
+      // The write lease (shared-folder coordination) is held until the process really ends,
+      // also when it continues in the background.
+      const release = guard && 'release' in guard ? guard.release : undefined
       return ctx.jobs.run(
         { command: input.command, cwd, toolUseId: ctx.toolUseId, timeoutSeconds: input.timeout_seconds, maxRuntimeSeconds: input.max_runtime_seconds, background: input.run_in_background },
-        ctx.signal
+        ctx.signal,
+        release
       )
     }
-    const sh = shellFor(input.command)
-    const r = await runProcess(sh.file, sh.args, { cwd, timeoutMs: (input.timeout_seconds ?? 120) * 1000, signal: ctx.signal })
-    const parts: string[] = []
-    if (r.stdout.trim()) parts.push(r.stdout.trimEnd())
-    if (r.stderr.trim()) parts.push(`[stderr]\n${r.stderr.trimEnd()}`)
-    if (r.timedOut) parts.push(`[timed out after ${input.timeout_seconds ?? 120}s]`)
-    if (r.aborted) parts.push('[stopped by user]')
-    parts.push(`[exit code: ${r.exitCode ?? 'none'}]`)
-    return { content: truncateMiddle(parts.join('\n\n')), isError: r.exitCode !== 0 }
+    try {
+      const sh = shellFor(input.command)
+      const r = await runProcess(sh.file, sh.args, { cwd, timeoutMs: (input.timeout_seconds ?? 120) * 1000, signal: ctx.signal })
+      const parts: string[] = []
+      if (r.stdout.trim()) parts.push(r.stdout.trimEnd())
+      if (r.stderr.trim()) parts.push(`[stderr]\n${r.stderr.trimEnd()}`)
+      if (r.timedOut) parts.push(`[timed out after ${input.timeout_seconds ?? 120}s]`)
+      if (r.aborted) parts.push('[stopped by user]')
+      parts.push(`[exit code: ${r.exitCode ?? 'none'}]`)
+      return { content: truncateMiddle(parts.join('\n\n')), isError: r.exitCode !== 0 }
+    } finally {
+      if (guard && 'release' in guard) guard.release()
+    }
   }
 })
 
@@ -354,7 +460,7 @@ const gitDiffTool = defineTool({
   async run(input, ctx) {
     const args = ['diff', '--no-ext-diff', '--stat', '--patch']
     if (input.staged) args.push('--cached')
-    if (input.path) args.push('--', (await resolveInProject(ctx.projectDir, input.path)))
+    if (input.path) args.push('--', await resolveInProject(ctx.projectDir, input.path))
     const r = await git(ctx.projectDir, args, ctx.signal)
     return r.ok ? { content: truncateMiddle(r.out.trim() || 'No changes.') } : { content: r.err, isError: true }
   }
@@ -444,44 +550,296 @@ const commandListTool = defineTool({
   }
 })
 
+// ---------------------------------------------------------------- subagent orchestration
+
+const noSubagents: ToolOutput = { content: 'Subagents are not available here.', isError: true }
+const agentId = z.string().min(1).max(64).describe('The subagent id returned by task')
+
+const modelList = (env: ToolEnv): string =>
+  env.allowedModels.length ? env.allowedModels.map((m) => `${m} (${findModel(m)?.label ?? 'unknown price'})`).join(', ') : '(none: delegation is disabled in Settings)'
+
 const taskTool = defineTool({
   name: 'task',
   kind: 'agent',
-  description:
-    'Delegate a self-contained research task to a subagent that has read-only tools (read_file, list_dir, glob, grep, git_status, git_diff, git_log). Use it for broad codebase exploration so your own context stays small. The subagent cannot edit files or run commands. Give it a complete, standalone prompt; it returns a written report.',
+  description: 'Delegate a self-contained task to a subagent.',
+  describe(env) {
+    const agents = env.customAgents.length
+      ? `\n\nCustom agent types (agent_type): ${env.customAgents.map((a) => `${a.name}: ${a.description.slice(0, 160)}`).join('; ')}.`
+      : ''
+    return [
+      'Delegate a self-contained task to a subagent that has the same tools and the same approval rules as you (it cannot do anything you cannot).',
+      `Model: choose one of the allowed models: ${modelList(env)}. Default: ${env.defaultModel}. Pick a stronger model for reviews and hard reasoning, a cheaper one for simple searches. Requests for any other model are refused.`,
+      `Effort: one of ${env.allowedEfforts.join(', ')} (default ${env.defaultEffort}).`,
+      'mode "wait" (default) blocks until the subagent finishes and returns its report. mode "background" returns an agent id immediately; keep working, check progress with agent_status, block on it later with agent_wait, and you will be notified with its report when it finishes.',
+      'strategy: "shared" (default) works in the project folder directly and suits reads/investigation; "worktree" gives it an isolated git worktree for parallel coding (review with agent_changes, apply with agent_integrate); "serialized" lets it edit the shared folder with exclusive write access (other agents cannot write there until it ends).',
+      'Give it a complete standalone prompt: it does not see this conversation. It cannot ask the user questions.' + agents
+    ].join('\n')
+  },
   schema: z
     .object({
       description: z.string().min(1).max(120).describe('Short (3-8 word) label for the task'),
-      prompt: z.string().min(1).describe('Full instructions for the subagent')
+      prompt: z.string().min(1).describe('Full instructions for the subagent'),
+      model: z.string().max(100).optional().describe('Model id (or opus/sonnet/haiku) from the allowed list'),
+      effort: z.enum(EFFORTS as [string, ...string[]]).optional().describe('Thinking effort'),
+      mode: z.enum(['wait', 'background']).optional().describe('wait (default) or background'),
+      strategy: z.enum(['shared', 'worktree', 'serialized']).optional().describe('Working-directory strategy (default shared)'),
+      agent_type: z.string().max(120).optional().describe('Run as a custom agent definition from an installed plugin')
     })
     .strict(),
   async run(input, ctx) {
-    if (!ctx.runSubagent) return { content: 'Subagents are not available here.', isError: true }
-    return ctx.runSubagent(input.prompt, input.description)
+    if (!ctx.subagents) return noSubagents
+    return ctx.subagents.spawn(
+      {
+        description: input.description,
+        prompt: input.prompt,
+        model: input.model,
+        effort: input.effort,
+        mode: input.mode ?? 'wait',
+        strategy: input.strategy ?? 'shared',
+        agentType: input.agent_type
+      },
+      ctx.signal
+    )
+  }
+})
+
+const agentStatusTool = defineTool({
+  name: 'agent_status',
+  kind: 'agent',
+  description: 'Show the status, progress and cost of your subagents (or one of them). Completed background reports are included once.',
+  schema: z.object({ agent_id: agentId.optional() }).strict(),
+  async run(input, ctx) {
+    return ctx.subagents ? ctx.subagents.status(input.agent_id) : noSubagents
+  }
+})
+
+const agentWaitTool = defineTool({
+  name: 'agent_wait',
+  kind: 'agent',
+  description: 'Block until a background subagent finishes (or the timeout passes) and return its report.',
+  schema: z.object({ agent_id: agentId, timeout_seconds: z.number().int().min(1).max(3600).optional().describe('Default 600') }).strict(),
+  async run(input, ctx) {
+    return ctx.subagents ? ctx.subagents.wait(input.agent_id, input.timeout_seconds ?? 600, ctx.signal) : noSubagents
+  }
+})
+
+const agentCancelTool = defineTool({
+  name: 'agent_cancel',
+  kind: 'agent',
+  description: 'Stop one of your subagents (and its own subagents). Its history and any worktree are kept.',
+  schema: z.object({ agent_id: agentId }).strict(),
+  async run(input, ctx) {
+    return ctx.subagents ? ctx.subagents.cancel(input.agent_id) : noSubagents
+  }
+})
+
+const agentChangesTool = defineTool({
+  name: 'agent_changes',
+  kind: 'agent',
+  description: "Show what a subagent changed: for worktree agents the full diff of its worktree against where it started; for shared/serialized agents the file edits it made.",
+  schema: z.object({ agent_id: agentId }).strict(),
+  async run(input, ctx) {
+    return ctx.subagents ? ctx.subagents.changes(input.agent_id) : noSubagents
+  }
+})
+
+const agentIntegrateTool = defineTool({
+  name: 'agent_integrate',
+  kind: 'agent',
+  description:
+    "Apply a finished worktree subagent's changes to the project folder. Conflicts with the current files are detected first and nothing is applied in that case (you then get the conflicting files to resolve by hand). Follows the edit approval rules.",
+  schema: z.object({ agent_id: agentId }).strict(),
+  async run(input, ctx) {
+    return ctx.subagents ? ctx.subagents.integrate(input.agent_id, (ask) => ctx.requestApproval({ ...ask, kind: 'edit' })) : noSubagents
+  }
+})
+
+const agentDiscardTool = defineTool({
+  name: 'agent_discard',
+  kind: 'agent',
+  description: "Remove a worktree subagent's worktree without applying it. Its work is committed to its branch first, so it stays recoverable. Follows the edit approval rules.",
+  schema: z.object({ agent_id: agentId }).strict(),
+  async run(input, ctx) {
+    return ctx.subagents ? ctx.subagents.discard(input.agent_id, (ask) => ctx.requestApproval({ ...ask, kind: 'edit' })) : noSubagents
+  }
+})
+
+const agentRetryTool = defineTool({
+  name: 'agent_retry',
+  kind: 'agent',
+  description: 'Run a failed, cancelled or interrupted subagent again with the same task, model and strategy (as a new subagent).',
+  schema: z.object({ agent_id: agentId, mode: z.enum(['wait', 'background']).optional() }).strict(),
+  async run(input, ctx) {
+    return ctx.subagents ? ctx.subagents.retry(input.agent_id, input.mode ?? 'wait', ctx.signal) : noSubagents
+  }
+})
+
+// ---------------------------------------------------------------- skills
+
+const loadSkillTool = defineTool({
+  name: 'load_skill',
+  kind: 'read',
+  description: 'Load the full instructions (SKILL.md) of one of the available skills listed in your system prompt. Load a skill when its description matches the task.',
+  schema: z.object({ name: z.string().min(1).max(200).describe('Skill name as listed') }).strict(),
+  async run(input, ctx) {
+    return ctx.skills ? ctx.skills.load(input.name) : { content: 'No skills are available.', isError: true }
+  }
+})
+
+const readSkillFileTool = defineTool({
+  name: 'read_skill_file',
+  kind: 'read',
+  description: 'Read a supporting file (template, reference, script source) that ships with a skill. Paths are relative to the skill folder.',
+  schema: z.object({ skill: z.string().min(1).max(200), path: z.string().min(1).max(500) }).strict(),
+  async run(input, ctx) {
+    return ctx.skills ? ctx.skills.readFile(input.skill, input.path) : { content: 'No skills are available.', isError: true }
+  }
+})
+
+// ---------------------------------------------------------------- ask_user_question (main agent only)
+
+const questionSchema = z
+  .object({
+    header: z.string().min(1).max(40).describe('Very short heading, e.g. "Database"'),
+    question: z.string().min(1).max(1000).describe('The question'),
+    description: z.string().max(2000).optional().describe('Optional context shown under the question'),
+    type: z.enum(['single', 'multi', 'text']).describe('single: radio options; multi: checkboxes; text: free-form answer'),
+    options: z
+      .array(z.object({ label: z.string().min(1).max(200), description: z.string().max(500).optional() }).strict())
+      .max(10)
+      .optional()
+      .describe('Choices for single/multi (2-10)'),
+    allow_other: z.boolean().optional().describe('Offer an "Other" free-text choice (single/multi)'),
+    required: z.boolean().optional().describe('Default true'),
+    placeholder: z.string().max(200).optional()
+  })
+  .strict()
+
+export function normalizeQuestions(input: z.infer<typeof questionSchema>[]): QuestionItem[] | string {
+  const out: QuestionItem[] = []
+  for (const [i, q] of input.entries()) {
+    const options = q.options ?? []
+    if (q.type !== 'text' && options.length < 2 && !q.allow_other) return `Question ${i + 1} ("${q.header}") needs at least 2 options or allow_other.`
+    if (new Set(options.map((o) => o.label)).size !== options.length) return `Question ${i + 1} has duplicate option labels.`
+    out.push({
+      id: `q${i + 1}`,
+      header: q.header,
+      question: q.question,
+      ...(q.description ? { description: q.description } : {}),
+      type: q.type,
+      options: q.type === 'text' ? [] : options,
+      allowOther: q.type !== 'text' && !!q.allow_other,
+      required: q.required ?? true,
+      ...(q.placeholder ? { placeholder: q.placeholder } : {})
+    })
+  }
+  return out
+}
+
+const askUserQuestionTool = defineTool({
+  name: 'ask_user_question',
+  kind: 'question',
+  description:
+    'Ask the user one or more clarifying questions in a single interactive card (radio choices, checkboxes, free text, optional "Other"). The run pauses until they answer on the PC or their phone. Use it only when you genuinely cannot proceed well without their decision; group related questions into one call.',
+  schema: z.object({ questions: z.array(questionSchema).min(1).max(6) }).strict(),
+  async run(input, ctx) {
+    // Enforced here as well as in the tool registry: subagents never get this tool.
+    if (!ctx.agent.isMain || !ctx.askUser) {
+      return { content: 'ask_user_question is only available to the main agent. Report what you need clarified in your final report instead.', isError: true }
+    }
+    const qs = normalizeQuestions(input.questions)
+    if (typeof qs === 'string') return { content: qs, isError: true }
+    return ctx.askUser(qs)
   }
 })
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyTool = ToolDef<any>
 
+export const CORE_TOOLS: AnyTool[] = [readFile, writeFile, editFile, listDir, globTool, grepTool, runCommand, gitStatusTool, gitDiffTool, gitLogTool]
 /** background job management (available wherever run_command is) */
 export const JOB_TOOLS: AnyTool[] = [commandStatusTool, commandOutputTool, commandWaitTool, commandKillTool, commandExtendTool, commandListTool]
-export const ALL_TOOLS: AnyTool[] = [readFile, writeFile, editFile, listDir, globTool, grepTool, runCommand, gitStatusTool, gitDiffTool, gitLogTool, ...JOB_TOOLS, taskTool]
-/** read-only research subagents: no commands, so no jobs either */
-export const SUBAGENT_TOOLS: AnyTool[] = ALL_TOOLS.filter((t) => t.kind === 'read')
+export const AGENT_TOOLS: AnyTool[] = [taskTool, agentStatusTool, agentWaitTool, agentCancelTool, agentChangesTool, agentIntegrateTool, agentDiscardTool, agentRetryTool]
+export const SKILL_TOOLS: AnyTool[] = [loadSkillTool, readSkillFileTool]
+export const QUESTION_TOOL: AnyTool = askUserQuestionTool
+/** Everything a main agent with a project can get (MCP tools are added per session). */
+export const ALL_TOOLS: AnyTool[] = [...CORE_TOOLS, ...JOB_TOOLS, ...AGENT_TOOLS, ...SKILL_TOOLS, QUESTION_TOOL]
+
+/** Claude Code tool names (used by plugin agents and hooks) mapped to Forge tools. */
+export const CLAUDE_TOOL_ALIASES: Record<string, string[]> = {
+  Read: ['read_file'],
+  Write: ['write_file'],
+  Edit: ['edit_file'],
+  MultiEdit: ['edit_file'],
+  NotebookEdit: ['edit_file'],
+  Bash: ['run_command'],
+  Glob: ['glob'],
+  Grep: ['grep'],
+  LS: ['list_dir'],
+  Task: ['task'],
+  Agent: ['task']
+}
+
+export interface ToolSetOptions {
+  isMain: boolean
+  hasProject: boolean
+  /** may this agent delegate further */
+  canDelegate: boolean
+  hasSkills: boolean
+  mcpTools: AnyTool[]
+  /** custom agent definition: restrict to these (Forge or Claude Code names); never widens */
+  allow?: string[] | null
+}
+
+/**
+ * The tool set for one agent. Subagents get the same tools as the main agent (permissions are
+ * enforced at approval time), minus ask_user_question, minus delegation past the depth limit.
+ */
+export function buildToolSet(o: ToolSetOptions): AnyTool[] {
+  if (!o.hasProject) return []
+  let tools: AnyTool[] = [...CORE_TOOLS, ...JOB_TOOLS]
+  if (o.canDelegate) tools.push(...AGENT_TOOLS)
+  else tools.push(...AGENT_TOOLS.filter((t) => t.name !== 'task' && t.name !== 'agent_retry'))
+  if (o.hasSkills) tools.push(...SKILL_TOOLS)
+  tools.push(...o.mcpTools)
+  if (o.isMain) tools.push(QUESTION_TOOL)
+  if (o.allow && o.allow.length) {
+    const names = new Set<string>()
+    for (const a of o.allow) {
+      const trimmed = a.trim()
+      for (const n of CLAUDE_TOOL_ALIASES[trimmed] ?? [trimmed]) names.add(n)
+    }
+    // agent bookkeeping tools follow "task"; MCP tools match mcp__server__* prefixes too
+    tools = tools.filter(
+      (t) =>
+        names.has(t.name) ||
+        (t.kind === 'agent' && names.has('task')) ||
+        (t.kind === 'job' && names.has('run_command')) ||
+        (t.kind === 'read' && (t.name.startsWith('git_') || t.name.endsWith('_skill') || t.name === 'read_skill_file')) ||
+        [...names].some((n) => n.endsWith('*') && t.name.startsWith(n.slice(0, -1)))
+    )
+  }
+  return tools
+}
 
 export function toolByName(tools: AnyTool[], name: string): AnyTool | undefined {
   return tools.find((t) => t.name === name)
 }
 
 /** API tool definitions; eager_input_streaming because every request is streamed. */
-export function apiToolDefs(tools: AnyTool[]): Anthropic.Beta.BetaTool[] {
+export function apiToolDefs(tools: AnyTool[], env?: ToolEnv): Anthropic.Beta.BetaTool[] {
   return tools.map((t) => {
-    const schema = z.toJSONSchema(t.schema) as Record<string, unknown>
+    let schema: Record<string, unknown>
+    if (t.jsonSchema) {
+      schema = { ...t.jsonSchema }
+    } else {
+      schema = z.toJSONSchema(t.schema) as Record<string, unknown>
+    }
     delete schema.$schema
+    if (schema.type !== 'object') schema = { type: 'object', properties: {} }
     return {
       name: t.name,
-      description: t.description,
+      description: (env && t.describe ? t.describe(env) : t.description).slice(0, 10_000),
       input_schema: schema as Anthropic.Beta.BetaTool['input_schema'],
       eager_input_streaming: true
     }
@@ -489,13 +847,15 @@ export function apiToolDefs(tools: AnyTool[]): Anthropic.Beta.BetaTool[] {
 }
 
 /** Decide whether a tool call needs a prompt, runs automatically, or is refused. */
-export function approvalPolicy(mode: ApprovalMode, kind: ToolKind): 'allow' | 'ask' | 'deny' {
+export function approvalPolicy(mode: ApprovalMode, kind: ToolKind, opts: { trustedReadOnly?: boolean } = {}): 'allow' | 'ask' | 'deny' {
   // 'job': status/output/wait/kill/extend of processes the agent already got approval to start
-  if (kind === 'read' || kind === 'agent' || kind === 'job') return 'allow'
+  if (kind === 'read' || kind === 'agent' || kind === 'question' || kind === 'job') return 'allow'
+  if (kind === 'mcp' && opts.trustedReadOnly) return 'allow'
   switch (mode) {
     case 'auto':
       return 'allow'
     case 'auto-edits':
+      // remote MCP actions are not file edits: they still ask
       return kind === 'edit' ? 'allow' : 'ask'
     case 'read-only':
       return 'deny'
@@ -506,6 +866,9 @@ export function approvalPolicy(mode: ApprovalMode, kind: ToolKind): 'allow' | 'a
 
 /** Validate model input against the tool's schema before running (eager streaming skips server validation). */
 export async function executeTool(tool: AnyTool, rawInput: unknown, ctx: ToolContext): Promise<ToolOutput> {
+  if (tool.kind === 'question' && !ctx.agent.isMain) {
+    return { content: 'ask_user_question is only available to the main agent.', isError: true }
+  }
   const parsed = tool.schema.safeParse(rawInput)
   if (!parsed.success) {
     return {

@@ -4,13 +4,14 @@ import { join } from 'node:path'
 import type Anthropic from '@anthropic-ai/sdk'
 import { JobManager } from '../src/main/agent/jobs'
 import { Agent } from '../src/main/agent/agent'
-import { executeTool, toolByName, ALL_TOOLS, SUBAGENT_TOOLS, type AgentIdentity, type ToolContext } from '../src/main/agent/tools'
+import { executeTool, toolByName, ALL_TOOLS, type AgentIdentity, type ToolContext } from '../src/main/agent/tools'
 import { DEFAULT_JOBS, SettingsStore } from '../src/main/store/settings'
 import { SessionStore } from '../src/main/store/sessions'
 import { Ledger } from '../src/main/store/ledger'
+import { SubagentStore } from '../src/main/store/subagents'
 import { redactSecrets, runProcess, shellFor } from '../src/main/agent/exec'
 import type { AgentEvent, JobSettings } from '../src/shared/types'
-import { RoutedStreamer, fakeCipher, message, tempDir, waitFor } from './helpers'
+import { RoutedStreamer, fakeCipher, message, subagentIdOf, tempDir, waitFor } from './helpers'
 
 type Params = Anthropic.Beta.MessageCreateParamsNonStreaming
 
@@ -48,8 +49,8 @@ afterEach(async () => {
   for (const m of managers.splice(0)) m.shutdown()
 })
 
-const main: AgentIdentity = { id: null, key: 'main:s1', label: 'the main agent', isMain: true }
-const sub = (id: string): AgentIdentity => ({ id, key: id, label: `subagent "${id}"`, isMain: false })
+const main: AgentIdentity = { id: null, key: 'main:s1', label: 'the main agent', isMain: true, depth: 0 }
+const sub = (id: string): AgentIdentity => ({ id, key: id, label: `subagent "${id}"`, isMain: false, depth: 1 })
 const isAlive = (pid: number): boolean => {
   try {
     process.kill(pid, 0)
@@ -444,6 +445,7 @@ describe('agent loop integration', () => {
   let settings: SettingsStore
   let sessions: SessionStore
   let ledger: Ledger
+  let store: SubagentStore
   let events: AgentEvent[]
 
   beforeEach(async () => {
@@ -452,6 +454,7 @@ describe('agent loop integration', () => {
     sessions = new SessionStore(dataDir)
     ledger = new Ledger(dataDir)
     await ledger.load()
+    store = new SubagentStore(dataDir)
     events = []
   })
 
@@ -459,7 +462,7 @@ describe('agent loop integration', () => {
   const text = (t: string) => message([{ type: 'text', text: t }], 'end_turn')
   const lastBlocks = (p: Params): { type: string; text?: string; content?: string; tool_use_id?: string; is_error?: boolean }[] => p.messages.at(-1)!.content as never
   const makeAgent = (streamer: RoutedStreamer): Agent => {
-    const a = new Agent({ settings, sessions, ledger, jobsDir: join(dataDir, 'jobs'), platform: process.platform, streamer: () => streamer, emit: (_id, ev) => events.push(ev) })
+    const a = new Agent({ settings, sessions, ledger, subagentStore: store, worktreeRoot: tempDir('forge-wt-'), jobsDir: join(dataDir, 'jobs'), platform: process.platform, streamer: () => streamer, emit: (_id, ev) => events.push(ev) })
     managers.push(a.jobs)
     return a
   }
@@ -576,15 +579,42 @@ describe('agent loop integration', () => {
     // read-only mode refuses outright
     await settings.update({ approvalMode: 'read-only' })
     const runCmd = toolByName(ALL_TOOLS, 'run_command')!
-    const ctx: ToolContext = { projectDir, signal: never, toolUseId: 'x', requestApproval: async () => false, jobs: agent.jobs.toolApi(s.id, main) }
+    const ctx: ToolContext = { projectDir, signal: never, toolUseId: 'x', agent: main, requestApproval: async () => false, jobs: agent.jobs.toolApi(s.id, main) }
     const r = await executeTool(runCmd, { command: 'node ok.js', run_in_background: true }, ctx)
     expect(r.isError).toBe(true)
     expect(agent.jobs.list(s.id)).toHaveLength(0)
   })
 
-  it('read-only research subagents get neither commands nor job tools', () => {
-    expect(SUBAGENT_TOOLS.map((t) => t.name).filter((n) => n === 'run_command' || n.startsWith('command_'))).toEqual([])
-    expect(ALL_TOOLS.map((t) => t.name)).toEqual(expect.arrayContaining(['command_status', 'command_output', 'command_wait', 'command_kill', 'command_extend_timeout', 'command_list']))
+  it("subagents run commands in their own directory and cannot touch the main agent's jobs", async () => {
+    await settings.update({ approvalMode: 'auto' })
+    let mainJob = ''
+    const streamer = new RoutedStreamer((p) => {
+      if (subagentIdOf(p)) {
+        const last = lastBlocks(p)
+        if (last[0]?.type === 'text') return tool('s1', 'command_kill', { job_id: mainJob })
+        if (last[0]?.tool_use_id === 's1') {
+          expect(last[0].is_error).toBe(true)
+          expect(last[0].content).toMatch(/No background job/)
+          return tool('s2', 'run_command', { command: 'node ok.js', timeout_seconds: 60 })
+        }
+        expect(last[0]!.content).toContain('hello out')
+        return text('sub done')
+      }
+      const last = lastBlocks(p)
+      if (p.messages.length === 1) return tool('m1', 'run_command', { command: 'node hang.js', run_in_background: true })
+      if (last[0]?.tool_use_id === 'm1') {
+        mainJob = jobIdOf(String(last[0].content))
+        return tool('m2', 'task', { description: 'try to kill', prompt: 'kill it', model: 'claude-sonnet-5-5' })
+      }
+      return text('main done')
+    })
+    const agent = makeAgent(streamer)
+    const s = await sessions.create({ projectDir, model: 'claude-opus-5-5', effort: 'high' })
+    await agent.send(s.id, 'go')
+    expect(agent.jobs.get(mainJob)!.status).toBe('running')
+    const subJob = agent.jobs.list(s.id).find((j) => j.agentId !== null)!
+    expect(subJob.agentLabel).toMatch(/subagent/)
+    await agent.jobs.terminate(mainJob, 'cancelled')
   })
 
   it('Agent.shutdown stops running jobs (lifecycle policy) and a restart reports them as interrupted', async () => {

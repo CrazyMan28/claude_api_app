@@ -1,6 +1,6 @@
 import QRCode from 'qrcode'
 import type { PairingOffer, RemoteSettings, RemoteStatus } from '@shared/types'
-import { RemoteServer, type RemoteMessage, type RemoteMethod } from './server'
+import { RemoteServer, type PhoneNotification, type RemoteMessage, type RemoteMethod } from './server'
 import { findTailscaleAddress, tailscaleDnsName } from './tailscale'
 import type { DeviceStore } from './devices'
 
@@ -74,6 +74,7 @@ export class RemoteController {
   status(): RemoteStatus {
     const { enabled, port } = this.o.settings()
     const online = this.server.onlineDeviceIds()
+    const polling = this.server.notificationDeviceIds()
     const addr = this.server.address
     return {
       enabled,
@@ -84,7 +85,7 @@ export class RemoteController {
       error: this.error,
       devices: this.o.devices
         .list()
-        .map((d) => ({ ...d, online: online.has(d.id) }))
+        .map((d) => ({ ...d, online: online.has(d.id), notificationsActive: polling.has(d.id) }))
         .sort((a, b) => b.createdAt - a.createdAt)
     }
   }
@@ -109,5 +110,11 @@ export class RemoteController {
 
   broadcast(msg: RemoteMessage): void {
     this.server.broadcast(msg)
+  }
+
+  /** Queue a background notification for paired phones. Returns how many phones are listening. */
+  notify(n: PhoneNotification): { listening: number; online: number } {
+    this.server.notify(n)
+    return { listening: this.server.notificationDeviceIds().size, online: this.server.onlineDeviceIds().size }
   }
 }

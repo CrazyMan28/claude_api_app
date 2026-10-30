@@ -36,12 +36,29 @@ export interface RemoteServerOptions {
   onDevicesChanged?(): void
 }
 
-export type RemoteMessage = { type: 'agent'; sessionId: string; ev: unknown } | { type: 'sessions' }
+export type RemoteMessage = { type: 'agent'; sessionId: string; ev: unknown } | { type: 'sessions' } | { type: 'config'; what: string }
+
+/**
+ * A phone notification (metadata only: never message content beyond the question title,
+ * never credentials). Delivered over GET /notify long-polling so the Android app's background
+ * service gets it without the UI being open.
+ */
+export interface PhoneNotification {
+  kind: 'question' | 'question_resolved' | 'approval' | 'approval_resolved'
+  sessionId: string
+  /** question id / approval request id */
+  refId: string
+  title: string
+  body: string
+}
 
 const PAIR_TTL_MS = 5 * 60 * 1000
 const MAX_BODY = 1024 * 1024
 const MAX_PAIR_FAILURES = 8
 const AUTH_TIMEOUT_MS = 5000
+const NOTIFY_KEEP = 100
+const NOTIFY_MAX_AGE_MS = 60 * 60 * 1000
+const NOTIFY_ACTIVE_MS = 90_000
 
 interface Client {
   ws: WebSocket
@@ -59,9 +76,32 @@ export class RemoteServer {
   private bound: { host: string; port: number } | null = null
   private requested: { host: string; port: number } | null = null
   private readonly allowPeer: (addr: string | undefined) => boolean
+  private notifications: (PhoneNotification & { seq: number; ts: number })[] = []
+  /**
+   * Starts at the current time so it keeps growing across PC restarts: a phone that last saw
+   * seq N never skips new notifications because a restarted PC counted from 0 again.
+   */
+  private notifySeq = Date.now()
+  private pollers = new Set<() => void>()
+  private lastPoll = new Map<string, number>()
 
   constructor(private readonly opts: RemoteServerOptions) {
     this.allowPeer = opts.allowPeer ?? isTailnetAddress
+  }
+
+  /** Queue a notification for paired phones and wake their long-polls. */
+  notify(n: PhoneNotification): number {
+    const now = Date.now()
+    this.notifications = this.notifications.filter((x) => now - x.ts < NOTIFY_MAX_AGE_MS).slice(-(NOTIFY_KEEP - 1))
+    this.notifications.push({ ...n, title: n.title.slice(0, 120), body: n.body.slice(0, 300), seq: ++this.notifySeq, ts: now })
+    for (const wake of [...this.pollers]) wake()
+    return this.notifySeq
+  }
+
+  /** Devices whose background service polled recently. */
+  notificationDeviceIds(): Set<string> {
+    const now = Date.now()
+    return new Set([...this.lastPoll.entries()].filter(([, t]) => now - t < NOTIFY_ACTIVE_MS).map(([id]) => id))
   }
 
   get address(): { host: string; port: number } | null {
@@ -114,6 +154,7 @@ export class RemoteServer {
   async stop(): Promise<void> {
     if (this.heartbeat) clearInterval(this.heartbeat)
     this.heartbeat = null
+    for (const wake of [...this.pollers]) wake()
     for (const c of this.clients) c.ws.terminate()
     this.clients.clear()
     this.wss?.close()
@@ -151,6 +192,9 @@ export class RemoteServer {
         this.clients.delete(c)
       }
     }
+    this.lastPoll.delete(deviceId)
+    // end open long-polls now; they re-check the token and answer 401
+    for (const wake of [...this.pollers]) wake()
   }
 
   private accept(ws: WebSocket): void {
@@ -201,6 +245,7 @@ export class RemoteServer {
       if (req.method === 'GET' && path === '/ping') return this.reply(res, 200, { forge: true })
       if (req.method === 'POST' && path === '/pair') return await this.pair(req, res)
       if (req.method === 'POST' && path === '/rpc') return await this.rpc(req, res)
+      if (req.method === 'GET' && path === '/notify') return await this.poll(req, res)
       this.reply(res, 404, { error: 'Not found' })
     } catch (err) {
       if (err instanceof HttpError) this.reply(res, err.status, { error: err.message })
@@ -246,6 +291,40 @@ export class RemoteServer {
     } catch (err) {
       this.reply(res, 200, { ok: false, error: (err as Error)?.message ?? String(err) })
     }
+  }
+
+  /**
+   * Long-poll for phone notifications: GET /notify?since=<seq>&wait=<seconds>. Same device-token
+   * auth as /rpc. Returns immediately when newer items exist, otherwise holds up to 30 s.
+   */
+  private async poll(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const auth = req.headers.authorization ?? ''
+    const deviceId = this.opts.devices.verify(auth.startsWith('Bearer ') ? auth.slice(7) : null)
+    if (!deviceId) throw new HttpError(401, 'This phone is not paired (or was removed).')
+    this.opts.devices.touch(deviceId)
+    this.lastPoll.set(deviceId, Date.now())
+    const q = new URL(req.url ?? '/', 'http://x').searchParams
+    const since = Math.max(-1, Math.floor(Number(q.get('since') ?? '-1')) || 0)
+    const wait = Math.min(30, Math.max(0, Number(q.get('wait') ?? '25') || 0))
+    const pick = (): (PhoneNotification & { seq: number })[] =>
+      since < 0 ? [] : this.notifications.filter((n) => n.seq > since && Date.now() - n.ts < NOTIFY_MAX_AGE_MS).map(({ ts: _t, ...n }) => n)
+    let items = pick()
+    if (!items.length && wait > 0 && since >= 0) {
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          clearTimeout(timer)
+          this.pollers.delete(done)
+          resolve()
+        }
+        const timer = setTimeout(done, wait * 1000)
+        this.pollers.add(done)
+        req.on('close', done)
+      })
+      items = pick()
+    }
+    if (!this.opts.devices.verify(auth.slice(7))) throw new HttpError(401, 'This phone was removed.')
+    this.lastPoll.set(deviceId, Date.now())
+    this.reply(res, 200, { seq: this.notifySeq, items })
   }
 
   private reply(res: ServerResponse, status: number, body?: unknown): void {

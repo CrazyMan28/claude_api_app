@@ -46,7 +46,7 @@ export function CommandsSection({ settings, update }: Props) {
       <div className="field">
         <label>Max simultaneous commands</label>
         <input className="input" type="number" min={1} max={64} value={j.maxConcurrentJobs} onChange={(e) => void update({ maxConcurrentJobs: int(e.target.value, 1) })} />
-        <div className="help">Across all sessions, foreground commands included.</div>
+        <div className="help">Across all sessions and subagents, foreground commands included.</div>
       </div>
       <div className="field">
         <label>When a run is stopped</label>
@@ -54,7 +54,7 @@ export function CommandsSection({ settings, update }: Props) {
           <option value="kill">Stop its background jobs too</option>
           <option value="keep">Keep its background jobs running</option>
         </select>
-        <div className="help">Applies when you press Stop on a session. When Forge quits, all jobs are stopped and shown as interrupted.</div>
+        <div className="help">Applies to Stop on a session and to cancelled subagents (their jobs and their children's). When Forge quits, all jobs are stopped and shown as interrupted.</div>
       </div>
       <div className="field">
         <label>Deliver job results automatically</label>

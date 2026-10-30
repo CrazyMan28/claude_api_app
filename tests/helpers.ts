@@ -12,7 +12,11 @@ export function tempDir(prefix = 'forge-test-'): string {
 export const fakeCipher: SecretCipher = {
   isAvailable: () => true,
   encrypt: (s) => Buffer.from(`enc:${Buffer.from(s).toString('base64')}`),
-  decrypt: (b) => Buffer.from(b.toString().replace(/^enc:/, ''), 'base64').toString()
+  decrypt: (b) => {
+    const t = b.toString()
+    if (!t.startsWith('enc:')) throw new Error('cannot decrypt')
+    return Buffer.from(t.slice(4), 'base64').toString()
+  }
 }
 
 type Block = Record<string, unknown> & { type: string }
@@ -37,7 +41,40 @@ export function message(content: Block[], stop_reason: string, extra: Partial<An
   } as Anthropic.Beta.BetaMessage
 }
 
-/** Answers each request with a handler (n = 1-based request number); records every request. */
+type Step = (params: Anthropic.Beta.MessageCreateParamsNonStreaming, signal: AbortSignal) => Promise<Anthropic.Beta.BetaMessage> | Anthropic.Beta.BetaMessage
+
+/** Replays scripted responses; records every request it received. */
+export class ScriptedStreamer implements MessageStreamer {
+  requests: Anthropic.Beta.MessageCreateParamsNonStreaming[] = []
+  constructor(private script: Step[]) {}
+
+  async stream(params: Anthropic.Beta.MessageCreateParamsNonStreaming, signal: AbortSignal, onEvent: (ev: Anthropic.Beta.BetaRawMessageStreamEvent) => void): Promise<Anthropic.Beta.BetaMessage> {
+    this.requests.push(structuredClone(params))
+    const step = this.script.shift()
+    if (!step) throw new Error('script exhausted')
+    const msg = await step(params, signal)
+    msg.content.forEach((b, index) => {
+      onEvent({ type: 'content_block_start', index, content_block: b } as Anthropic.Beta.BetaRawMessageStreamEvent)
+      if (b.type === 'text') onEvent({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: b.text } } as Anthropic.Beta.BetaRawMessageStreamEvent)
+    })
+    return msg
+  }
+}
+
+/** The system prompt text of a request (to tell main-agent and subagent requests apart). */
+export function systemText(p: Anthropic.Beta.MessageCreateParamsNonStreaming): string {
+  return Array.isArray(p.system) ? p.system.map((b) => b.text).join('\n') : String(p.system ?? '')
+}
+
+/** Id of the subagent a request belongs to, or null for the main agent. */
+export function subagentIdOf(p: Anthropic.Beta.MessageCreateParamsNonStreaming): string | null {
+  return /You are a subagent \(id ([0-9a-f-]{36})/.exec(systemText(p))?.[1] ?? null
+}
+
+/**
+ * Routes each request to a per-agent script, so concurrent agents can be scripted
+ * independently: route(params) picks a key ("main" or a description), the handler answers.
+ */
 export class RoutedStreamer implements MessageStreamer {
   requests: Anthropic.Beta.MessageCreateParamsNonStreaming[] = []
   constructor(private handler: (params: Anthropic.Beta.MessageCreateParamsNonStreaming, signal: AbortSignal, n: number) => Promise<Anthropic.Beta.BetaMessage> | Anthropic.Beta.BetaMessage) {}
@@ -52,6 +89,7 @@ export class RoutedStreamer implements MessageStreamer {
   }
 }
 
+// generous default: the full suite runs files in parallel and spawns many git processes
 export async function waitFor(cond: () => boolean | Promise<boolean>, ms = 20_000): Promise<void> {
   const start = Date.now()
   while (!(await cond())) {
@@ -60,20 +98,8 @@ export async function waitFor(cond: () => boolean | Promise<boolean>, ms = 20_00
   }
 }
 
-/** Replays scripted responses; records every request it received. */
-export class ScriptedStreamer implements MessageStreamer {
-  requests: Anthropic.Beta.MessageCreateParamsNonStreaming[] = []
-  constructor(private script: ((params: Anthropic.Beta.MessageCreateParamsNonStreaming, signal: AbortSignal) => Promise<Anthropic.Beta.BetaMessage> | Anthropic.Beta.BetaMessage)[]) {}
-
-  async stream(params: Anthropic.Beta.MessageCreateParamsNonStreaming, signal: AbortSignal, onEvent: (ev: Anthropic.Beta.BetaRawMessageStreamEvent) => void): Promise<Anthropic.Beta.BetaMessage> {
-    this.requests.push(structuredClone(params))
-    const step = this.script.shift()
-    if (!step) throw new Error('script exhausted')
-    const msg = await step(params, signal)
-    msg.content.forEach((b, index) => {
-      onEvent({ type: 'content_block_start', index, content_block: b } as Anthropic.Beta.BetaRawMessageStreamEvent)
-      if (b.type === 'text') onEvent({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: b.text } } as Anthropic.Beta.BetaRawMessageStreamEvent)
-    })
-    return msg
-  }
+/** The text of the last user message in a request (tool results + notifications). */
+export function lastUserText(p: Anthropic.Beta.MessageCreateParamsNonStreaming): string {
+  const last = p.messages.at(-1)!
+  return typeof last.content === 'string' ? last.content : JSON.stringify(last.content)
 }

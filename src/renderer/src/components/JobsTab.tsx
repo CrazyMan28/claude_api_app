@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Bot, ChevronRight, Clock, Square, SquareTerminal } from 'lucide-react'
-import type { JobStatus, JobSummary, PublicSettings } from '@shared/types'
+import type { JobStatus, JobSummary, PublicSettings, SubagentRecord } from '@shared/types'
 import { cleanErr, fmtDuration } from '../lib'
 
 const OUTPUT_KEEP = 200_000
@@ -29,13 +29,13 @@ export function JobStatusBadge({ status }: { status: JobStatus }) {
 }
 
 /**
- * Side panel → Jobs: the commands of the session, with live output, Stop and (on the PC) a
- * runtime-limit change.
+ * Side panel → Jobs: the background commands of the session (or of the subagent shown), with
+ * live output, Stop and (on the PC) a runtime-limit change.
  */
-export function JobsTab({ jobs, settings }: { jobs: JobSummary[]; settings: PublicSettings | null }) {
+export function JobsTab({ jobs, view, settings }: { jobs: JobSummary[]; view: SubagentRecord | null; settings: PublicSettings | null }) {
   const [now, setNow] = useState(Date.now())
   const [open, setOpen] = useState<string | null>(null)
-  const shown = jobs.slice().sort((a, b) => b.startedAt - a.startedAt)
+  const shown = (view ? jobs.filter((j) => j.agentId === view.id) : jobs).slice().sort((a, b) => b.startedAt - a.startedAt)
   const anyRunning = shown.some((j) => j.status === 'running')
   useEffect(() => {
     if (!anyRunning) return
@@ -46,7 +46,7 @@ export function JobsTab({ jobs, settings }: { jobs: JobSummary[]; settings: Publ
   if (!shown.length) {
     return (
       <div className="empty">
-        No commands in this session yet.
+        {view ? 'This subagent has not started any commands.' : 'No commands in this session yet.'}
         <br />
         Every command Claude runs is listed here. One still running after its foreground timeout keeps running as a background job.
       </div>
@@ -58,6 +58,7 @@ export function JobsTab({ jobs, settings }: { jobs: JobSummary[]; settings: Publ
       <div className="panel-title">
         <span className="grow">
           {shown.length} command{shown.length === 1 ? '' : 's'}
+          {view ? ' by this subagent' : ''}
         </span>
         {running > 0 && <span>{running} running</span>}
       </div>

@@ -8,7 +8,13 @@ import { truncateMiddle } from '../src/main/agent/exec'
 import { tempDir } from './helpers'
 
 function ctx(projectDir: string, approve = true): ToolContext {
-  return { projectDir, signal: new AbortController().signal, toolUseId: 't1', requestApproval: async () => approve }
+  return {
+    projectDir,
+    signal: new AbortController().signal,
+    toolUseId: 't1',
+    agent: { id: null, key: 'main:test', label: 'the main agent', isMain: true, depth: 0 },
+    requestApproval: async () => approve
+  }
 }
 const tool = (name: string) => toolByName(ALL_TOOLS, name)!
 const WIN = process.platform === 'win32'

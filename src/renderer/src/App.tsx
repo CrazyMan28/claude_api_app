@@ -1,17 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { ChevronDown, CircleDollarSign, FolderOpen, Menu, PanelRight, PanelRightClose, ShieldCheck, WifiOff, X } from 'lucide-react'
-import type { AgentEvent, ApprovalDecision, ApprovalRequest, JobSummary, PublicSettings, Session, SessionSummary } from '@shared/types'
+import { ChevronDown, CircleDollarSign, FolderOpen, KeyRound, Menu, PanelRight, PanelRightClose, ShieldCheck, WifiOff, X } from 'lucide-react'
+import type { AgentEvent, ApprovalDecision, ApprovalRequest, JobSummary, PendingQuestion, PublicSettings, Session, SessionSummary, SlashCommandInfo, SubagentRecord, SubagentSummary } from '@shared/types'
 import { EFFORTS, findModel, type Effort } from '@shared/models'
 import { Sidebar } from './components/Sidebar'
 import { Chat, type LiveState } from './components/Chat'
 import { Composer } from './components/Composer'
 import { ApprovalCard } from './components/ApprovalCard'
-import { SidePanel } from './components/SidePanel'
-import { ModelOptions, SettingsModal } from './components/SettingsModal'
+import { QuestionCard } from './components/QuestionCard'
+import { SidePanel, type PanelTab } from './components/SidePanel'
+import { ModelOptions, SettingsModal, type SettingsTab } from './components/SettingsModal'
 import { Welcome } from './components/Welcome'
 import { ProjectPicker } from './components/ProjectPicker'
-import { basename, fmtCost } from './lib'
+import { SubagentBanner } from './components/SubagentBanner'
+import { MigrationPrompt } from './components/MigrationPrompt'
+import { addUsageRecord, basename, cleanErr, fmtCost, isActive, mergeAppended } from './lib'
 
 interface Notice {
   id: number
@@ -19,24 +22,30 @@ interface Notice {
   message: string
 }
 
-const cleanErr = (e: unknown): string => String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+const MAIN = 'main'
 
 export function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [current, setCurrent] = useState<Session | null>(null)
   const [runningIds, setRunningIds] = useState<Set<string>>(new Set())
-  const [live, setLive] = useState<LiveState | null>(null)
-  const [runningToolId, setRunningToolId] = useState<string | null>(null)
+  const [lives, setLives] = useState<Record<string, LiveState | null>>({})
+  const [runningTools, setRunningTools] = useState<Record<string, string | null>>({})
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
+  const [questions, setQuestions] = useState<PendingQuestion[]>([])
   const [progress, setProgress] = useState<Record<string, string[]>>({})
   const [notices, setNotices] = useState<Notice[]>([])
-  /** commands (background jobs) of the open session */
-  const [jobs, setJobs] = useState<JobSummary[]>([])
   const [showSettings, setShowSettings] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined)
   const [showPanel, setShowPanel] = useState(() => window.innerWidth >= 1280)
+  const [panelTab, setPanelTab] = useState<PanelTab>('changes')
   const [availableModels, setAvailableModels] = useState<string[] | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
+  const [subagents, setSubagents] = useState<SubagentSummary[]>([])
+  const [jobs, setJobs] = useState<JobSummary[]>([])
+  const [viewId, setViewId] = useState<string | null>(null)
+  const [viewRec, setViewRec] = useState<SubagentRecord | null>(null)
+  const [commands, setCommands] = useState<SlashCommandInfo[]>([])
   const mobile = window.forge.mobile
   const [drawer, setDrawer] = useState(false)
   const [picking, setPicking] = useState(false)
@@ -44,10 +53,13 @@ export function App() {
 
   const currentIdRef = useRef<string | null>(null)
   currentIdRef.current = current?.id ?? null
-  const liveRef = useRef<LiveState | null>(null)
+  const viewIdRef = useRef<string | null>(null)
+  viewIdRef.current = viewId
+  const liveRef = useRef<Record<string, LiveState | null>>({})
   const rafRef = useRef<number | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const stickRef = useRef(true)
+  const scrollPos = useRef<Record<string, number>>({})
   const noticeId = useRef(0)
 
   const pushNotice = useCallback((level: Notice['level'], message: string) => {
@@ -65,37 +77,87 @@ export function App() {
     })
   }, [])
 
-  const openSession = useCallback(async (id: string) => {
-    const s = await window.forge.getSession(id)
-    setCurrent(s)
-    setLive(null)
-    liveRef.current = null
-    setNotices([])
-    stickRef.current = true
+  const loadSubagents = useCallback(async (sessionId: string) => {
+    try {
+      const list = await window.forge.listSubagents(sessionId)
+      if (currentIdRef.current === sessionId) setSubagents(list)
+    } catch {
+      /* older PC build without subagents */
+    }
   }, [])
 
-  // the open session's jobs (live updates arrive as job_update events)
-  const currentId = current?.id ?? null
-  useEffect(() => {
-    setJobs([])
-    if (!currentId) return
-    let cancelled = false
-    window.forge
-      .listJobs(currentId)
-      .then((list) => {
-        if (!cancelled) setJobs(list)
-      })
-      .catch(() => undefined) // older PC build without background jobs
-    return () => {
-      cancelled = true
+  const loadJobs = useCallback(async (sessionId: string) => {
+    try {
+      const list = await window.forge.listJobs(sessionId)
+      if (currentIdRef.current === sessionId) setJobs(list)
+    } catch {
+      /* older PC build without background jobs */
     }
-  }, [currentId])
+  }, [])
 
-  /** Runs and approvals may have started elsewhere (on the PC or another phone). */
+  const openSession = useCallback(
+    async (id: string) => {
+      const s = await window.forge.getSession(id)
+      setCurrent(s)
+      liveRef.current = {}
+      setLives({})
+      setRunningTools({})
+      setNotices([])
+      setViewId(null)
+      setViewRec(null)
+      setSubagents([])
+      setJobs([])
+      scrollPos.current = {}
+      stickRef.current = true
+      if (s) {
+        void loadSubagents(s.id)
+        void loadJobs(s.id)
+      }
+    },
+    [loadSubagents, loadJobs]
+  )
+
+  const openAgent = useCallback(async (agentId: string) => {
+    const el = scrollRef.current
+    if (el) scrollPos.current[viewIdRef.current ?? MAIN] = el.scrollTop
+    try {
+      const rec = await window.forge.getSubagent(agentId)
+      if (!rec) return
+      setViewRec(rec)
+      setViewId(agentId)
+      setDrawer(false)
+    } catch (e) {
+      pushNotice('error', cleanErr(e))
+    }
+  }, [pushNotice])
+
+  const returnMain = useCallback(() => {
+    const el = scrollRef.current
+    if (el && viewIdRef.current) scrollPos.current[viewIdRef.current] = el.scrollTop
+    setViewId(null)
+    setViewRec(null)
+  }, [])
+
+  // restore the scroll position of the conversation being shown
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const saved = scrollPos.current[viewId ?? MAIN]
+    if (saved === undefined) {
+      el.scrollTop = el.scrollHeight
+      stickRef.current = true
+    } else {
+      el.scrollTop = saved
+      stickRef.current = el.scrollHeight - saved - el.clientHeight < 80
+    }
+  }, [viewId, current?.id, viewRec?.id])
+
+  /** Runs, approvals and questions may have started elsewhere (on the PC or another phone). */
   const syncRunState = useCallback(async () => {
-    const [ids, pending] = await Promise.all([window.forge.runningSessions(), window.forge.pendingApprovals()])
+    const [ids, pending, qs] = await Promise.all([window.forge.runningSessions(), window.forge.pendingApprovals(), window.forge.pendingQuestions().catch(() => [])])
     setRunningIds(new Set(ids))
     setApprovals(pending)
+    setQuestions(qs)
   }, [])
 
   // initial load
@@ -126,6 +188,22 @@ export function App() {
     })
   }, [openSession])
 
+  // settings changed (e.g. a profile renamed on this PC from another window, or plugins installed)
+  useEffect(() => {
+    return window.forge.onConfigChanged((what) => {
+      if (what === 'settings') void window.forge.getSettings().then(setSettings)
+      if (what === 'plugins' && currentIdRef.current) void window.forge.listCommands(current?.projectDir ?? null).then(setCommands).catch(() => undefined)
+    })
+  }, [current?.projectDir])
+
+  // slash commands of the open project
+  useEffect(() => {
+    void window.forge
+      .listCommands(current?.projectDir ?? null)
+      .then(setCommands)
+      .catch(() => setCommands([]))
+  }, [current?.projectDir])
+
   // phone: after a reconnect, catch up on whatever happened while offline
   useEffect(() => {
     if (!mobile) return
@@ -137,25 +215,42 @@ export function App() {
           setSettings(await window.forge.getSettings())
           await refreshSessions()
           const id = currentIdRef.current
-          if (id) setCurrent(await window.forge.getSession(id))
-          liveRef.current = null
-          setLive(null)
+          if (id) {
+            setCurrent(await window.forge.getSession(id))
+            void loadSubagents(id)
+          }
+          if (viewIdRef.current) setViewRec(await window.forge.getSubagent(viewIdRef.current))
+          liveRef.current = {}
+          setLives({})
           await syncRunState()
         })().catch(() => {})
       }
       wasOnline = ok
     })
-  }, [mobile, refreshSessions, syncRunState])
+  }, [mobile, refreshSessions, syncRunState, loadSubagents])
+
+  // phone: a notification was tapped
+  useEffect(() => {
+    if (!mobile?.onOpenTarget) return
+    return mobile.onOpenTarget((t) => {
+      setDrawer(false)
+      if (t.sessionId !== currentIdRef.current) void openSession(t.sessionId)
+      else returnMain()
+      void syncRunState()
+    })
+  }, [mobile, openSession, returnMain, syncRunState])
 
   const flushLive = useCallback(() => {
     rafRef.current = null
-    setLive(liveRef.current ? { ...liveRef.current, blocks: liveRef.current.blocks.map((b) => ({ ...b })) } : null)
+    const out: Record<string, LiveState | null> = {}
+    for (const [k, v] of Object.entries(liveRef.current)) out[k] = v ? { ...v, blocks: v.blocks.map((b) => ({ ...b })) } : null
+    setLives(out)
   }, [])
   const scheduleFlush = useCallback(() => {
     if (rafRef.current === null) rafRef.current = requestAnimationFrame(flushLive)
   }, [flushLive])
 
-  // agent events
+  // agent events (main agent and subagents)
   useEffect(() => {
     return window.forge.onAgentEvent((sessionId: string, ev: AgentEvent) => {
       if (ev.type === 'run_start') setRunningIds((s) => new Set(s).add(sessionId))
@@ -165,64 +260,100 @@ export function App() {
           n.delete(sessionId)
           return n
         })
-        setApprovals((a) => a.filter((r) => r.sessionId !== sessionId))
+        setApprovals((a) => a.filter((r) => r.sessionId !== sessionId || !!r.agentId))
         void refreshSessions()
       }
+      if (ev.type === 'question') setQuestions((q) => (q.some((x) => x.id === ev.question.id) ? q : [...q, ev.question]))
+      if (ev.type === 'question_resolved') setQuestions((q) => q.filter((x) => x.id !== ev.question.id))
+      if (ev.type === 'approval') setApprovals((a) => (a.some((r) => r.requestId === ev.request.requestId) ? a : [...a, ev.request]))
+      if (ev.type === 'approval_resolved') setApprovals((a) => a.filter((r) => r.requestId !== ev.requestId))
       if (sessionId !== currentIdRef.current) return
+      const agentId = 'agentId' in ev ? ev.agentId : undefined
+      const key = agentId ?? MAIN
       switch (ev.type) {
         case 'stream_start':
-          liveRef.current = { model: ev.model, blocks: [] }
+          liveRef.current[key] = { model: ev.model, blocks: [] }
           scheduleFlush()
           break
         case 'block_start':
-          liveRef.current?.blocks.push({ index: ev.index, type: ev.blockType, text: '', name: ev.name, id: ev.id })
+          liveRef.current[key]?.blocks.push({ index: ev.index, type: ev.blockType, text: '', name: ev.name, id: ev.id })
           scheduleFlush()
           break
         case 'text_delta':
         case 'thinking_delta': {
-          const b = liveRef.current?.blocks.find((x) => x.index === ev.index)
+          const b = liveRef.current[key]?.blocks.find((x) => x.index === ev.index)
           if (b) b.text += ev.text
           scheduleFlush()
           break
         }
         case 'input_delta': {
-          const b = liveRef.current?.blocks.find((x) => x.index === ev.index)
+          const b = liveRef.current[key]?.blocks.find((x) => x.index === ev.index)
           if (b) b.text += ev.partial
           scheduleFlush()
           break
         }
-        case 'messages_appended':
-          if (ev.messages.length && ev.messages[0]!.role === 'user' && !ev.usage) void refreshSessions()
+        case 'messages_appended': {
           if (ev.messages.some((m) => m.role === 'assistant')) {
-            liveRef.current = null
-            setLive(null)
+            liveRef.current[key] = null
+            setLives((l) => ({ ...l, [key]: null }))
           }
-          setCurrent((s) =>
-            s ? { ...s, messages: [...s.messages, ...ev.messages], usage: ev.usage ? [...s.usage, ev.usage] : s.usage, updatedAt: Date.now() } : s
-          )
-          if (ev.messages.some((m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_result'))) {
-            setRefreshKey((k) => k + 1)
+          const hasResults = ev.messages.some((m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_result'))
+          if (agentId) {
+            let gap = false
+            setViewRec((r) => {
+              if (!r || r.id !== agentId) return r
+              const messages = mergeAppended(r.messages, ev.messages, ev.startIndex)
+              if (!messages) {
+                gap = true
+                return r
+              }
+              return { ...r, messages, usageRecords: addUsageRecord(r.usageRecords, ev.usage) }
+            })
+            // missed an update (e.g. the view opened mid-stream): reload the subagent
+            if (gap && viewIdRef.current === agentId) void window.forge.getSubagent(agentId).then((rec) => rec && viewIdRef.current === agentId && setViewRec(rec))
+            if (hasResults && viewIdRef.current === agentId) setRefreshKey((k) => k + 1)
+            break
           }
+          if (ev.messages.length && ev.messages[0]!.role === 'user' && !ev.usage) void refreshSessions()
+          let mainGap = false
+          setCurrent((s) => {
+            if (!s) return s
+            const messages = mergeAppended(s.messages, ev.messages, ev.startIndex)
+            if (!messages) {
+              mainGap = true
+              return s
+            }
+            return { ...s, messages, usage: addUsageRecord(s.usage, ev.usage), updatedAt: Date.now() }
+          })
+          if (mainGap) void window.forge.getSession(sessionId).then((s) => s && currentIdRef.current === s.id && setCurrent(s))
+          if (hasResults) setRefreshKey((k) => k + 1)
           break
+        }
         case 'tool_running':
-          setRunningToolId(ev.toolUseId)
+          setRunningTools((t) => ({ ...t, [key]: ev.toolUseId }))
           break
         case 'tool_meta':
-          setCurrent((s) => (s ? { ...s, toolMeta: { ...s.toolMeta, [ev.toolUseId]: ev.meta } } : s))
-          setRunningToolId((id) => (id === ev.toolUseId ? null : id))
+          if (agentId) setViewRec((r) => (r && r.id === agentId ? { ...r, toolMeta: { ...r.toolMeta, [ev.toolUseId]: ev.meta } } : r))
+          else setCurrent((s) => (s ? { ...s, toolMeta: { ...s.toolMeta, [ev.toolUseId]: ev.meta } } : s))
+          setRunningTools((t) => (t[key] === ev.toolUseId ? { ...t, [key]: null } : t))
           break
-        case 'subagent_progress':
-          setProgress((p) => ({ ...p, [ev.parentToolUseId]: [...(p[ev.parentToolUseId] ?? []), ev.text].slice(-200) }))
+        case 'subagent_update': {
+          const a = ev.agent
+          setSubagents((list) => {
+            const i = list.findIndex((x) => x.id === a.id)
+            if (i === -1) return [...list, a]
+            const next = list.slice()
+            next[i] = a
+            return next
+          })
+          setViewRec((r) => (r && r.id === a.id ? { ...r, ...a } : r))
+          if (!isActive(a)) {
+            liveRef.current[a.id] = null
+            setRunningTools((t) => ({ ...t, [a.id]: null }))
+            setCurrent((s) => (s ? { ...s, subagentCost: s.subagentCost } : s))
+          }
           break
-        case 'approval':
-          setApprovals((a) => [...a, ev.request])
-          break
-        case 'approval_resolved':
-          setApprovals((a) => a.filter((r) => r.requestId !== ev.requestId))
-          break
-        case 'notice':
-          pushNotice(ev.level, ev.message)
-          break
+        }
         case 'job_update': {
           const j = ev.job
           setJobs((list) => {
@@ -234,12 +365,19 @@ export function App() {
           })
           break
         }
+        case 'subagent_progress':
+          setProgress((p) => ({ ...p, [ev.parentToolUseId]: [...(p[ev.parentToolUseId] ?? []), ev.text].slice(-200) }))
+          break
+        case 'notice':
+          if (!agentId || viewIdRef.current === agentId || ev.level !== 'info') pushNotice(ev.level, agentId && viewIdRef.current !== agentId ? `Subagent: ${ev.message}` : ev.message)
+          break
         case 'run_end':
-          liveRef.current = null
-          setLive(null)
-          setRunningToolId(null)
+          liveRef.current[MAIN] = null
+          setLives((l) => ({ ...l, [MAIN]: null }))
+          setRunningTools((t) => ({ ...t, [MAIN]: null }))
           setCurrent((s) => (s ? { ...s, lastStop: ev.status } : s))
           setRefreshKey((k) => k + 1)
+          void window.forge.getSession(sessionId).then((s) => s && currentIdRef.current === s.id && setCurrent((c) => (c ? { ...c, subagentCost: s.subagentCost } : c)))
           if (ev.error) pushNotice(ev.status === 'stopped' ? 'warn' : ev.status === 'limit' || ev.status === 'max_steps' || ev.status === 'max_tokens' ? 'warn' : 'error', ev.error)
           else if (ev.status === 'stopped') pushNotice('warn', 'Stopped. Press Continue to resume, or send a new message.')
           break
@@ -248,10 +386,11 @@ export function App() {
   }, [pushNotice, refreshSessions, scheduleFlush])
 
   // auto-scroll while the user is at the bottom
+  const shown = viewId ? viewRec : current
   useEffect(() => {
     const el = scrollRef.current
     if (el && stickRef.current) el.scrollTop = el.scrollHeight
-  }, [current?.messages.length, live, approvals.length, notices.length])
+  }, [shown?.messages.length, lives, approvals.length, notices.length, questions.length])
 
   // keyboard shortcuts
   useEffect(() => {
@@ -273,12 +412,21 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey)
   })
 
-  const newSession = async (): Promise<void> => {
-    const s = await window.forge.createSession()
-    await refreshSessions()
-    setCurrent(s)
-    setLive(null)
-    setNotices([])
+  const newSession = async (profileId?: string): Promise<void> => {
+    try {
+      const s = await window.forge.createSession(profileId ? { profileId } : undefined)
+      await refreshSessions()
+      setCurrent(s)
+      liveRef.current = {}
+      setLives({})
+      setNotices([])
+      setSubagents([])
+      setJobs([])
+      setViewId(null)
+      setViewRec(null)
+    } catch (e) {
+      pushNotice('error', cleanErr(e))
+    }
   }
 
   const ensureSession = async (): Promise<Session> => {
@@ -301,7 +449,7 @@ export function App() {
     }
   }
 
-  const patchSession = async (patch: Partial<Pick<Session, 'model' | 'effort' | 'projectDir'>>): Promise<void> => {
+  const patchSession = async (patch: Partial<Pick<Session, 'model' | 'effort' | 'projectDir' | 'profileId'>>): Promise<void> => {
     try {
       const s = await ensureSession()
       const updated = await window.forge.updateSession(s.id, patch)
@@ -325,15 +473,43 @@ export function App() {
   }, [])
 
   const running = !!current && runningIds.has(current.id)
+  const subActive = subagents.some(isActive)
+  const busy = running || subActive
   const sessionApprovals = approvals.filter((a) => a.sessionId === current?.id)
-  const waitingToolIds = new Set(sessionApprovals.map((a) => a.toolUseId))
-  const sessionCost = (current?.usage ?? []).reduce((s, u) => s + (u.cost ?? 0), 0) +
-    Object.values(current?.toolMeta ?? {}).reduce((s, m) => s + (m.subagent?.cost ?? 0), 0)
+  const waitingToolIds = new Set(sessionApprovals.filter((a) => (a.agentId ?? null) === viewId).map((a) => a.toolUseId))
+  const sessionQuestion = questions.find((q) => q.sessionId === current?.id && q.status === 'pending')
+  const legacySub = Object.values(current?.toolMeta ?? {}).reduce((s, m) => s + (m.subagent?.cost ?? 0), 0)
+  const sessionCost = (current?.usage ?? []).reduce((s, u) => s + (u.cost ?? 0), 0) + legacySub + (current?.subagentCost ?? 0)
   const hasMessages = (current?.messages.length ?? 0) > 0
   const canContinue = !!current && hasMessages && !!current.lastStop && current.lastStop !== 'completed'
-  const disabledReason = !settings?.hasApiKey ? (mobile ? 'Add your Anthropic API key in Forge on your PC to start' : 'Add your Anthropic API key in Settings to start') : null
+  const disabledReason = viewId
+    ? 'You are viewing a subagent. Return to the main agent to send messages.'
+    : !settings?.hasApiKey
+      ? mobile
+        ? 'Add your Anthropic API key in Forge on your PC to start'
+        : 'Add your Anthropic API key in Settings to start'
+      : null
   const modelInfo = current ? findModel(current.model) : undefined
   const isWin = window.forge.platform === 'win32'
+  const agentsById = useMemo(() => Object.fromEntries(subagents.map((a) => [a.id, a])), [subagents])
+  const jobsById = useMemo(() => Object.fromEntries(jobs.map((j) => [j.id, j])), [jobs])
+  const openJobs = useCallback(() => {
+    setShowPanel(true)
+    setPanelTab('jobs')
+  }, [])
+  const chain = useMemo(() => {
+    const out: SubagentSummary[] = []
+    let p = viewRec?.parentId ? agentsById[viewRec.parentId] : undefined
+    for (let i = 0; p && i < 10; i++) {
+      out.unshift(p)
+      p = p.parentId ? agentsById[p.parentId] : undefined
+    }
+    return out
+  }, [viewRec?.parentId, agentsById])
+  const profiles = settings?.profiles ?? []
+  const viewRunning = viewRec ? isActive(viewRec) : running
+  const viewLive = lives[viewId ?? MAIN] ?? null
+  const parentLabel = viewRec ? (viewRec.parentId ? `subagent “${agentsById[viewRec.parentId]?.description ?? viewRec.parentId.slice(0, 8)}”` : 'the main agent') : undefined
 
   return (
     <>
@@ -373,9 +549,9 @@ export function App() {
             setDrawer(false)
             void openSession(id)
           }}
-          onNew={() => {
+          onNew={(profileId) => {
             setDrawer(false)
-            void newSession()
+            void newSession(profileId)
           }}
           onRename={async (id, title) => {
             await window.forge.renameSession(id, title)
@@ -393,6 +569,7 @@ export function App() {
           }}
           onSettings={() => {
             setDrawer(false)
+            setSettingsTab(undefined)
             setShowSettings(true)
           }}
         />
@@ -403,38 +580,67 @@ export function App() {
             <span className="session-title" title={current?.title}>
               {current?.title ?? 'New session'}
             </span>
-            <button className="chip" onClick={() => void pickProject()} title={current?.projectDir ?? 'Choose the folder Claude may read and modify'} disabled={running}>
+            <button className="chip" onClick={() => void pickProject()} title={current?.projectDir ?? 'Choose the folder Claude may read and modify'} disabled={running || !!viewId}>
               <FolderOpen size={13} />
               <span className="truncate">{current?.projectDir ? basename(current.projectDir) : 'Choose project folder'}</span>
             </button>
+            {profiles.length > 0 && (
+              <label className="select profile-select" title={busy ? 'Stop the session (and its subagents) before switching the API profile' : 'API profile this session bills to'}>
+                <KeyRound size={12} />
+                <select value={current?.profileId ?? settings?.defaultProfileId ?? ''} disabled={busy || !!viewId} onChange={(e) => void patchSession({ profileId: e.target.value })} aria-label="API profile">
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id} disabled={!p.keyHint}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={12} />
+              </label>
+            )}
             <label className="select" title="Model">
-              <select value={current?.model ?? settings?.defaultModel ?? ''} disabled={running} onChange={(e) => void patchSession({ model: e.target.value })}>
+              <select value={current?.model ?? settings?.defaultModel ?? ''} disabled={running || !!viewId} onChange={(e) => void patchSession({ model: e.target.value })}>
                 <ModelOptions available={availableModels} />
               </select>
               <ChevronDown size={12} />
             </label>
             <div className="segmented" title="Thinking effort">
               {EFFORTS.map((e) => (
-                <button key={e} className={(current?.effort ?? settings?.defaultEffort) === e ? 'on' : ''} disabled={running} onClick={() => void patchSession({ effort: e as Effort })}>
+                <button key={e} className={(current?.effort ?? settings?.defaultEffort) === e ? 'on' : ''} disabled={running || !!viewId} onClick={() => void patchSession({ effort: e as Effort })}>
                   {e}
                 </button>
               ))}
             </div>
             <span style={{ flex: 1 }} />
-            <span className="cost-pill" title={modelInfo ? `${modelInfo.label}: $${modelInfo.input}/MTok in, $${modelInfo.output}/MTok out. Estimated from API-reported tokens.` : 'Estimated'}>
+            <span className="cost-pill" title={modelInfo ? `${modelInfo.label}: $${modelInfo.input}/MTok in, $${modelInfo.output}/MTok out. Includes subagents. Estimated from API-reported tokens.` : 'Estimated, subagents included'}>
               <CircleDollarSign size={13} /> {fmtCost(sessionCost, 3)}
             </span>
           </div>
 
+          {viewRec && <SubagentBanner agent={viewRec} chain={chain} onReturn={returnMain} onOpen={(id) => void openAgent(id)} onError={(m) => pushNotice('error', m)} />}
+
           <div
-            className="chat-scroll"
+            className={`chat-scroll ${viewRec ? 'agent-view' : ''}`}
             ref={scrollRef}
             onScroll={(e) => {
               const el = e.currentTarget
               stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
             }}
           >
-            {!hasMessages && !running ? (
+            {viewRec ? (
+              <Chat
+                session={{ messages: viewRec.messages, usage: viewRec.usageRecords, toolMeta: viewRec.toolMeta }}
+                live={viewLive}
+                running={viewRunning}
+                runningToolId={runningTools[viewRec.id] ?? null}
+                waitingToolIds={waitingToolIds}
+                progress={progress}
+                agentsById={agentsById}
+                onOpenAgent={(id) => void openAgent(id)}
+                taskFrom={parentLabel}
+                jobsById={jobsById}
+                onOpenJobs={openJobs}
+              />
+            ) : !hasMessages && !running ? (
               <Welcome
                 hasKey={!!settings?.hasApiKey}
                 hasProject={!!current?.projectDir}
@@ -443,13 +649,31 @@ export function App() {
                 onSuggestion={(t) => void send(t)}
               />
             ) : (
-              current && <Chat session={current} live={live} running={running} runningToolId={runningToolId} waitingToolIds={waitingToolIds} progress={progress} />
+              current && <Chat session={current} live={viewLive} running={running} runningToolId={runningTools[MAIN] ?? null} waitingToolIds={waitingToolIds} progress={progress} agentsById={agentsById} onOpenAgent={(id) => void openAgent(id)} jobsById={jobsById} onOpenJobs={openJobs} />
             )}
           </div>
 
           <div className="composer-wrap">
             <AnimatePresence>
-              {sessionApprovals[0] && <ApprovalCard key={sessionApprovals[0].requestId} request={sessionApprovals[0]} onDecide={(d) => decide(sessionApprovals[0]!, d)} />}
+              {sessionQuestion && (
+                <QuestionCard
+                  key={sessionQuestion.id}
+                  question={sessionQuestion}
+                  onSubmit={async (answers) => {
+                    await window.forge.answerQuestion(sessionQuestion.id, answers)
+                    setQuestions((q) => q.filter((x) => x.id !== sessionQuestion.id))
+                  }}
+                  onCancel={async () => {
+                    await window.forge.cancelQuestion(sessionQuestion.id)
+                    setQuestions((q) => q.filter((x) => x.id !== sessionQuestion.id))
+                  }}
+                />
+              )}
+            </AnimatePresence>
+            <AnimatePresence>
+              {sessionApprovals[0] && !sessionQuestion && (
+                <ApprovalCard key={sessionApprovals[0].requestId} request={sessionApprovals[0]} queued={sessionApprovals.length - 1} onDecide={(d) => decide(sessionApprovals[0]!, d)} onOpenAgent={(id) => void openAgent(id)} />
+              )}
             </AnimatePresence>
             <AnimatePresence>
               {notices.map((n) => (
@@ -462,18 +686,34 @@ export function App() {
               ))}
             </AnimatePresence>
             <Composer
-              running={running}
+              running={viewRec ? isActive(viewRec) : running}
               disabledReason={disabledReason}
-              canContinue={canContinue}
-              focusKey={current?.id ?? 'none'}
+              canContinue={!viewRec && canContinue}
+              focusKey={`${current?.id ?? 'none'}:${viewId ?? MAIN}`}
+              commands={viewRec ? [] : commands}
+              stopTitle={viewRec ? 'Stop this subagent' : running && subActive ? 'Stop the run and all its subagents (Esc)' : undefined}
               onSend={(t) => void send(t)}
-              onStop={() => current && void window.forge.stop(current.id)}
+              onStop={() => {
+                if (viewRec) void window.forge.cancelSubagent(viewRec.id)
+                else if (current) void window.forge.stop(current.id)
+              }}
               onContinue={() => {
                 if (!current) return
                 setNotices([])
                 void window.forge.continueRun(current.id).catch((e) => pushNotice('error', cleanErr(e)))
               }}
             />
+            {!viewRec && !running && subActive && current && (
+              <div className="bg-agents-bar">
+                <span className="pulse-dot" /> {subagents.filter(isActive).length} subagent{subagents.filter(isActive).length === 1 ? '' : 's'} still working in the background.
+                <button className="link" onClick={() => (setShowPanel(true), setPanelTab('subagents'))}>
+                  Show
+                </button>
+                <button className="link" onClick={() => current && void window.forge.stop(current.id)}>
+                  Stop all
+                </button>
+              </div>
+            )}
           </div>
         </main>
 
@@ -486,12 +726,26 @@ export function App() {
                   <X size={16} />
                 </button>
               </div>
-              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} jobs={jobs} />
+              <SidePanel
+                session={current}
+                settings={settings}
+                running={running}
+                refreshKey={refreshKey}
+                subagents={subagents}
+                jobs={jobs}
+                view={viewRec}
+                tab={panelTab}
+                onTab={setPanelTab}
+                onOpenAgent={(id) => {
+                  setShowPanel(false)
+                  void openAgent(id)
+                }}
+              />
             </motion.div>
           )}
           {showPanel && !mobile && (
             <motion.div key="panel" initial={{ width: 0, opacity: 0 }} animate={{ width: 'auto', opacity: 1 }} exit={{ width: 0, opacity: 0 }} transition={{ duration: 0.22 }} style={{ display: 'flex', minHeight: 0, overflow: 'hidden' }}>
-              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} jobs={jobs} />
+              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} subagents={subagents} jobs={jobs} view={viewRec} tab={panelTab} onTab={setPanelTab} onOpenAgent={(id) => void openAgent(id)} />
             </motion.div>
           )}
         </AnimatePresence>
@@ -511,9 +765,18 @@ export function App() {
       </AnimatePresence>
       <AnimatePresence>
         {showSettings && settings && (
-          <SettingsModal settings={settings} availableModels={availableModels} onClose={() => setShowSettings(false)} onChange={setSettings} onModels={setAvailableModels} />
+          <SettingsModal
+            settings={settings}
+            availableModels={availableModels}
+            projectDir={current?.projectDir ?? null}
+            initialTab={settingsTab}
+            onClose={() => setShowSettings(false)}
+            onChange={setSettings}
+            onModels={setAvailableModels}
+          />
         )}
       </AnimatePresence>
+      {settings && !mobile && settings.migration.needsName && !showSettings && <MigrationPrompt settings={settings} onDone={setSettings} />}
     </>
   )
 }

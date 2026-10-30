@@ -42,6 +42,22 @@ export function findModel(id: string): ModelInfo | undefined {
   return MODELS.find((m) => m.id === id)
 }
 
+/**
+ * Resolve a model reference used by a delegating agent or a plugin agent definition
+ * ("claude-opus-5-5", "Claude Opus 5.5", "opus", "sonnet"...) against an allowlist.
+ * Tier aliases pick the first allowed model of that tier, in allowlist order. Returns
+ * null when nothing allowed matches; callers must not substitute another model.
+ */
+export function resolveAllowedModel(ref: string, allowed: string[]): string | null {
+  const r = ref.trim().toLowerCase()
+  if (!r) return null
+  const exact = allowed.find((id) => id.toLowerCase() === r || findModel(id)?.label.toLowerCase() === r)
+  if (exact) return exact
+  const tier = ['opus', 'sonnet', 'haiku', 'fable'].find((t) => r === t || r === `claude-${t}` || r === `claude ${t}`)
+  if (tier) return allowed.find((id) => (findModel(id)?.tier.toLowerCase() ?? id.split('-')[1]) === tier) ?? null
+  return null
+}
+
 export interface TokenUsage {
   input: number
   output: number
@@ -51,6 +67,11 @@ export interface TokenUsage {
 }
 
 export const ZERO_USAGE: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }
+
+/** Tier label of a model id, for compact UI ("Opus", "Sonnet"...). */
+export function modelLabel(id: string): string {
+  return findModel(id)?.label ?? id
+}
 
 export function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   return {

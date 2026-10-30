@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { KeyRound, Loader2, MessageSquare, Monitor, Pencil, Plus, Search, Settings2, Trash2 } from 'lucide-react'
+import { ChevronDown, KeyRound, Loader2, MessageSquare, Monitor, Pencil, Plus, Search, Settings2, Trash2 } from 'lucide-react'
 import type { PublicSettings, SessionSummary } from '@shared/types'
 import { dayGroup, fmtCost, relTime } from '../lib'
 
@@ -10,7 +10,8 @@ interface Props {
   runningIds: Set<string>
   settings: PublicSettings | null
   onSelect(id: string): void
-  onNew(): void
+  /** profileId: start the session on that API profile (default: the default profile) */
+  onNew(profileId?: string): void
   onRename(id: string, title: string): void
   onDelete(id: string): void
   onSettings(): void
@@ -20,6 +21,10 @@ export function Sidebar({ sessions, currentId, runningIds, settings, onSelect, o
   const [q, setQ] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
+  const [menu, setMenu] = useState(false)
+  const profiles = settings?.profiles ?? []
+  const profileName = (id: string | null): string | null => profiles.find((p) => p.id === (id ?? settings?.defaultProfileId))?.name ?? null
+  const defaultName = profileName(null)
 
   const groups = useMemo(() => {
     const needle = q.trim().toLowerCase()
@@ -42,9 +47,37 @@ export function Sidebar({ sessions, currentId, runningIds, settings, onSelect, o
   return (
     <aside className="sidebar">
       <div className="sidebar-top">
-        <button className="btn-new" onClick={onNew} title="New session (Ctrl+N)">
-          <Plus size={16} /> New session
-        </button>
+        <div className="new-row">
+          <button className="btn-new" onClick={() => onNew()} title={`New session (Ctrl+N)${defaultName ? ` · ${defaultName}` : ''}`}>
+            <Plus size={16} /> New session
+          </button>
+          {profiles.length > 1 && (
+            <button className="btn-new more" onClick={() => setMenu(!menu)} title="New session with a specific API profile" aria-label="Choose API profile for a new session">
+              <ChevronDown size={14} />
+            </button>
+          )}
+        </div>
+        {menu && profiles.length > 1 && (
+          <div className="profile-menu" role="menu">
+            <div className="muted" style={{ fontSize: 11.5, padding: '2px 8px' }}>
+              New session using…
+            </div>
+            {profiles.map((p) => (
+              <button
+                key={p.id}
+                role="menuitem"
+                className="profile-menu-item"
+                disabled={!p.keyHint}
+                onClick={() => {
+                  setMenu(false)
+                  onNew(p.id)
+                }}
+              >
+                <KeyRound size={12} /> {p.name} {p.id === settings?.defaultProfileId && <span className="muted">(default)</span>}
+              </button>
+            ))}
+          </div>
+        )}
         <label className="search">
           <Search size={14} />
           <input placeholder="Search sessions" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -82,7 +115,7 @@ export function Sidebar({ sessions, currentId, runningIds, settings, onSelect, o
                         onClick={(e) => e.stopPropagation()}
                       />
                     ) : (
-                      <span className="title" title={`${s.title}${s.projectDir ? `\n${s.projectDir}` : ''}\n${fmtCost(s.cost)} est.`}>
+                      <span className="title" title={`${s.title}${s.projectDir ? `\n${s.projectDir}` : ''}${profiles.length > 1 && profileName(s.profileId) ? `\nAPI profile: ${profileName(s.profileId)}` : ''}\n${fmtCost(s.cost)} est.`}>
                         {s.title}
                       </span>
                     )}
@@ -128,7 +161,7 @@ export function Sidebar({ sessions, currentId, runningIds, settings, onSelect, o
         ) : (
           <div className="key-status">
             <KeyRound size={14} style={{ color: settings?.hasApiKey ? 'var(--ok)' : 'var(--warn)', flex: 'none' }} />
-            <span>{settings?.hasApiKey ? `API key ${settings.keyHint}` : 'No API key'}</span>
+            <span className="truncate">{settings?.hasApiKey ? `${defaultName ?? 'API key'} · ${settings.keyHint}` : 'No API key'}</span>
           </div>
         )}
         <button className="icon-btn" onClick={onSettings} title="Settings (Ctrl+,)">

@@ -4,7 +4,7 @@
 // Run: npm run build && npm run build:mobile && xvfb-run -a node e2e/mobile.e2e.mjs
 import { _electron as electron, chromium } from 'playwright-core'
 import { createServer } from 'node:http'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,9 +27,9 @@ const step = (s) => console.log(`✓ ${s}`)
 // static server for the phone's web layer (what Capacitor serves inside the APK)
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' }
 const web = createServer((req, res) => {
-  const path = normalize(decodeURIComponent((req.url ?? '/').split('?')[0])).replace(/^(\.\.[/\\])+/, '')
-  const file = join(www, path === '/' ? 'index.html' : path)
-  if (!file.startsWith(www) || !existsSync(file)) return res.writeHead(404).end()
+  const path = normalize(decodeURIComponent((req.url ?? '/').split('?')[0])).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '')
+  const file = join(www, path || 'index.html')
+  if (!file.startsWith(www) || !existsSync(file) || !statSync(file).isFile()) return res.writeHead(404).end()
   res.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(readFileSync(file))
 })
 await new Promise((r) => web.listen(0, '127.0.0.1', r))
@@ -84,6 +84,7 @@ try {
   await pc.click('.chip:has-text("Choose project folder")')
   await pc.waitForSelector(`.chip:has-text("${basename(project)}")`)
   await pc.click('button[title="Settings (Ctrl+,)"]')
+  await pc.click('.settings-tab[data-tab="phone"]')
   await pc.click('[aria-label="toggle phone access"]')
   await pc.waitForSelector('.remote-status.ok', { timeout: 15000 })
   await pc.click('button:has-text("Pair a phone")')
@@ -142,6 +143,75 @@ try {
   await phone.click('.mobile-sheet [aria-label="Close panel"]')
   step('changes, git and usage panels work on the phone')
 
+  // --- phone answers Claude's question; the PC card disappears; background notification feed
+  await phone.fill('.composer textarea', 'Ask me something about the script')
+  await phone.click('.send-btn')
+  await phone.waitForSelector('[data-testid="question-card"]', { timeout: 15000 })
+  await pc.waitForSelector('[data-testid="question-card"]', { timeout: 15000 })
+  const pairing = JSON.parse(await phone.evaluate(() => localStorage.getItem('CapacitorStorage.forge.pairing')))
+  const feed = await (await fetch(`${pairing.base}/notify?since=0&wait=0`, { headers: { Authorization: `Bearer ${pairing.token}` } })).json()
+  const note = feed.items.find((i) => i.kind === 'question')
+  assert.ok(note, 'the question is queued for the phone background service')
+  assert.equal(note.title, 'Forge — Input required')
+  assert.match(note.body, /Claude has 2 questions/)
+  assert.equal((await fetch(`${pairing.base}/notify?since=0&wait=0`)).status, 401, 'the feed needs the device token')
+  await phone.waitForTimeout(300)
+  await phone.screenshot({ path: join(shots, 'm09-phone-question.png') })
+  await phone.click('.q-option:has-text("Rust")')
+  await phone.click('[data-testid="question-card"] button:has-text("Submit")')
+  await phone.waitForSelector('text=You chose Rust.', { timeout: 15000 })
+  await pc.waitForSelector('text=You chose Rust.', { timeout: 15000 })
+  await pc.waitForSelector('[data-testid="question-card"]', { state: 'detached' })
+  const feed2 = await (await fetch(`${pairing.base}/notify?since=${note.seq}&wait=0`, { headers: { Authorization: `Bearer ${pairing.token}` } })).json()
+  assert.ok(feed2.items.some((i) => i.kind === 'question_resolved' && i.refId === note.refId), 'answering clears the phone notification')
+  step('question answered from the phone: synced to the PC exactly once, notification feed queued and cleared')
+
+  // --- phone: subagent activity and navigation
+  await phone.fill('.composer textarea', 'Delegate a review of hello.py')
+  await phone.click('.send-btn')
+  await phone.waitForSelector('text=The subagent says hello.py looks correct.', { timeout: 20000 })
+  await phone.click('button[title="Toggle side panel (Ctrl+B)"]')
+  await phone.click('.mobile-sheet .tab:has-text("Subagents")')
+  await phone.waitForSelector('.mobile-sheet .agent-row:has-text("Review hello.py")')
+  await phone.click('.mobile-sheet .agent-row:has-text("Review hello.py")')
+  await phone.waitForSelector('[data-testid="subagent-banner"]', { timeout: 15000 })
+  await phone.waitForSelector('text=Review: hello.py looks correct. No bugs found.')
+  await phone.waitForTimeout(400)
+  await phone.screenshot({ path: join(shots, 'm10-phone-subagent.png') })
+  await phone.click('button:has-text("Return to Main Agent")')
+  await phone.waitForSelector('[data-testid="subagent-banner"]', { state: 'detached' })
+  step('phone lists subagents, opens a subagent conversation and returns to the main agent')
+
+  // --- phone: background command jobs (approve, watch, read output, stop) without PC-only controls
+  await phone.fill('.composer textarea', 'Start a background build')
+  await phone.click('.send-btn')
+  await phone.waitForSelector('.approval [data-testid="approval-background"]', { timeout: 15000 })
+  await phone.click('.approval button:has-text("Approve")')
+  await phone.waitForSelector('[data-testid="job-chip"]', { timeout: 15000 })
+  await phone.waitForSelector('text=The background build finished.', { timeout: 30000 })
+  await pc.waitForSelector('text=The background build finished.', { timeout: 15000 })
+  await phone.click('[data-testid="job-chip"] button:has-text("Output")')
+  await phone.waitForSelector('.mobile-sheet [data-testid="job-list"] .job-row:has-text("build-done")', { timeout: 15000 })
+  await phone.click('.mobile-sheet .job-row:has-text("build-done") .job-row-head')
+  await phone.waitForSelector('.mobile-sheet .job-output:has-text("build-done")', { timeout: 15000 })
+  await phone.click('.mobile-sheet [aria-label="Close panel"]')
+  await phone.fill('.composer textarea', 'Start a long job')
+  await phone.click('.send-btn')
+  await phone.waitForSelector('.approval [data-testid="approval-background"]', { timeout: 15000 })
+  await phone.click('.approval button:has-text("Approve")')
+  await phone.waitForSelector('text=Long job started.', { timeout: 15000 })
+  await phone.click('[data-testid="job-chip"]:has-text("job running") button:has-text("Output")')
+  await phone.click('.mobile-sheet .job-row:has-text("long-job-started") .job-row-head')
+  await phone.waitForSelector('.mobile-sheet .job-output:has-text("long-job-started")', { timeout: 15000 })
+  assert.equal(await phone.locator('.mobile-sheet .job-minutes').count(), 0, 'runtime limits cannot be changed from the phone')
+  await phone.waitForTimeout(300)
+  await phone.screenshot({ path: join(shots, 'm11-phone-jobs.png') })
+  await phone.click('.mobile-sheet [data-testid="job-kill"]')
+  await phone.waitForSelector('.mobile-sheet .job-row:has-text("long-job-started") .badge:has-text("cancelled")', { timeout: 15000 })
+  await phone.click('.mobile-sheet [aria-label="Close panel"]')
+  await pc.waitForSelector('[data-testid="job-chip"]:has-text("job cancelled")', { timeout: 15000 })
+  step('phone approves a background command, reads its output and stops a running job (synced to the PC)')
+
   // --- phone: start a session in a known project, then delete it
   await openDrawer()
   await phone.screenshot({ path: join(shots, 'm06-phone-sessions.png') })
@@ -167,6 +237,7 @@ try {
   await phone.keyboard.press('Escape')
 
   await pc.click('button[title="Settings (Ctrl+,)"]')
+  await pc.click('.settings-tab[data-tab="phone"]')
   await pc.click('.device-row button[title="Remove this phone"]')
   await phone.waitForSelector('.pair-screen:has-text("removed")', { timeout: 15000 })
   step('removing the phone on the PC disconnects it immediately')

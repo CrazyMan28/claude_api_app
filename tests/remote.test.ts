@@ -166,6 +166,137 @@ describe('remote server', () => {
     expect((await post('/rpc', { method: 'sessions:list' }, token)).status).toBe(401)
   })
 
+  it('delivers background notifications over an authenticated long-poll, and cuts off revoked phones', async () => {
+    const { c, base, pair } = await setup()
+    const token = await pair()
+    const get = (path: string, t?: string) => fetch(base + path, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
+    expect((await get('/notify?since=0&wait=0')).status).toBe(401)
+    expect((await get('/notify?since=0&wait=0', 'not-a-real-token-but-long-enough')).status).toBe(401)
+    // a question asked while the phone is away is still delivered when it polls again
+    c.notify({ kind: 'question', sessionId: 's1', refId: 'q1', title: 'Forge — Input required', body: 'Claude has 3 questions about your task.' })
+    const first = (await (await get('/notify?since=0&wait=0', token)).json()) as { seq: number; items: { kind: string; refId: string; seq: number }[] }
+    expect(first.items.map((i) => [i.kind, i.refId])).toEqual([['question', 'q1']])
+    expect(c.status().devices[0]!.notificationsActive).toBe(true)
+    // long-poll: held open until something new arrives
+    const pending = get(`/notify?since=${first.seq}&wait=10`, token).then((r) => r.json() as Promise<{ items: { kind: string }[] }>)
+    await new Promise((r) => setTimeout(r, 100))
+    c.notify({ kind: 'question_resolved', sessionId: 's1', refId: 'q1', title: 'Forge', body: 'answered' })
+    expect((await pending).items.map((i) => i.kind)).toEqual(['question_resolved'])
+    // revoking ends an open poll with 401 immediately
+    const held = get(`/notify?since=${first.seq + 1}&wait=20`, token)
+    await new Promise((r) => setTimeout(r, 100))
+    const started = Date.now()
+    await c.revoke(c.status().devices[0]!.id)
+    expect((await held).status).toBe(401)
+    expect(Date.now() - started).toBeLessThan(5000)
+  })
+
+  it('allows answering questions and viewing subagents from the phone, but never profile/MCP/plugin management', async () => {
+    const dir = tempDir()
+    const devices = new DeviceStore(dir)
+    await devices.load()
+    const calls: unknown[][] = []
+    const handlers: Handlers = {
+      'settings:get': () => ({ hasApiKey: true, keyHint: 'sk-ant-api…1234', profiles: [{ id: 'p1', name: 'Work', keyHint: 'sk-ant-api…9999' }] }),
+      'agent:answerQuestion': (...a: unknown[]) => (calls.push(['answer', ...a]), { status: 'answered' }),
+      'subagents:list': (sid: string) => (calls.push(['subs', sid]), []),
+      'subagents:get': () => null,
+      'plugins:commands': (d: unknown) => (calls.push(['cmds', d]), []),
+      'profiles:add': () => 'never',
+      'mcp:save': () => 'never'
+    }
+    const c: RemoteController = new RemoteController({
+      devices,
+      methods: remoteMethods(handlers, async () => ['/known/project'], (id): Promise<void> => c.revoke(id)),
+      settings: () => ({ enabled: true, port: 0 }),
+      onChange: () => {},
+      findAddress: () => '127.0.0.1',
+      dnsName: async () => null,
+      allowPeer: loopback
+    })
+    controller = c
+    await c.refresh()
+    const base = `http://127.0.0.1:${c.status().port}`
+    const offer = await c.startPairing()
+    const code = new URL(offer.link.replace('forge://', 'http://x/')).searchParams.get('c')!
+    const token = String(((await (await fetch(base + '/pair', { method: 'POST', body: JSON.stringify({ code }) })).json()) as { token: string }).token)
+    const rpc = async (method: string, args: unknown[]) => {
+      const r = await fetch(base + '/rpc', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ method, args }) })
+      return { status: r.status, json: (await r.json()) as { ok?: boolean; result?: unknown; error?: string } }
+    }
+    const answers = [{ id: 'q1', selected: ['PostgreSQL'] }]
+    expect((await rpc('agent:answerQuestion', ['qid', answers])).json.ok).toBe(true)
+    expect(calls[0]).toEqual(['answer', 'qid', answers, 'phone'])
+    expect((await rpc('agent:answerQuestion', ['qid', [{ id: 'q1', selected: 'not-an-array' }]])).status).toBe(400)
+    expect((await rpc('agent:answerQuestion', ['qid', [{ id: 'q1', selected: [], evil: true }]])).status).toBe(400)
+    expect((await rpc('subagents:list', ['s1'])).json.ok).toBe(true)
+    expect((await rpc('plugins:commands', ['/etc'])).json.ok).toBe(false) // unknown folder
+    expect((await rpc('plugins:commands', ['/known/project'])).json.ok).toBe(true)
+    const st = (await rpc('settings:get', [])).json.result as { keyHint: unknown; profiles: { keyHint: unknown; name: string }[] }
+    expect(st.keyHint).toBeNull()
+    expect(st.profiles).toEqual([{ id: 'p1', name: 'Work', keyHint: null }])
+    for (const m of ['profiles:add', 'profiles:delete', 'profiles:test', 'mcp:save', 'mcp:signIn', 'plugins:install', 'plugins:approveHooks', 'settings:update', 'apikey:set', 'subagents:discard', 'remote:revoke']) {
+      expect((await rpc(m, [])).status).toBe(403)
+    }
+  })
+
+  it('lets the phone view and stop background jobs (validated), but never change their runtime limits', async () => {
+    const dir = tempDir()
+    const devices = new DeviceStore(dir)
+    await devices.load()
+    const calls: unknown[][] = []
+    const handlers: Handlers = {
+      'jobs:list': (sid: string) => (calls.push(['list', sid]), [{ id: 'job-0123abcd', status: 'running' }]),
+      'jobs:output': (jid: string, off?: number) => (calls.push(['output', jid, off]), { text: 'hello', nextOffset: 5 }),
+      'jobs:kill': (jid: string) => (calls.push(['kill', jid]), { id: jid, status: 'cancelled' }),
+      'jobs:extend': () => 'never'
+    }
+    const c: RemoteController = new RemoteController({
+      devices,
+      methods: remoteMethods(handlers, async () => [], (id): Promise<void> => c.revoke(id)),
+      settings: () => ({ enabled: true, port: 0 }),
+      onChange: () => {},
+      findAddress: () => '127.0.0.1',
+      dnsName: async () => null,
+      allowPeer: loopback
+    })
+    controller = c
+    await c.refresh()
+    const base = `http://127.0.0.1:${c.status().port}`
+    const offer = await c.startPairing()
+    const code = new URL(offer.link.replace('forge://', 'http://x/')).searchParams.get('c')!
+    const token = String(((await (await fetch(base + '/pair', { method: 'POST', body: JSON.stringify({ code }) })).json()) as { token: string }).token)
+    const rpc = async (method: string, args: unknown[], t = token) => {
+      const r = await fetch(base + '/rpc', { method: 'POST', headers: { Authorization: `Bearer ${t}` }, body: JSON.stringify({ method, args }) })
+      return { status: r.status, json: (await r.json().catch(() => ({}))) as { ok?: boolean; result?: unknown } }
+    }
+    expect((await rpc('jobs:list', ['11111111-2222-4333-8444-555555555555'])).json.ok).toBe(true)
+    expect((await rpc('jobs:output', ['job-0123abcd', 0])).json.result).toEqual({ text: 'hello', nextOffset: 5 })
+    expect((await rpc('jobs:kill', ['job-0123abcd'])).json.ok).toBe(true)
+    expect(calls).toEqual([['list', '11111111-2222-4333-8444-555555555555'], ['output', 'job-0123abcd', 0], ['kill', 'job-0123abcd']])
+    // malformed ids never reach the handlers
+    expect((await rpc('jobs:kill', ['../../etc'])).status).toBe(400)
+    expect((await rpc('jobs:output', ['job-0123abcd', -1])).status).toBe(400)
+    // runtime limits are a PC-only setting
+    expect((await rpc('jobs:extend', ['job-0123abcd', 99999])).status).toBe(403)
+    // and nothing works without a valid device token
+    expect((await rpc('jobs:list', ['s1'], 'x'.repeat(40))).status).toBe(401)
+    expect(calls).toHaveLength(3)
+  })
+
+  it('queues approval notifications and their withdrawal for the phone service', async () => {
+    const { c, base, pair } = await setup()
+    const token = await pair()
+    c.notify({ kind: 'approval', sessionId: 's1', refId: 'r1', title: 'Forge — Approval needed', body: 'Run npm test (subagent "tests")' })
+    c.notify({ kind: 'approval_resolved', sessionId: 's1', refId: 'r1', title: 'Forge', body: 'Approval handled' })
+    const r = (await (await fetch(base + '/notify?since=0&wait=0', { headers: { Authorization: `Bearer ${token}` } })).json()) as { items: { kind: string; refId: string; body: string }[] }
+    expect(r.items.map((i) => [i.kind, i.refId])).toEqual([
+      ['approval', 'r1'],
+      ['approval_resolved', 'r1']
+    ])
+    expect(JSON.stringify(r.items)).not.toMatch(/sk-ant/)
+  })
+
   it('refuses peers outside the tailnet', async () => {
     const { base } = await setup({ allowPeer: isTailnetAddress })
     await expect(fetch(base + '/ping')).rejects.toThrow()

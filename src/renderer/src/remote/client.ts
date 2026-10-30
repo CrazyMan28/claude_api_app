@@ -1,4 +1,4 @@
-import type { AgentEvent, ForgeApi } from '@shared/types'
+import type { AgentEvent, ForgeApi, MobileBridge } from '@shared/types'
 
 export interface Pairing {
   /** e.g. http://100.88.1.2:47821 */
@@ -70,9 +70,13 @@ const notOnPhone = (what: string) => async (): Promise<never> => {
  * ForgeApi over HTTP + WebSocket, so the phone runs the exact same UI as the PC.
  * Calls go to POST /rpc; agent events and session-list changes arrive over /events.
  */
-export function createRemoteForge(p: Pairing, hooks: { onUnauthorized(): void; unpair(): Promise<void> }): ForgeApi & { close(): void } {
+export function createRemoteForge(
+  p: Pairing,
+  hooks: { onUnauthorized(): void; unpair(): Promise<void>; bridge?: Pick<MobileBridge, 'notifications' | 'onOpenTarget'> }
+): ForgeApi & { close(): void } {
   const agentListeners = new Set<(id: string, ev: AgentEvent) => void>()
   const sessionListeners = new Set<() => void>()
+  const configListeners = new Set<(what: 'mcp' | 'plugins' | 'settings') => void>()
   const connListeners = new Set<(ok: boolean) => void>()
   let online = false
   let ws: WebSocket | null = null
@@ -107,7 +111,7 @@ export function createRemoteForge(p: Pairing, hooks: { onUnauthorized(): void; u
     ws = sock
     sock.onopen = () => sock.send(JSON.stringify({ token: p.token }))
     sock.onmessage = (e) => {
-      let msg: { type?: string; sessionId?: string; ev?: AgentEvent }
+      let msg: { type?: string; sessionId?: string; ev?: AgentEvent; what?: 'mcp' | 'plugins' | 'settings' }
       try {
         msg = JSON.parse(String(e.data))
       } catch {
@@ -120,6 +124,8 @@ export function createRemoteForge(p: Pairing, hooks: { onUnauthorized(): void; u
         for (const cb of agentListeners) cb(msg.sessionId, msg.ev)
       } else if (msg.type === 'sessions') {
         for (const cb of sessionListeners) cb()
+      } else if (msg.type === 'config' && msg.what) {
+        for (const cb of configListeners) cb(msg.what)
       }
     }
     sock.onclose = (e) => {
@@ -158,6 +164,51 @@ export function createRemoteForge(p: Pairing, hooks: { onUnauthorized(): void; u
     setApiKey: notOnPhone('The API key'),
     clearApiKey: notOnPhone('The API key'),
     testApiKey: notOnPhone('The API key'),
+    addProfile: notOnPhone('API profiles'),
+    renameProfile: notOnPhone('API profiles'),
+    replaceProfileKey: notOnPhone('API profiles'),
+    deleteProfile: notOnPhone('API profiles'),
+    setDefaultProfile: notOnPhone('API profiles'),
+    testProfile: notOnPhone('API profiles'),
+    completeMigration: notOnPhone('API profiles'),
+    listSubagents: (sessionId) => rpc('subagents:list', sessionId),
+    getSubagent: (id) => rpc('subagents:get', id),
+    cancelSubagent: (id) => rpc('subagents:cancel', id),
+    retrySubagent: (id) => rpc('subagents:retry', id),
+    discardSubagentWorktree: notOnPhone('Removing worktrees'),
+    subagentGit: (id) => rpc('subagents:git', id),
+    sessionUsage: (id) => rpc('usage:session', id),
+    listJobs: (sessionId) => rpc('jobs:list', sessionId),
+    jobOutput: (jobId, offset) => rpc('jobs:output', jobId, offset),
+    killJob: (jobId) => rpc('jobs:kill', jobId),
+    extendJob: notOnPhone('Changing command runtime limits'),
+    pendingQuestions: () => rpc('agent:pendingQuestions'),
+    answerQuestion: (id, answers) => rpc('agent:answerQuestion', id, answers),
+    cancelQuestion: (id) => rpc('agent:cancelQuestion', id),
+    mcpList: notOnPhone('MCP servers'),
+    mcpSave: notOnPhone('MCP servers'),
+    mcpRemove: notOnPhone('MCP servers'),
+    mcpSetEnabled: notOnPhone('MCP servers'),
+    mcpAuthorizeStdio: notOnPhone('MCP servers'),
+    mcpTest: notOnPhone('MCP servers'),
+    mcpSignIn: notOnPhone('MCP servers'),
+    mcpSignOut: notOnPhone('MCP servers'),
+    mcpTools: notOnPhone('MCP servers'),
+    mcpSetProjectServer: notOnPhone('MCP servers'),
+    marketplaces: notOnPhone('Plugins'),
+    addMarketplace: notOnPhone('Plugins'),
+    refreshMarketplace: notOnPhone('Plugins'),
+    removeMarketplace: notOnPhone('Plugins'),
+    trustMarketplace: notOnPhone('Plugins'),
+    installedPlugins: notOnPhone('Plugins'),
+    installPlugin: notOnPhone('Plugins'),
+    uninstallPlugin: notOnPhone('Plugins'),
+    updatePlugin: notOnPhone('Plugins'),
+    setPluginEnabled: notOnPhone('Plugins'),
+    setPluginScope: notOnPhone('Plugins'),
+    approvePluginHooks: notOnPhone('Plugins'),
+    listCommands: (dir) => rpc('plugins:commands', dir),
+    listSkills: async () => [],
     listSessions: () => rpc('sessions:list'),
     getSession: (id) => rpc('sessions:get', id),
     createSession: (opts) => rpc('sessions:create', opts),
@@ -180,10 +231,6 @@ export function createRemoteForge(p: Pairing, hooks: { onUnauthorized(): void; u
     listProjects: () => rpc('projects:list'),
     runningSessions: () => rpc('agent:runningSessions'),
     pendingApprovals: () => rpc('agent:pendingApprovals'),
-    listJobs: (sessionId) => rpc('jobs:list', sessionId),
-    jobOutput: (jobId, offset) => rpc('jobs:output', jobId, offset),
-    killJob: (jobId) => rpc('jobs:kill', jobId),
-    extendJob: notOnPhone('Changing command runtime limits'),
     remoteStatus: notOnPhone('Phone access'),
     remoteStartPairing: notOnPhone('Phone access'),
     remoteRevoke: notOnPhone('Phone access'),
@@ -195,8 +242,13 @@ export function createRemoteForge(p: Pairing, hooks: { onUnauthorized(): void; u
       sessionListeners.add(cb)
       return () => sessionListeners.delete(cb)
     },
+    onConfigChanged: (cb) => {
+      configListeners.add(cb)
+      return () => configListeners.delete(cb)
+    },
     platform: 'android',
     mobile: {
+      ...hooks.bridge,
       host: p.label,
       unpair: async () => {
         dead = true

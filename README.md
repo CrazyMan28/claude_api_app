@@ -15,6 +15,12 @@ Anthropic's monthly API credits for Max and Team plans cover "The Claude API (Me
 3. On first launch, paste your API key (`sk-ant-…`) and press **Save & test**. The test sends one tiny Claude Haiku 5.5 request to confirm the key can actually bill.
 4. Choose a project folder and start asking.
 
+### Upgrading from an earlier Forge
+
+Install the new version over the old one; Forge keeps all your data. Your saved key is imported automatically into a named API profile, and you don't have to enter it again. A one-time prompt asks what to call it; if you skip it, the key keeps working as *Imported API Key*.
+
+Your sessions, history, project folders, usage, settings and paired phones are preserved, and `api-key.bin` is left untouched. Details: [docs/profiles.md](docs/profiles.md).
+
 ### Linux
 
 Same app, same UI and features as on Windows. Download one of these from [Releases](../../releases/latest):
@@ -26,7 +32,20 @@ On Linux the API key is encrypted with the desktop keyring (GNOME Keyring / KWal
 
 ## Forge for Android
 
-Use Forge from your phone: see, start, rename and delete sessions, chat with live streaming, approve or deny edits and commands, stop and continue runs, switch model and effort, and browse the Changes, Git and Usage panels. The agent still runs on your PC with your PC's API key; the phone is a remote control over your private [Tailscale](https://tailscale.com) network. It is the same UI as the desktop app, laid out for a phone.
+Use Forge from your phone. You can:
+
+- See, start, rename and delete sessions.
+- Chat with live streaming.
+- Approve or deny edits, commands and MCP calls.
+- Answer Claude's question cards.
+- Stop and continue runs, and switch model, effort and the session's API profile.
+- Follow subagents (open their conversations, stop or retry them).
+- View and stop background jobs.
+- Browse the Changes, Git and Usage panels.
+
+The agent still runs on your PC with your PC's API keys; the phone is a remote control over your private [Tailscale](https://tailscale.com) network. It is the same UI as the desktop app, laid out for a phone.
+
+When Claude asks a question, the phone shows a real **Android notification** ("Forge — Input required"), even when the app is in the background. Tapping it opens the question card. Approval requests notify the phone too, while you're away from the PC. See [docs/questions-and-phone.md](docs/questions-and-phone.md).
 
 | Chat | Approve from the phone | Sessions |
 |---|---|---|
@@ -47,7 +66,13 @@ Settings → Phone on the PC lists paired phones (online or last seen); **Remove
 
 - The PC only listens on its **Tailscale address** (100.64.0.0/10 or fd7a:115c:a1e0::/48), never on your LAN or the internet, and drops any connection from outside those ranges. Tailscale (WireGuard) encrypts and authenticates all traffic between the two devices.
 - Pairing needs a **single-use code that expires in 5 minutes** and exists only in the QR code. Pairing gives the phone its own random 256-bit token. The PC stores only a SHA-256 hash of it, compares it in constant time, and rate-limits pairing attempts.
-- The phone can only call an **allowlist** of actions, with validated arguments. It can never read or change the API key or the settings, open URLs or dialogs on the PC, or manage phone access.
+- The phone can only call an **allowlist** of actions, with validated arguments. It can never:
+  - Read or change API keys, API profiles or the settings.
+  - Manage MCP servers, plugins or hooks.
+  - Change job runtime limits.
+  - Open URLs or dialogs on the PC.
+  - Manage phone access.
+- Background notifications use the same device token over the same Tailscale-only server, and carry no secrets.
 - The phone can only point sessions and the Git panel at **project folders already used on the PC**.
 - Phone access is **off by default**.
 
@@ -62,20 +87,49 @@ Add these repository secrets (Settings → Secrets and variables → Actions): `
 
 ## Features
 
-- **Coding agent loop.** Streams `messages.stream` responses and runs tools until the task is done: `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`, `run_command` (on Windows PowerShell 7 if installed, otherwise Windows PowerShell; bash on Linux), `git_status`, `git_diff` and `git_log`. Tool inputs are validated with zod and confined to the project folder; symlink and junction escapes are refused.
-- **Commands never hang the agent.** A command still running after its foreground timeout keeps running as a background job and Claude gets its job id right away; it is notified when the job ends and can check, wait for (bounded), stop or extend jobs (`command_status`, `command_output`, `command_wait`, `command_kill`, `command_extend_timeout`, `command_list`). Every job has a maximum runtime after which its whole process tree is terminated. The side panel's Jobs tab shows live output. See [docs/command-reliability.md](docs/command-reliability.md).
-- **Subagents.** The `task` tool lets Claude hand broad exploration to a read-only subagent. The subagent's model and effort are configurable; the default is Sonnet 5.5 at medium effort.
+- **Coding agent loop.** Streams `messages.stream` responses and runs tools until the task is done.
+  - Tools: `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`, `run_command`, `git_status`, `git_diff` and `git_log`.
+  - `run_command` uses PowerShell 7 on Windows if installed, otherwise Windows PowerShell, and bash on Linux.
+  - Tool inputs are validated with zod and confined to the project folder; symlink and junction escapes are refused.
+- **Commands never hang the agent.** A command still running after its foreground timeout keeps running as a background job, and Claude gets its job id right away.
+  - Claude is notified when the job ends, and can check, wait for (bounded), stop or extend jobs: `command_status`, `command_output`, `command_wait`, `command_kill`, `command_extend_timeout`, `command_list`.
+  - Every job has a maximum runtime, after which its whole process tree is terminated.
+  - Jobs show their live status on the tool card that started them, and the side panel's Jobs tab shows live output.
+  - See [docs/command-reliability.md](docs/command-reliability.md).
+- **Subagents.** Claude delegates to persistent subagents running any model you allow, for example "have an Opus subagent review this".
+  - **Permissions:** subagents get the same tools and permissions as the main agent (edits, commands, git, MCP, skills, nested delegation), never more. Their approvals appear on the normal cards, labelled with the asking agent.
+  - **Wait or background:** the main agent either waits for the report, or keeps working while the subagent runs in the background. Background reports are delivered exactly once at a safe point in the loop, and an idle main agent wakes up to handle them.
+  - **Working strategies:** each subagent works in the shared folder, in an exclusive "serialized writer" lease, or in its own **git worktree**, which you can review and integrate with conflict detection.
+  - **Limits:** concurrency, nesting depth, steps, model and effort allowlists, and per-subagent and per-session subagent spending. Forge enforces them itself.
+  - **UI:** the **Subagents** tab lists them live. Click one to replace the central chat with its full conversation, with breadcrumbs and **← Return to Main Agent**. Changes, Git and Usage then show that agent only.
+  - See [docs/subagents.md](docs/subagents.md).
+- **MCP servers.** Connect Streamable HTTP, legacy SSE or local stdio servers. Authentication can be a bearer token, custom headers, or an OAuth 2.1 sign-in (discovery, dynamic client registration, PKCE, loopback callback, refresh, revoke).
+  - Servers are global, with per-project enablement.
+  - Tools are namespaced and need approval unless the server is trusted and the tool is read-only.
+  - **K2 MCPGateway's** two-layer auth (`X-Gateway-Token` + OAuth) is built in as a preset.
+  - See [docs/mcp.md](docs/mcp.md).
+- **Plugin marketplaces.** Add Claude Code-style marketplaces (GitHub or a local folder), browse, install, update, enable and scope plugins.
+  - Supported components: skills (loaded on demand), slash commands, custom agents (as subagent types), hooks (after your approval, and only able to block) and MCP server declarations.
+  - See [docs/plugins.md](docs/plugins.md).
+- **Named API profiles.** Store several encrypted keys (Voidcraft, Business, Personal…), pick the profile per session, and switch it while the session is idle. Usage is tracked per profile. See [docs/profiles.md](docs/profiles.md).
+- **Questions.** Claude can ask you a card of single-choice, multiple-choice or free-text questions (`ask_user_question`, main agent only) and resumes with your answers. You can answer on the PC or the phone, and the phone gets a system notification.
 - **Models.** Claude Opus 5.5 is the default. Fable 5.1, Sonnet 5.5, Haiku 5.5, Opus 5, Fable 5, Sonnet 5, Opus 4.8 and Opus 4.7 are also available. Effort can be low, medium, high, xhigh or max, with adaptive thinking and summarized thinking shown live.
-- **Approvals.** Four modes: ask before edits and commands, auto-approve edits, auto-approve everything, or read-only. Approval cards show the exact diff or command. Keys: `Y` approve, `N` deny, plus "always allow" for the rest of the session.
+- **Approvals.** Four modes: ask before edits and commands, auto-approve edits, auto-approve everything, or read-only.
+  - The mode applies to the main agent, every subagent, MCP calls and plugin hooks.
+  - Approval cards show the exact diff, command or MCP arguments, and which agent is asking.
+  - Keys: `Y` approve, `N` deny, plus "always allow" for the rest of the session.
 - **Controls.** Stop (Esc) kills running commands (configurable for background jobs) and keeps the partial answer. Continue resumes after a stop, the output limit, the step limit or an error.
 - **Sessions.** Create, rename (double-click), delete, search and resume sessions. The full API history is saved to disk, including thinking signatures, so resumed conversations remain valid for the API.
 - **Spending.**
   - Every request's token usage (input, output, cache reads and writes) is recorded, and its cost is estimated from Anthropic's published prices.
-  - You can set per-session, daily and monthly limits; they are checked before each request.
+  - Usage is attributed to the main agent, each subagent, the model, the session and the API profile, without double counting.
+  - You can set per-session, daily and monthly limits, which include subagents, plus subagent-specific limits.
+  - Limits are checked before each request, with reservations so that concurrent agents cannot jointly overshoot a limit.
+  - On rate limits, all agents of a profile back off together.
   - Forge never shows a credit balance, because it cannot read one. Check yours at the Console's Billing page.
 - **Git and diffs.** The Changes panel shows the diffs Claude made this session. The Git panel shows status, a per-file `git diff` and recent commits.
 - **Security.**
-  - The API key is encrypted through Electron `safeStorage`: Windows DPAPI on Windows, the desktop keyring on Linux. It is never written in plaintext or sent to the renderer.
+  - API keys, MCP tokens and headers are encrypted through Electron `safeStorage`: Windows DPAPI on Windows, the desktop keyring on Linux. They are never written in plaintext, sent to the renderer or the model, or logged, and they are redacted from command and tool output.
   - The renderer runs sandboxed with context isolation, no Node access and a strict Content Security Policy.
   - Requests always go to `https://api.anthropic.com`. `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` from the environment are ignored.
 - **Cost-aware requests.** Prompts are cached, which makes repeated context much cheaper. Tool input is streamed eagerly, so long file writes appear as they're generated. Refusal fallback (`fallbacks: "default"`) is optional and on by default.
@@ -84,14 +138,26 @@ Add these repository secrets (Settings → Secrets and variables → Actions): `
 |---|---|
 | ![approval](docs/approval.png) | ![usage](docs/usage.png) |
 
+## Platform notes and limitations
+
+- **Windows and Linux** have the same features.
+  - Commands run in PowerShell on Windows and bash on Linux.
+  - Process trees are stopped with `taskkill /T` on Windows and process groups on Linux.
+  - Keys use DPAPI on Windows and the desktop keyring on Linux. Without a keyring, Forge refuses to store keys rather than store them in plaintext.
+- **Android** is a remote control. Nothing runs on the phone. Background notifications need Tailscale connectivity to the PC, and battery optimisation can delay them; the app says when.
+- **Plugins:** Forge runs the documented plugin formats listed in [docs/plugins.md](docs/plugins.md). Claude Code-only parts are listed as unsupported for each plugin instead of being silently ignored. These include output styles, status lines, non-command hooks, the `Notification`/`PreCompact`/`SessionEnd` events, and inline `` !`…` `` shell in commands.
+- **Costs** are estimates from published prices. Forge cannot read your Anthropic credit balance.
+- **Quitting Forge** stops running commands and subagents and records them as interrupted; you can retry them after the restart.
+
 ## Develop
 
 ```bash
 npm install
 npm run dev          # Electron + Vite with hot reload
 npm run typecheck
-npm test             # unit tests (agent loop, tools, stores, pricing)
+npm test             # unit tests (agent loop, subagents, worktrees, jobs, MCP/OAuth/K2 mock gateway, plugins, profiles, questions, phone server)
 npm run test:e2e     # drives the real app against a local mock of the Messages API (use xvfb-run on Linux)
+npm run test:gateway # optional: checks a real MCP gateway you configure via FORGE_TEST_GATEWAY_* (see docs/mcp.md)
 npm run dist:win     # build the NSIS installer and portable EXE (on Windows)
 npm run dist:linux   # build the AppImage and .deb (on Linux)
 npm run test:e2e:mobile  # pairs the phone web app (in Chromium at a phone size) with the real desktop app
@@ -102,6 +168,11 @@ Stack: Electron 44, React 19, TypeScript, Vite (electron-vite), and the official
 
 - `src/main/agent/agent.ts`: the agent loop.
 - `src/main/agent/tools.ts`: the tools.
+- `src/main/agent/subagents.ts`, `coord.ts`, `worktree.ts`: subagents, write coordination, rate-limit back-off and git worktrees.
+- `src/main/agent/jobs.ts`, `exec.ts`: the background job manager and process supervisor.
+- `src/main/mcp`: the MCP client, OAuth and the encrypted server store.
+- `src/main/plugins`: marketplaces, plugin components and hooks.
+- `src/main/store`: settings, API profiles (with the legacy-key migration), sessions, subagents and the usage ledger.
 - `src/renderer/src`: the UI (shared by the desktop and Android apps).
 - `src/main/remote`: phone access (Tailscale detection, pairing, device tokens, the HTTP/WebSocket server).
 - `src/renderer/src/remote` + `src/renderer/src/mobile-main.tsx`: the Android app's connection to the PC. The Android shell is a Capacitor project in `mobile/android`.

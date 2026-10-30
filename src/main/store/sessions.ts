@@ -7,12 +7,21 @@ import { readJson, writeFileAtomic } from './fsutil'
 
 const ID_RE = /^[0-9a-f-]{36}$/
 
+/** Main-agent requests + legacy inline subagents + every persistent subagent (no double counting). */
+export function sessionCost(s: Session): number {
+  const main = s.usage.reduce((sum, u) => sum + (u.cost ?? 0), 0)
+  const legacy = Object.values(s.toolMeta ?? {}).reduce((sum, m) => sum + (m.subagent?.cost ?? 0), 0)
+  return main + legacy + (s.subagentCost ?? 0)
+}
+
 /** One JSON file per session under <dataDir>/sessions. */
 export class SessionStore {
   private readonly dir: string
   private cache = new Map<string, Session>()
   // Serialize writes per session so overlapping saves can't reorder.
   private writeChains = new Map<string, Promise<void>>()
+  /** ids deleted in this app session (ids are random UUIDs, never reused) */
+  private deleted = new Set<string>()
 
   constructor(dataDir: string) {
     this.dir = join(dataDir, 'sessions')
@@ -23,7 +32,7 @@ export class SessionStore {
     return join(this.dir, `${id}.json`)
   }
 
-  async create(opts: { projectDir: string | null; model: string; effort: Effort }): Promise<Session> {
+  async create(opts: { projectDir: string | null; model: string; effort: Effort; profileId?: string | null }): Promise<Session> {
     const now = Date.now()
     const s: Session = {
       id: randomUUID(),
@@ -33,9 +42,11 @@ export class SessionStore {
       projectDir: opts.projectDir,
       model: opts.model,
       effort: opts.effort,
+      profileId: opts.profileId ?? null,
       messages: [],
       toolMeta: {},
-      usage: []
+      usage: [],
+      subagentCost: 0
     }
     this.cache.set(s.id, s)
     await this.save(s)
@@ -47,14 +58,20 @@ export class SessionStore {
     if (cached) return cached
     const s = await readJson<Session>(this.path(id))
     if (s) {
+      // sessions saved by older Forge versions lack the newer fields
       s.toolMeta ??= {}
       s.usage ??= []
+      s.profileId ??= null
+      s.subagentCost ??= 0
+      s.pendingQuestion ??= null
       this.cache.set(id, s)
     }
     return s
   }
 
   async save(s: Session): Promise<void> {
+    // a run that was still unwinding when its session was deleted must not recreate the file
+    if (this.deleted.has(s.id)) return
     s.updatedAt = Date.now()
     this.cache.set(s.id, s)
     const data = JSON.stringify(s)
@@ -72,6 +89,7 @@ export class SessionStore {
   }
 
   async delete(id: string): Promise<void> {
+    this.deleted.add(id)
     await this.writeChains.get(id)?.catch(() => undefined)
     this.cache.delete(id)
     this.writeChains.delete(id)
@@ -100,8 +118,9 @@ export class SessionStore {
           updatedAt: s.updatedAt,
           projectDir: s.projectDir,
           model: s.model,
+          profileId: s.profileId ?? null,
           messageCount: s.messages.length,
-          cost: s.usage.reduce((sum, u) => sum + (u.cost ?? 0), 0)
+          cost: sessionCost(s)
         })
       } catch {
         // skip unreadable/corrupt files instead of breaking the whole list

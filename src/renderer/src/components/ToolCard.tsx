@@ -1,10 +1,12 @@
-import { memo, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ChevronRight, Clock } from 'lucide-react'
-import type { ToolMeta } from '@shared/types'
+import { ArrowUpRight, ChevronRight, Clock } from 'lucide-react'
+import type { JobStatus, JobSummary, SubagentSummary, ToolMeta } from '@shared/types'
+import { modelLabel } from '@shared/models'
 import { DiffView } from './DiffView'
 import { toolDisplay } from './toolInfo'
 import { diffStats, fmtCost, str } from '../lib'
+import { SubagentStatusBadge } from './SubagentStatus'
 
 export interface ToolCardProps {
   name: string
@@ -15,6 +17,52 @@ export interface ToolCardProps {
   meta?: ToolMeta
   state: 'streaming' | 'running' | 'waiting' | 'done' | 'orphan'
   progress?: string[]
+  /** the subagent a task / agent_* call created or addressed */
+  agent?: SubagentSummary
+  onOpenAgent?(id: string): void
+  /** the background command job this call started or addressed (live status) */
+  job?: JobSummary
+  onOpenJobs?(): void
+}
+
+const JOB_LABEL: Record<JobStatus, string> = {
+  running: 'running',
+  completed: 'completed',
+  failed: 'failed',
+  timed_out: 'timed out',
+  cancelled: 'cancelled',
+  interrupted: 'interrupted'
+}
+
+/** Live status of a background job, shown in the conversation that launched it. */
+function JobChip({ job, onOpenJobs }: { job: JobSummary; onOpenJobs?(): void }) {
+  const [, tick] = useState(0)
+  useEffect(() => {
+    if (job.status !== 'running') return
+    const t = setInterval(() => tick((n) => n + 1), 1000)
+    return () => clearInterval(t)
+  }, [job.status])
+  const secs = Math.max(0, Math.round(((job.endedAt ?? Date.now()) - job.startedAt) / 1000))
+  const dur = secs >= 60 ? `${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, '0')}s` : `${secs}s`
+  const cls = job.status === 'running' ? 'running' : job.status === 'completed' ? 'ok' : job.status === 'cancelled' || job.status === 'interrupted' ? 'interrupted' : 'error'
+  return (
+    <div className="tool-agent" data-testid="job-chip">
+      <span className={`badge ${cls}`}>
+        {job.status === 'running' && <span className="pulse-dot" />} job {JOB_LABEL[job.status]}
+      </span>
+      <span className="muted truncate">
+        {job.id} · {dur}
+        {job.exitCode !== null ? ` · exit ${job.exitCode}` : ''}
+        {job.status === 'running' ? ` · limit ${Math.round(job.maxRuntimeSec / 60)}m` : ''}
+        {job.error ? ` · ${job.error}` : ''}
+      </span>
+      {onOpenJobs && (
+        <button className="btn sm" onClick={onOpenJobs} title="Show live output in the Jobs tab">
+          Output <ArrowUpRight size={12} />
+        </button>
+      )}
+    </div>
+  )
 }
 
 function inputPreview(name: string, input: Record<string, unknown>): string | null {
@@ -26,7 +74,7 @@ function inputPreview(name: string, input: Record<string, unknown>): string | nu
   return keys.length ? JSON.stringify(input, null, 2) : null
 }
 
-export const ToolCard = memo(function ToolCard({ name, input, partialInput, result, meta, state, progress }: ToolCardProps) {
+export const ToolCard = memo(function ToolCard({ name, input, partialInput, result, meta, state, progress, agent, onOpenAgent, job, onOpenJobs }: ToolCardProps) {
   const d = toolDisplay(name, input)
   const status = state === 'done' ? (meta?.status ?? (result?.isError ? 'error' : 'ok')) : state
   const autoOpen = (name === 'edit_file' || name === 'write_file') && !!meta?.diff
@@ -72,7 +120,7 @@ export const ToolCard = memo(function ToolCard({ name, input, partialInput, resu
             <span className="diff-stat-add">+{stats.add}</span> <span className="diff-stat-del">−{stats.del}</span>
           </span>
         )}
-        {meta?.jobId && (
+        {meta?.jobId && !job && (
           <span className="tool-name" title="Background job id (see the Jobs tab in the side panel)">
             {meta.jobId}
           </span>
@@ -85,6 +133,20 @@ export const ToolCard = memo(function ToolCard({ name, input, partialInput, resu
         {badge}
         <ChevronRight size={14} style={{ color: 'var(--text-3)', transform: isOpen ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }} />
       </button>
+      {agent && name === 'task' && (
+        <div className="tool-agent">
+          <SubagentStatusBadge status={agent.status} waitingFor={agent.waitingFor} />
+          <span className="muted truncate">
+            {modelLabel(agent.model)} · {agent.mode === 'background' ? 'background' : 'waits'} · {agent.strategy} · {agent.steps}/{agent.maxSteps} steps · {fmtCost(agent.cost)}
+          </span>
+          {onOpenAgent && (
+            <button className="btn sm" onClick={() => onOpenAgent(agent.id)} title="Show this subagent's conversation">
+              Open conversation <ArrowUpRight size={12} />
+            </button>
+          )}
+        </div>
+      )}
+      {job && job.background && <JobChip job={job} onOpenJobs={onOpenJobs} />}
       <AnimatePresence initial={false}>
         {isOpen && (
           <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.18 }} style={{ overflow: 'hidden' }}>
