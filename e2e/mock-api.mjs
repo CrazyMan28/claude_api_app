@@ -146,6 +146,16 @@ export function startMockApi() {
         return
       }
 
+      // --- a long-running background job (stopped by the user from the Jobs panel)
+      if (lastUserText.includes('Start a long job')) {
+        if (!params.messages.some((m) => hasResultFor(m, 'toolu_long'))) {
+          streamMessage(res, [{ type: 'tool_use', id: 'toolu_long', name: 'run_command', input: { command: `node -e "console.log('long-job-started'); setTimeout(() => {}, 600000)"`, run_in_background: true, max_runtime_seconds: 900 } }], 'tool_use')
+        } else {
+          streamMessage(res, [{ type: 'text', text: 'Long job started.' }], 'end_turn')
+        }
+        return
+      }
+
       // --- a plain turn used to check which API profile a session bills to
       if (lastUserText.includes('Profile check')) {
         streamMessage(res, [{ type: 'text', text: 'Profile check done.' }], 'end_turn')
