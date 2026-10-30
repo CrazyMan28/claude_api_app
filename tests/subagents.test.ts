@@ -472,6 +472,79 @@ describe('persistence, usage and limits', () => {
     expect((await afterRestart.get(crashed.id))!.error).toMatch(/Retry/)
   })
 
+  it('hands background reports that were never delivered before a restart to the main agent, once, without a surprise run', async () => {
+    const s = await newSession()
+    const base = (await (async () => {
+      const streamer = router([() => task('t', { description: 'seed', prompt: 'SEED' }), () => text('done')], { SEED: [() => text('seeded', 'claude-sonnet-5-5')] })
+      await makeAgent(streamer).send(s.id, 'seed')
+      return (await store.listForSession(s.id))[0]!
+    })())!
+    // a background agent that finished but whose report never reached the main agent, and one cut off by the crash
+    const finished: SubagentRecord = { ...base, id: '21111111-2222-4333-8444-555555555555', mode: 'background', status: 'completed', delivered: false, report: 'late findings', description: 'late' }
+    const cut: SubagentRecord = { ...base, id: '31111111-2222-4333-8444-555555555555', mode: 'background', status: 'running', delivered: false, endedAt: null, report: null, description: 'cut' }
+    const disk = new SubagentStore(dataDir)
+    await disk.save(finished)
+    await disk.save(cut)
+    // restart
+    store = new SubagentStore(dataDir)
+    events = []
+    const seen: string[] = []
+    const streamer = router(
+      [
+        (p) => {
+          const t = lastUserText(p)
+          seen.push(t)
+          expect(t).toContain('what did I miss?')
+          expect(t).toContain(`<subagent-result agent_id="${finished.id}" status="completed"`)
+          expect(t).toContain('late findings')
+          expect(t).toContain(`<subagent-result agent_id="${cut.id}" status="interrupted"`)
+          return text('caught up')
+        },
+        () => text('second')
+      ],
+      {}
+    )
+    const agent = makeAgent(streamer)
+    await agent.init()
+    await new Promise((r) => setTimeout(r, 200))
+    expect(runEnds()).toHaveLength(0) // nothing started on its own at launch
+    expect(events.some((e) => e.type === 'notice' && /before Forge restarted/.test(e.message))).toBe(true)
+    await agent.send(s.id, 'what did I miss?')
+    await agent.send(s.id, 'and now?')
+    expect(seen).toHaveLength(1)
+    expect((await store.get(finished.id))!.delivered).toBe(true)
+    expect((await store.get(cut.id))!.delivered).toBe(true)
+    const all = JSON.stringify((await sessions.get(s.id))!.messages)
+    expect(all.split(`agent_id=\\"${finished.id}\\"`).length - 1).toBe(1)
+  })
+
+  it('backs off on a rate limit for every agent of the profile and retries instead of failing', async () => {
+    const { default: Anthropic } = await import('@anthropic-ai/sdk')
+    let n = 0
+    const streamer = router(
+      [
+        () => {
+          n++
+          throw new Anthropic.RateLimitError(429, { type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } }, 'slow down', new Headers({ 'retry-after': '1' }))
+        },
+        () => (n++, text('after the back-off'))
+      ],
+      {}
+    )
+    const agent = makeAgent(streamer)
+    const s = await newSession()
+    const started = Date.now()
+    await agent.send(s.id, 'go')
+    expect(n).toBe(2)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1900) // waited (bounded to at least 2s)
+    expect(runEnds().at(-1)!.status).toBe('completed')
+    expect(events.some((e) => e.type === 'notice' && /all agents of this API profile pause/.test(e.message))).toBe(true)
+    // the gate is shared: another agent on the same profile would have waited too
+    agent.rateGate.pause(settings.profiles.defaultId(), 300)
+    expect(agent.rateGate.remaining(settings.profiles.defaultId())).toBeGreaterThan(0)
+    expect(agent.rateGate.remaining('another-profile')).toBe(0)
+  })
+
   it('attributes usage per agent without double counting and counts subagents against limits', async () => {
     const streamer = router([() => task('t', { description: 'spender', prompt: 'SPEND' }), () => text('done')], {
       SPEND: [() => message([{ type: 'tool_use', id: 'l', name: 'list_dir', input: {} }], 'tool_use', { model: 'claude-sonnet-5-5' }), () => text('spent', 'claude-sonnet-5-5')]
@@ -533,6 +606,7 @@ describe('persistence, usage and limits', () => {
     expect(profilesUsed).toEqual([work, work])
     expect((await store.listForSession(s.id))[0]!.profileId).toBe(work)
     expect(ledger.summary(new Date(), (id) => settings.profiles.name(id) ?? '?').byProfile.map((p) => [p.name, p.requests])).toEqual([['Work', 3]])
+    expect(ledger.sessionUsage(s.id, (id) => settings.profiles.name(id) ?? '?').byProfile.map((p) => [p.name, p.requests])).toEqual([['Work', 3]])
     await settings.profiles.delete(work)
     await expect(agent.send(s.id, 'again')).rejects.toThrow(/profile was removed/)
   })

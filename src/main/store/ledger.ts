@@ -141,9 +141,10 @@ export class Ledger {
     return this.spentBySubagentsInSession(scope.subagentsOf) + this.reserved((r) => r.sessionId === scope.subagentsOf && r.agentId !== null)
   }
 
-  sessionUsage(sessionId: string): SessionUsage {
-    const out: SessionUsage = { total: bucket(), main: bucket(), subagents: bucket(), byAgent: {}, byModel: [] }
+  sessionUsage(sessionId: string, profileName: (id: string | null) => string = (id) => id ?? 'Default'): SessionUsage {
+    const out: SessionUsage = { total: bucket(), main: bucket(), subagents: bucket(), byAgent: {}, byModel: [], byProfile: [] }
     const models = new Map<string, { model: string; cost: number; requests: number }>()
+    const profiles = new Map<string, { profileId: string | null; name: string; cost: number; requests: number }>()
     for (const e of this.entries) {
       if (e.sessionId !== sessionId) continue
       add(out.total, e)
@@ -159,8 +160,14 @@ export class Ledger {
       m.cost += e.cost ?? 0
       m.requests++
       models.set(e.model, m)
+      const pid = e.profileId ?? null
+      const p = profiles.get(pid ?? '__legacy__') ?? { profileId: pid, name: pid ? profileName(pid) : 'Before API profiles', cost: 0, requests: 0 }
+      p.cost += e.cost ?? 0
+      p.requests++
+      profiles.set(pid ?? '__legacy__', p)
     }
     out.byModel = [...models.values()].sort((a, b) => b.cost - a.cost)
+    out.byProfile = [...profiles.values()].sort((a, b) => b.cost - a.cost)
     return out
   }
 

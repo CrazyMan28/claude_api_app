@@ -36,7 +36,7 @@ import {
   type ToolEnv,
   type ToolOutput
 } from './tools'
-import { WriteCoordinator } from './coord'
+import { RateGate, WriteCoordinator } from './coord'
 import { NO_HOOKS, type HookRunner, type McpToolProvider, type PluginRuntime } from './runtime'
 import { SubagentManager } from './subagents'
 import { JobManager } from './jobs'
@@ -78,8 +78,8 @@ export interface AgentDeps {
   worktreeRoot?: string
   mcp?: McpToolProvider
   plugins?: PluginRuntime
-  /** model ids the profile's key can use (from its last test); null when unknown */
-  profileModels?(profileId: string | null): string[] | null
+  /** model ids the profile's key can use (cached, fetched on demand); null when unknown */
+  profileModels?(profileId: string | null): string[] | null | Promise<string[] | null>
   /** an ask_user_question card is waiting: notify paired phones */
   onQuestion?(q: PendingQuestion): void
   /** where background job records and output logs live (default: a fresh temp folder) */
@@ -119,6 +119,26 @@ function estimateRequestCost(model: string, system: string, messages: ApiMessage
   let chars = system.length
   for (const m of messages) chars += typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content).length
   return estimateCost(model, { input: Math.ceil(chars / 4), output: 4000, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }) ?? 0
+}
+
+/** Extra back-off rounds (on top of the SDK's retries) for 429 / 529 before a run fails. */
+const RATE_RETRIES = 4
+
+function isRateLimited(err: unknown): boolean {
+  return err instanceof Anthropic.RateLimitError || (err instanceof Anthropic.APIError && err.status === 529)
+}
+
+/** Honour retry-after (seconds or HTTP date), else exponential back-off; bounded to 2s..120s. */
+export function retryAfterMs(err: unknown, round: number): number {
+  const h = err instanceof Anthropic.APIError ? err.headers : undefined
+  const raw = h?.get?.('retry-after') ?? null
+  let ms = NaN
+  if (raw) {
+    const secs = Number(raw)
+    ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(raw) - Date.now()
+  }
+  if (!Number.isFinite(ms) || ms <= 0) ms = 5000 * 2 ** (round - 1)
+  return Math.min(120_000, Math.max(2000, ms))
 }
 
 /** Text blocks marking a system-generated user turn (subagent results etc.). */
@@ -173,6 +193,8 @@ export class Agent {
   private orphanQuestions = new Map<string, PendingQuestion>()
   readonly platform: string
   readonly coord = new WriteCoordinator()
+  /** shared per-profile API back-off (rate limits / overload) */
+  readonly rateGate = new RateGate()
   readonly subagents: SubagentManager
   readonly jobs: JobManager
   readonly worktreeRoot: string
@@ -206,6 +228,10 @@ export class Agent {
   async init(): Promise<void> {
     const fixed = await this.deps.subagentStore.recoverInterrupted()
     for (const r of fixed) this.subagents.emitUpdate(r)
+    // undelivered background reports wait for the main agent's next message (no surprise runs at launch)
+    for (const sid of await this.subagents.recoverInbox()) {
+      this.deps.emit(sid, { type: 'notice', level: 'info', message: 'Background subagent results from before Forge restarted are waiting. They will be handed to Claude with your next message (or press Continue).' })
+    }
     for (const j of await this.jobs.load()) this.deps.emit(j.sessionId, { type: 'job_update', job: j })
     for (const s of await this.deps.sessions.list()) {
       const full = await this.deps.sessions.get(s.id).catch(() => null)
@@ -670,9 +696,18 @@ export class Agent {
     return params
   }
 
-  /** One streamed request, retrying (max twice) only when a tool input arrived as unparseable JSON. */
+  /**
+   * One streamed request. Retries (max twice) when a tool input arrived as unparseable JSON, and
+   * when the API is rate limited / overloaded even after the SDK's own retries: then every agent
+   * on the same API profile backs off together (shared RateGate) before trying again.
+   */
   private async request(o: LoopOptions, tools: AnyTool[], partial: Map<number, string>): Promise<BetaMessage> {
+    let rateRetries = 0
     for (let attempt = 0; ; attempt++) {
+      if (this.rateGate.remaining(o.profileId) > 0) {
+        o.emit({ type: 'notice', level: 'info', message: `Waiting ${Math.ceil(this.rateGate.remaining(o.profileId) / 1000)}s for the API rate limit${o.agent.isMain ? '' : ` (${o.agent.label})`}…` })
+        await this.rateGate.wait(o.profileId, o.signal)
+      }
       o.emit({ type: 'stream_start', model: o.model })
       partial.clear()
       try {
@@ -698,6 +733,14 @@ export class Agent {
         if (err instanceof Anthropic.BadRequestError && /fallback/i.test(err.message) && !this.fallbackRejected.has(o.model) && this.buildParams(o, tools).fallbacks) {
           this.fallbackRejected.add(o.model)
           o.emit({ type: 'notice', level: 'warn', message: 'The API rejected the refusal-fallback option for this model; continuing without it.' })
+          continue
+        }
+        if (!isAbort(err, o.signal) && isRateLimited(err) && rateRetries < RATE_RETRIES) {
+          rateRetries++
+          attempt--
+          const ms = retryAfterMs(err, rateRetries)
+          this.rateGate.pause(o.profileId, ms)
+          o.emit({ type: 'notice', level: 'warn', message: `The API is ${(err as InstanceType<typeof Anthropic.APIError>).status === 429 ? 'rate limiting requests' : 'overloaded'}; all agents of this API profile pause for ${Math.ceil(ms / 1000)}s, then retry (${rateRetries}/${RATE_RETRIES}).` })
           continue
         }
         if (err instanceof Anthropic.APIError || isAbort(err, o.signal) || attempt >= 2) throw err

@@ -188,7 +188,7 @@ public class ForgeNotifyService extends Service {
         String refId = it.optString("refId");
         int id = ("forge:" + refId).hashCode();
         NotificationManagerCompat nm = NotificationManagerCompat.from(this);
-        if ("question_resolved".equals(kind)) {
+        if ("question_resolved".equals(kind) || "approval_resolved".equals(kind)) {
             nm.cancel(id);
             return;
         }

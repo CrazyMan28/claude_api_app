@@ -57,6 +57,44 @@ export class Semaphore {
   }
 }
 
+/**
+ * Shared API back-off per profile. When one agent is rate limited (429) or the API is
+ * overloaded (529) even after the SDK's own retries, every agent using that profile (the main
+ * agent and all its subagents) waits until the back-off ends instead of hammering the API.
+ */
+export class RateGate {
+  private until = new Map<string, number>()
+
+  /** milliseconds until requests on this profile may start again (0 = now) */
+  remaining(profile: string | null): number {
+    return Math.max(0, (this.until.get(profile ?? '') ?? 0) - Date.now())
+  }
+
+  /** Extend the back-off for this profile (never shortens one that is already longer). */
+  pause(profile: string | null, ms: number): void {
+    const k = profile ?? ''
+    this.until.set(k, Math.max(this.until.get(k) ?? 0, Date.now() + ms))
+  }
+
+  /** Wait out the current back-off (abortable). Loops if another agent extends it meanwhile. */
+  async wait(profile: string | null, signal: AbortSignal): Promise<void> {
+    for (let ms = this.remaining(profile); ms > 0; ms = this.remaining(profile)) {
+      await new Promise<void>((resolveWait, reject) => {
+        if (signal.aborted) return reject(abortError())
+        const onAbort = (): void => {
+          clearTimeout(t)
+          reject(abortError())
+        }
+        const t = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort)
+          resolveWait()
+        }, ms)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+  }
+}
+
 const norm = (p: string): string => {
   const r = resolve(p)
   return process.platform === 'win32' ? r.toLowerCase() : r

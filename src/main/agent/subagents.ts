@@ -132,7 +132,7 @@ export class SubagentManager {
   }
 
   /** Allowlist enforcement: never substitutes a model that was not asked for. */
-  resolveModel(requested: string | undefined, custom: CustomAgentDef | undefined, caller: CallerContext, s: SubagentSettings): { model: string } | { error: string } {
+  async resolveModel(requested: string | undefined, custom: CustomAgentDef | undefined, caller: CallerContext, s: SubagentSettings): Promise<{ model: string } | { error: string }> {
     const allowed = s.allowedModels
     if (!allowed.length) return { error: 'Delegation is disabled: no subagent models are allowed (Settings → Subagents).' }
     let ref = requested?.trim()
@@ -142,8 +142,9 @@ export class SubagentManager {
     if (!model) {
       return { error: `"${ref}" is not an allowed subagent model. Allowed models: ${allowed.map((m) => `${m} (${findModel(m)?.label ?? 'custom'})`).join(', ')}. Choose one of those; Forge never substitutes a different model.` }
     }
-    const available = this.host.deps.profileModels?.(caller.profileId)
-    if (available && available.length && !available.includes(model)) {
+    // Availability is checked against the session's own API profile (its key's model list).
+    const available = await Promise.resolve(this.host.deps.profileModels?.(caller.profileId) ?? null).catch(() => null)
+    if (available && available.length && !available.some((id) => id === model || id.startsWith(`${model}-`))) {
       return { error: `${model} is on the allowlist but this session's API profile cannot use it (it is not in the profile's model list). Choose another allowed model.` }
     }
     return { model }
@@ -193,7 +194,7 @@ export class SubagentManager {
         return err(`Unknown agent_type "${args.agentType}".${names.length ? ` Available: ${names.join(', ')}.` : ' No custom agents are installed.'}`)
       }
     }
-    const m = this.resolveModel(args.model, custom, caller, s)
+    const m = await this.resolveModel(args.model, custom, caller, s)
     if ('error' in m) return err(m.error)
     const effort = (args.effort ?? s.defaultEffort) as Effort
     if (!s.allowedEfforts.includes(effort)) return err(`Effort "${effort}" is not allowed for subagents. Allowed: ${s.allowedEfforts.join(', ')}.`)
@@ -538,6 +539,25 @@ export class SubagentManager {
       }
       await slot.resume(signal)
     }
+  }
+
+  /**
+   * Startup: background subagents that ended (or were interrupted by the restart) before their
+   * report reached anyone. Their parents are no longer running, so the main agent of their
+   * session receives them with its next message / Continue (never auto-started at launch).
+   * Returns the session ids that have reports waiting.
+   */
+  async recoverInbox(): Promise<string[]> {
+    const sessions = new Set<string>()
+    for (const r of await this.store.listAll()) {
+      if (r.mode !== 'background' || r.delivered || ACTIVE_STATUSES.has(r.status)) continue
+      const key = this.mainKey(r.sessionId)
+      const list = this.inbox.get(key) ?? []
+      if (!list.includes(r.id)) list.push(r.id)
+      this.inbox.set(key, list)
+      sessions.add(r.sessionId)
+    }
+    return [...sessions]
   }
 
   /** Hand over completed background reports (each exactly once). */

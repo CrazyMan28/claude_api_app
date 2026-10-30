@@ -44,7 +44,7 @@ export type RemoteMessage = { type: 'agent'; sessionId: string; ev: unknown } | 
  * service gets it without the UI being open.
  */
 export interface PhoneNotification {
-  kind: 'question' | 'question_resolved' | 'approval'
+  kind: 'question' | 'question_resolved' | 'approval' | 'approval_resolved'
   sessionId: string
   /** question id / approval request id */
   refId: string

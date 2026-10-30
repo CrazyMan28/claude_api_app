@@ -340,6 +340,8 @@ export interface SessionUsage {
   subagents: UsageBucket
   byAgent: Record<string, UsageBucket>
   byModel: { model: string; cost: number; requests: number }[]
+  /** API profiles this session billed to (a session can switch profiles while idle) */
+  byProfile: { profileId: string | null; name: string; cost: number; requests: number }[]
 }
 
 export type RunEndStatus = 'completed' | 'stopped' | 'error' | 'max_tokens' | 'refusal' | 'limit' | 'max_steps'

@@ -73,7 +73,7 @@ export function SidePanel({ session, settings, running, refreshKey, subagents, j
       <div className="panel-body">
         {tab === 'changes' && <ChangesTab changes={changes} view={view} subagents={view ? [] : subagents} onOpenAgent={onOpenAgent} />}
         {tab === 'git' && (view ? <SubagentGitTab agent={view} refreshKey={refreshKey} sharedDir={session?.projectDir ?? null} running={running} /> : <GitTab dir={session?.projectDir ?? null} running={running} refreshKey={refreshKey} />)}
-        {tab === 'usage' && (view ? <AgentUsageTab agent={view} session={session} settings={settings} refreshKey={refreshKey} /> : <UsageTab session={session} settings={settings} refreshKey={refreshKey} />)}
+        {tab === 'usage' && (view ? <AgentUsageTab agent={view} session={session} settings={settings} refreshKey={refreshKey} subagents={subagents} onOpenAgent={onOpenAgent} /> : <UsageTab session={session} settings={settings} refreshKey={refreshKey} />)}
         {tab === 'subagents' && <SubagentsTab subagents={subagents} selected={view?.id ?? null} onOpenAgent={onOpenAgent} />}
         {tab === 'jobs' && <JobsTab jobs={jobs} view={view} settings={settings} />}
       </div>
@@ -427,6 +427,26 @@ function UsageTab({ session, settings, refreshKey }: { session: Session | null; 
           <span>{fmtCost(sess.subCost, 3)}</span>
         </div>
       </div>
+      {su && su.byModel.length > 0 && (
+        <div className="panel-section">
+          <div className="panel-title">This session by model</div>
+          <div className="kv">
+            {su.byModel.map((m) => (
+              <FragmentRow key={m.model} label={`${modelLabel(m.model)} · ${m.requests} req`} value={fmtCost(m.cost, 3)} />
+            ))}
+          </div>
+        </div>
+      )}
+      {su && su.byProfile && su.byProfile.length > 0 && (
+        <div className="panel-section">
+          <div className="panel-title">This session by API profile</div>
+          <div className="kv" data-testid="session-usage-by-profile">
+            {su.byProfile.map((p) => (
+              <FragmentRow key={p.profileId ?? 'legacy'} label={`${p.name} · ${p.requests} req`} value={fmtCost(p.cost, 3)} />
+            ))}
+          </div>
+        </div>
+      )}
       {settings && (
         <div className="panel-section">
           <div className="panel-title">Spending limits (estimated)</div>
@@ -474,7 +494,26 @@ function UsageTab({ session, settings, refreshKey }: { session: Session | null; 
   )
 }
 
-function AgentUsageTab({ agent, session, settings, refreshKey }: { agent: SubagentRecord; session: Session | null; settings: PublicSettings | null; refreshKey: number }) {
+/** Tool activity of one agent, counted from its own conversation. */
+function activityOf(messages: ApiMessage[], toolMeta: Record<string, ToolMeta>): { calls: number; edits: number; commands: number; failed: number; delegations: number } {
+  const a = { calls: 0, edits: 0, commands: 0, failed: 0, delegations: 0 }
+  for (const m of messages) {
+    if (m.role !== 'assistant' || typeof m.content === 'string') continue
+    for (const b of m.content) {
+      if (b.type !== 'tool_use') continue
+      a.calls++
+      const name = String(b.name)
+      const meta = toolMeta[String(b.id)]
+      if (meta?.diff && meta.status === 'ok') a.edits++
+      if (name === 'run_command') a.commands++
+      if (name === 'task') a.delegations++
+      if (meta && meta.status !== 'ok') a.failed++
+    }
+  }
+  return a
+}
+
+function AgentUsageTab({ agent, session, settings, refreshKey, subagents, onOpenAgent }: { agent: SubagentRecord; session: Session | null; settings: PublicSettings | null; refreshKey: number; subagents: SubagentSummary[]; onOpenAgent(id: string): void }) {
   const [su, setSu] = useState<SessionUsage | null>(null)
   useEffect(() => {
     if (session) void window.forge.sessionUsage(session.id).then(setSu).catch(() => setSu(null))
@@ -483,6 +522,31 @@ function AgentUsageTab({ agent, session, settings, refreshKey }: { agent: Subage
   const dur = agent.startedAt ? (agent.endedAt ?? Date.now()) - agent.startedAt : 0
   const profile = settings?.profiles.find((p) => p.id === agent.profileId)?.name ?? 'default profile'
   const sessionTotal = su ? su.total.cost : null
+  // requests of this agent by model (a server-side fallback can answer with another model)
+  const byModel = useMemo(() => {
+    const m = new Map<string, { model: string; cost: number; requests: number }>()
+    for (const r of agent.usageRecords) {
+      const row = m.get(r.model) ?? { model: r.model, cost: 0, requests: 0 }
+      row.cost += r.cost ?? 0
+      row.requests++
+      m.set(r.model, row)
+    }
+    return [...m.values()].sort((a, b) => b.cost - a.cost)
+  }, [agent.usageRecords])
+  // nested subagents started by this one (any depth): their spend is theirs, shown as a rollup
+  const descendants = useMemo(() => {
+    const out: SubagentSummary[] = []
+    const walk = (pid: string): void => {
+      for (const c of subagents.filter((x) => x.parentId === pid)) {
+        out.push(c)
+        walk(c.id)
+      }
+    }
+    walk(agent.id)
+    return out
+  }, [subagents, agent.id])
+  const nestedCost = descendants.reduce((s, d) => s + (su?.byAgent[d.id]?.cost ?? d.cost ?? 0), 0)
+  const act = useMemo(() => activityOf(agent.messages, agent.toolMeta), [agent.messages, agent.toolMeta])
   return (
     <>
       <BillingNote />
@@ -532,6 +596,44 @@ function AgentUsageTab({ agent, session, settings, refreshKey }: { agent: Subage
           <span>{u.output.toLocaleString()}</span>
         </div>
       </div>
+      {byModel.length > 0 && (
+        <div className="panel-section">
+          <div className="panel-title">Requests by model</div>
+          <div className="kv" data-testid="agent-usage-by-model">
+            {byModel.map((m) => (
+              <FragmentRow key={m.model} label={`${modelLabel(m.model)} · ${m.requests} req`} value={fmtCost(m.cost, 3)} />
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="panel-section">
+        <div className="panel-title">Activity</div>
+        <div className="kv">
+          <span>Tool calls</span>
+          <span>{act.calls}</span>
+          <span>File edits</span>
+          <span>{act.edits}</span>
+          <span>Commands</span>
+          <span>{act.commands}</span>
+          <span>Delegations</span>
+          <span>{act.delegations}</span>
+          <span>Failed / denied</span>
+          <span>{act.failed}</span>
+        </div>
+      </div>
+      {descendants.length > 0 && (
+        <div className="panel-section">
+          <div className="panel-title">Nested subagents</div>
+          <div className="muted" style={{ fontSize: 12 }}>
+            Started by this subagent. Their spend is counted once, under each of them; with this subagent: {fmtCost((agent.cost ?? 0) + nestedCost, 3)}.
+          </div>
+          <div className="kv">
+            {descendants.map((d) => (
+              <FragmentRow key={d.id} label={<button className="link" onClick={() => onOpenAgent(d.id)}>{`${'↳ '.repeat(Math.max(1, d.depth - agent.depth))}${d.description}`}</button>} value={fmtCost(su?.byAgent[d.id]?.cost ?? d.cost, 3)} />
+            ))}
+          </div>
+        </div>
+      )}
       {settings && settings.subagents.limitPerSubagent > 0 && (
         <div className="panel-section">
           <div className="panel-title">Limit</div>
@@ -603,7 +705,7 @@ function SubagentsTab({ subagents, selected, onOpenAgent }: { subagents: Subagen
   )
 }
 
-function FragmentRow({ label, value }: { label: string; value: string }) {
+function FragmentRow({ label, value }: { label: React.ReactNode; value: string }) {
   return (
     <>
       <span>{label}</span>

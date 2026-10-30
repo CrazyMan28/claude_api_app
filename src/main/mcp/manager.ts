@@ -28,7 +28,13 @@ export interface McpManagerOptions {
   version?: string
   /** stdio server stderr lines (for diagnostics; never shown to the model) */
   onStderr?(serverId: string, line: string): void
+  /** first automatic-reconnect delay after a lost connection (doubles per attempt; default 2s) */
+  reconnectBaseMs?: number
 }
+
+/** automatic reconnect attempts after a connection is lost, before waiting for the user (Test) */
+const RECONNECT_ATTEMPTS = 6
+const RECONNECT_MAX_MS = 60_000
 
 const MAX_OUTPUT = 30_000
 const CALL_TIMEOUT_MS = 10 * 60_000
@@ -65,6 +71,9 @@ export class McpManager implements McpToolProvider {
   private connecting = new Map<string, Promise<void>>()
   /** namespaced tool name → original, per server (rebuilt with the tool list) */
   private nameMap = new Map<string, { serverId: string; tool: Tool }>()
+  /** pending automatic reconnects after a lost connection */
+  private reconnects = new Map<string, { attempt: number; timer: NodeJS.Timeout | null }>()
+  private disposed = false
 
   constructor(
     private readonly store: McpStore,
@@ -180,12 +189,15 @@ export class McpManager implements McpToolProvider {
       throw new Error(`${cfg.name}: ${message}`)
     }
     conn.client.onclose = () => {
+      // still registered = nobody asked for this close (server exit, network drop): reconnect
       if (this.conns.get(id) === conn) {
         this.conns.delete(id)
         this.rebuildNames()
-        this.setStatus(id, { state: 'disconnected', error: null })
+        this.setStatus(id, { state: 'disconnected', error: null, toolCount: 0 })
+        this.scheduleReconnect(id)
       }
     }
+    this.reconnects.delete(id)
     conn.client.onerror = (err) => this.setStatus(id, { error: this.describeError(err) })
     conn.client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
       await this.refreshTools(id).catch(() => undefined)
@@ -245,7 +257,50 @@ export class McpManager implements McpToolProvider {
     }
   }
 
+  /**
+   * A connection was lost without anyone asking: reconnect with exponential back-off (never
+   * opens a browser; a server that now needs sign-in or was disabled is left alone).
+   */
+  private scheduleReconnect(id: string): void {
+    if (this.disposed) return
+    const cfg = this.store.get(id)
+    if (!cfg || !cfg.enabled || (cfg.transport === 'stdio' && !cfg.stdioAuthorized)) return
+    const prev = this.reconnects.get(id)
+    if (prev?.timer) return // one already pending
+    const attempt = (prev?.attempt ?? 0) + 1
+    if (attempt > RECONNECT_ATTEMPTS) {
+      this.reconnects.delete(id)
+      this.setStatus(id, { state: 'error', error: `Connection lost and ${RECONNECT_ATTEMPTS} automatic reconnects failed. Press Test to try again.` })
+      return
+    }
+    const delay = Math.min(RECONNECT_MAX_MS, (this.opts.reconnectBaseMs ?? 2000) * 2 ** (attempt - 1))
+    const entry: { attempt: number; timer: NodeJS.Timeout | null } = { attempt, timer: null }
+    entry.timer = setTimeout(() => {
+      entry.timer = null
+      if (this.reconnects.get(id) !== entry || this.disposed) return
+      this.connect(id).then(
+        () => this.reconnects.delete(id),
+        () => {
+          if (this.reconnects.get(id) !== entry) return
+          const st = this.statuses.get(id)?.state
+          if (st === 'needs_auth') this.reconnects.delete(id)
+          else this.scheduleReconnect(id)
+        }
+      )
+    }, delay)
+    entry.timer.unref?.()
+    this.reconnects.set(id, entry)
+    this.setStatus(id, { state: 'disconnected', error: `Connection lost; reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempt}/${RECONNECT_ATTEMPTS})…` })
+  }
+
+  private cancelReconnect(id: string): void {
+    const r = this.reconnects.get(id)
+    if (r?.timer) clearTimeout(r.timer)
+    this.reconnects.delete(id)
+  }
+
   async disconnect(id: string, reason = 'The MCP server was disabled or removed while this call was running.'): Promise<void> {
+    this.cancelReconnect(id)
     const conn = this.conns.get(id)
     this.conns.delete(id)
     this.rebuildNames()
@@ -258,6 +313,8 @@ export class McpManager implements McpToolProvider {
   }
 
   async disposeAll(): Promise<void> {
+    this.disposed = true
+    for (const id of [...this.reconnects.keys()]) this.cancelReconnect(id)
     await Promise.all([...this.conns.keys()].map((id) => this.disconnect(id, 'Forge is shutting down.')))
   }
 
@@ -375,8 +432,9 @@ export class McpManager implements McpToolProvider {
         return { content: `${cfg.name} needs the user to sign in again (Settings → MCP servers). Tell the user.`, isError: true }
       }
       if (!(e instanceof McpError)) {
-        // transport failure: drop the connection so the next call reconnects
+        // transport failure: drop the connection and reconnect in the background
         await this.disconnect(serverId, 'Connection lost.').catch(() => undefined)
+        this.scheduleReconnect(serverId)
       }
       return { content: `MCP tool error from ${cfg.name}: ${this.describeError(e)}`, isError: true }
     } finally {

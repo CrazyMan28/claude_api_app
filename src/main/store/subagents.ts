@@ -129,6 +129,19 @@ export class SubagentStore {
     await fs.rm(this.sessionDir(sessionId), { recursive: true, force: true })
   }
 
+  /** Every persisted record (all sessions). */
+  async listAll(): Promise<SubagentRecord[]> {
+    let sessions: string[] = []
+    try {
+      sessions = await fs.readdir(this.dir)
+    } catch {
+      return []
+    }
+    const out: SubagentRecord[] = []
+    for (const s of sessions) if (ID_RE.test(s)) out.push(...(await this.listForSession(s)))
+    return out
+  }
+
   /**
    * After a restart nothing is running: mark agents that were active as interrupted (their
    * history and worktrees are kept, so they can be inspected and retried).

@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import Anthropic from '@anthropic-ai/sdk'
 import { EFFORTS } from '@shared/models'
-import type { AgentEvent, ApiKeyTestResult, ApprovalDecision, McpServerInput, PendingQuestion, Session, Settings } from '@shared/types'
+import type { AgentEvent, ApiKeyTestResult, ApprovalDecision, ApprovalRequest, McpServerInput, PendingQuestion, Session, Settings } from '@shared/types'
 import { SettingsStore, type SecretCipher } from './store/settings'
 import { SessionStore } from './store/sessions'
 import { Ledger } from './store/ledger'
@@ -49,8 +49,39 @@ let plugins: PluginManager
 let devices: DeviceStore
 let remote: RemoteController
 let mainWindow: BrowserWindow | null = null
-/** model ids each profile's key could list at its last test (used to validate delegation) */
+/** model ids each profile's key can list (used to validate delegation); filled by Test or on demand */
 const profileModels = new Map<string, string[]>()
+const profileModelsFetchedAt = new Map<string, number>()
+const profileModelsInflight = new Map<string, Promise<string[] | null>>()
+const PROFILE_MODELS_TTL_MS = 60 * 60 * 1000
+
+/** The model list of a profile's key: cached for an hour, fetched (bounded) when unknown. Null = unknown. */
+function modelsForProfile(pid: string | null): Promise<string[] | null> {
+  const id = pid ?? settings.profiles.defaultId()
+  if (!id) return Promise.resolve(null)
+  const cached = profileModels.get(id)
+  if (cached && Date.now() - (profileModelsFetchedAt.get(id) ?? 0) < PROFILE_MODELS_TTL_MS) return Promise.resolve(cached)
+  const running = profileModelsInflight.get(id)
+  if (running) return running
+  const key = settings.getApiKey(id)
+  if (!key) return Promise.resolve(cached ?? null)
+  const p = (async () => {
+    try {
+      const client = new Anthropic({ apiKey: key, authToken: null, baseURL: process.env.FORGE_API_BASE_URL || 'https://api.anthropic.com', maxRetries: 1, timeout: 10_000 })
+      const ids: string[] = []
+      for await (const m of client.models.list({ limit: 100 })) ids.push(m.id)
+      profileModels.set(id, ids)
+      profileModelsFetchedAt.set(id, Date.now())
+      return ids
+    } catch {
+      return cached ?? null // unknown: the API itself will reject a model the key cannot use
+    } finally {
+      profileModelsInflight.delete(id)
+    }
+  })()
+  profileModelsInflight.set(id, p)
+  return p
+}
 
 function makeClient(apiKey: string): Anthropic {
   return new Anthropic({
@@ -68,6 +99,24 @@ function emit(sessionId: string, ev: AgentEvent): void {
   mainWindow?.webContents.send('agent:event', sessionId, ev)
   remote?.broadcast({ type: 'agent', sessionId, ev })
   if (ev.type === 'question_resolved') remote?.notify({ kind: 'question_resolved', sessionId, refId: ev.question.id, title: 'Forge', body: 'Question answered' })
+  if (ev.type === 'approval') onApproval(sessionId, ev.request)
+  if (ev.type === 'approval_resolved' && notifiedApprovals.delete(ev.requestId)) remote?.notify({ kind: 'approval_resolved', sessionId, refId: ev.requestId, title: 'Forge', body: 'Approval handled' })
+}
+
+/** approval requests that were pushed to phones (so their notification is withdrawn when handled) */
+const notifiedApprovals = new Set<string>()
+
+/**
+ * An approval is waiting. Phones get a background notification only while nobody is looking at
+ * Forge on the PC (the card is right there otherwise). The phone shows the same approval card
+ * and the same rules apply; nothing about the request changes.
+ */
+function onApproval(sessionId: string, req: ApprovalRequest): void {
+  if (!remote || !settings.get().remote.enabled || devices.list().length === 0) return
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) return
+  notifiedApprovals.add(req.requestId)
+  const who = req.agentName ? ` (${req.agentName})` : ''
+  remote.notify({ kind: 'approval', sessionId, refId: req.requestId, title: 'Forge — Approval needed', body: `${req.summary}${who}` })
 }
 
 /** Tell every client (this window and paired phones) to reload the session list. */
@@ -152,7 +201,10 @@ async function testKey(key: string | null, profileId: string | null): Promise<Ap
     // A 1-token request on the cheapest model confirms the key can actually bill
     // (listing models works even when the organization has no usable credits).
     await client.messages.create({ model: 'claude-haiku-5-5', max_tokens: 32, output_config: { effort: 'low' }, messages: [{ role: 'user', content: 'Reply with OK.' }] })
-    if (profileId) profileModels.set(profileId, ids)
+    if (profileId) {
+      profileModels.set(profileId, ids)
+      profileModelsFetchedAt.set(profileId, Date.now())
+    }
     return { ok: true, message: `Key works. ${ids.length} models available to your organization.`, models: ids }
   } catch (err) {
     return { ok: false, message: describeApiError(err) }
@@ -296,7 +348,7 @@ function buildHandlers(): Handlers {
   handle('subagents:retry', z.tuple([id]), (aid) => agent.subagents.uiRetry(aid))
   handle('subagents:discard', z.tuple([id]), (aid) => agent.subagents.uiDiscard(aid))
   handle('subagents:git', z.tuple([id]), (aid) => agent.subagents.gitView(aid))
-  handle('usage:session', z.tuple([id]), (sid) => ledger.sessionUsage(sid))
+  handle('usage:session', z.tuple([id]), (sid) => ledger.sessionUsage(sid, (pid) => settings.profiles.name(pid) ?? 'Removed profile'))
   const jobId = z.string().regex(/^job-[0-9a-f]{8}$/)
   handle('jobs:list', z.tuple([id]), (sid) => agent.jobs.list(sid))
   handle('jobs:output', z.tuple([jobId, z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional()]), (jid, offset) => agent.jobs.output(jid, { offset, maxChars: 100_000 }))
@@ -455,7 +507,7 @@ app.whenReady().then(async () => {
     secrets: () => [...settings.profiles.list().map((p) => settings.getApiKey(p.id) ?? ''), ...mcpStore.allSecretValues()].filter((s) => s.length >= 8),
     mcp,
     plugins,
-    profileModels: (pid) => profileModels.get(pid ?? settings.profiles.defaultId() ?? '') ?? null,
+    profileModels: (pid) => modelsForProfile(pid),
     onQuestion,
     streamer: (profileId) => {
       const key = settings.getApiKey(profileId)
@@ -483,6 +535,8 @@ app.whenReady().then(async () => {
     ...(remoteLoopbackForTests ? { findAddress: () => '127.0.0.1', dnsName: async () => null, allowPeer: (a) => a === '127.0.0.1' || a === '::ffff:127.0.0.1' } : {})
   })
   remote.watch()
+  // questions still waiting from before the restart: queue their phone notification again
+  for (const q of agent.pendingQuestions()) onQuestion(q)
   registerIpc(handlers)
   createWindow()
   // connect enabled MCP servers in the background (never opens a browser)

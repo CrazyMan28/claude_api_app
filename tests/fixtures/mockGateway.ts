@@ -22,6 +22,8 @@ export interface MockGatewayOptions {
   /** require Authorization: Bearer <static> instead of OAuth */
   staticBearer?: string
   accessTtlSeconds?: number
+  /** listen on this port (to simulate a server coming back after an outage); default: any free port */
+  port?: number
 }
 
 export interface MockGateway {
@@ -206,7 +208,7 @@ export async function startMockGateway(o: MockGatewayOptions = {}): Promise<Mock
       if (!res.headersSent) json(res, 500, { error: String(e) })
     })
   })
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  await new Promise<void>((r) => server.listen(o.port ?? 0, '127.0.0.1', r))
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
   return {
     base,

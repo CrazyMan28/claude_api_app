@@ -14,13 +14,14 @@ afterEach(async () => {
   for (const c of cleanup.splice(0)) await c().catch(() => undefined)
 })
 
-async function setup(gw: MockGateway, opts: { openExternal?: (url: string) => Promise<void> } = {}) {
+async function setup(gw: MockGateway, opts: { openExternal?: (url: string) => Promise<void>; reconnectBaseMs?: number } = {}) {
   const dir = tempDir('forge-mcp-')
   const store = new McpStore(dir, fakeCipher)
   await store.load()
   const opened: string[] = []
   const mgr = new McpManager(store, {
     onChange: () => {},
+    reconnectBaseMs: opts.reconnectBaseMs,
     openExternal: opts.openExternal ?? (async (url) => {
       opened.push(url)
       await browserApprove(url)
@@ -87,6 +88,32 @@ describe('MCP over Streamable HTTP', () => {
     const down = await executeTool(create, { title: 'x' }, ctx())
     expect(down.isError).toBe(true)
     expect(down.content).toMatch(/MCP tool error|Could not reach|not connected/)
+  })
+
+  it('reconnects automatically (with back-off) when the server comes back, but not after a deliberate disconnect', async () => {
+    const gw = await startMockGateway()
+    const port = Number(new URL(gw.base).port)
+    const { store, mgr } = await setup(gw, { reconnectBaseMs: 100 })
+    const s = await store.save(input(gw.url))
+    await mgr.connect(s.id)
+    const list = () => mgr.toolsFor('/p').find((t) => t.name.endsWith('list_products'))!
+    const tool = list()
+    await gw.close()
+    const down = await executeTool(tool, {}, ctx())
+    expect(down.isError).toBe(true)
+    expect(mgr.view(s.id).status.state).not.toBe('connected')
+    await waitFor(() => /reconnecting/.test(mgr.view(s.id).status.error ?? '') || mgr.view(s.id).status.state === 'error', 5000)
+    // the server is back on the same address: Forge reconnects by itself
+    const gw2 = await startMockGateway({ port })
+    cleanup.push(() => gw2.close())
+    await waitFor(() => mgr.view(s.id).status.state === 'connected', 15_000)
+    const again = await executeTool(list(), {}, ctx())
+    expect(again.isError).toBeFalsy()
+    expect(again.content).toContain('Helm')
+    // a deliberate disconnect (disable / remove / sign out) never triggers a reconnect
+    await mgr.disconnect(s.id)
+    await new Promise((r) => setTimeout(r, 600))
+    expect(mgr.isConnected(s.id)).toBe(false)
   })
 
   it('cancels an in-flight call when the agent is stopped, and when the server is disabled', async () => {
