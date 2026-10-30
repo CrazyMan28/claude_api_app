@@ -106,7 +106,7 @@ describe('MCP over Streamable HTTP', () => {
     // the server is back on the same address: Forge reconnects by itself
     const gw2 = await startMockGateway({ port })
     cleanup.push(() => gw2.close())
-    await waitFor(() => mgr.view(s.id).status.state === 'connected', 15_000)
+    await waitFor(() => mgr.view(s.id).status.state === 'connected' && !!mgr.toolsFor('/p').find((t) => t.name.endsWith('list_products')), 15_000)
     const again = await executeTool(list(), {}, ctx())
     expect(again.isError).toBeFalsy()
     expect(again.content).toContain('Helm')
