@@ -2,7 +2,8 @@
 // drives it like a user and saves screenshots to e2e/screenshots.
 // Run: npm run build && xvfb-run -a node e2e/ui.e2e.mjs
 import { _electron as electron } from 'playwright-core'
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, existsSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,13 +20,13 @@ const userData = mkdtempSync(join(tmpdir(), 'forge-e2e-data-'))
 const project = mkdtempSync(join(tmpdir(), 'forge-e2e-proj-'))
 const mock = await startMockApi()
 
-async function launch() {
+async function launch(dataDir = userData) {
   const app = await electron.launch({
     executablePath: electronPath,
     args: [join(root, 'out/main/index.js'), '--password-store=basic', '--no-sandbox'],
     env: {
       ...process.env,
-      FORGE_USER_DATA: userData,
+      FORGE_USER_DATA: dataDir,
       FORGE_API_BASE_URL: `http://127.0.0.1:${mock.port}`,
       FORGE_E2E_PROJECT_DIR: project,
       // Linux CI has no keyring; on Windows the real DPAPI-backed safeStorage is exercised.
@@ -150,7 +151,135 @@ await win.click('.session-item.active button[title="Delete"]')
 await win.waitForFunction(() => document.querySelectorAll('.session-item').length === 1)
 step('session created and deleted')
 
+// ---- subagents: delegate, click the subagent to switch the central chat, come back
+await win.waitForSelector('.session-item.active:has-text("Hello script")')
+await win.fill('.composer textarea', 'Delegate a review of hello.py')
+await win.keyboard.press('Enter')
+await win.waitForSelector('text=The subagent says hello.py looks correct.', { timeout: 20000 })
+const subReq = mock.requests.find((r) => r.params.stream && (r.params.system ?? []).some((b) => b.text.includes('You are a subagent')))
+assert.equal(subReq.params.model, 'claude-sonnet-5-5', 'the main agent picked an allowed model for the subagent')
+assert.ok(subReq.params.tools.some((t) => t.name === 'write_file'), 'subagents inherit the edit tools')
+assert.ok(!subReq.params.tools.some((t) => t.name === 'ask_user_question'), 'subagents never get ask_user_question')
+await win.waitForSelector('.tool-agent:has-text("Open conversation")')
+step('main agent delegated to a Sonnet subagent and used its report')
+if (!(await win.locator('.side-panel').count())) await win.click('button[title="Toggle side panel (Ctrl+B)"]')
+await win.click('.tab:has-text("Subagents")')
+await win.waitForSelector('[data-testid="subagent-list"] .agent-row:has-text("Review hello.py")')
+await win.waitForSelector('.agent-row:has-text("Review hello.py") [data-status="completed"]')
+await win.screenshot({ path: join(shots, '09-subagents-tab.png') })
+step('Subagents tab lists the subagent with model, status, duration and cost')
+await win.click('.agent-row:has-text("Review hello.py")')
+await win.waitForSelector('[data-testid="subagent-banner"] >> text=Return to Main Agent')
+await win.waitForSelector('.chat-scroll.agent-view >> text=Review: hello.py looks correct. No bugs found.')
+await win.waitForSelector('.chat-scroll.agent-view >> text=Instructions from the main agent')
+await win.waitForSelector('.chat-scroll.agent-view .tool:has-text("hello.py")')
+assert.equal(await win.locator('.chat-scroll.agent-view >> text=The subagent says hello.py looks correct.').count(), 0, 'the main conversation is replaced, not mixed in')
+await win.waitForSelector('.composer textarea[placeholder*="viewing a subagent"]')
+await win.screenshot({ path: join(shots, '10-subagent-conversation.png') })
+step('clicking the subagent replaces the central chat with its own conversation')
+await win.click('.tab:has-text("Changes")')
+await win.waitForSelector('.panel-scope:has-text("Review hello.py")')
+await win.waitForSelector('text=This subagent has not edited any files.')
+await win.click('.tab:has-text("Usage")')
+await win.waitForSelector('.stat-card:has-text("This subagent")')
+await win.waitForSelector('.kv:has-text("Claude Sonnet 5.5")')
+await win.click('.tab:has-text("Git")')
+await win.waitForSelector('text=Git activity by this subagent')
+await win.screenshot({ path: join(shots, '11-subagent-usage.png') })
+step('Changes, Git and Usage show the selected subagent')
+await win.click('button:has-text("Return to Main Agent")')
+await win.waitForSelector('[data-testid="subagent-banner"]', { state: 'detached' })
+await win.waitForSelector('text=The subagent says hello.py looks correct.')
+await win.click('.tab:has-text("Changes")')
+await win.waitForSelector('.file-row:has-text("hello.py")')
+step('Return to Main Agent restores the main conversation and panels')
+// the task card links to the same conversation
+await win.click('.tool-agent button:has-text("Open conversation")')
+await win.waitForSelector('[data-testid="subagent-banner"]')
+await win.click('button:has-text("Return to Main Agent")')
+await win.waitForSelector('[data-testid="subagent-banner"]', { state: 'detached' })
+
+// ---- ask_user_question
+await win.fill('.composer textarea', 'Ask me something about the script')
+await win.keyboard.press('Enter')
+await win.waitForSelector('[data-testid="question-card"]', { timeout: 15000 })
+assert.match(await win.textContent('[data-testid="question-card"]'), /Which language should the script use\?/)
+await win.click('[data-testid="question-card"] button:has-text("Submit")')
+await win.waitForSelector('.q-error:has-text("Please answer")')
+await win.screenshot({ path: join(shots, '12-question-card.png') })
+await win.click('.q-option:has-text("Python")')
+await win.click('.q-option:has-text("Tests")')
+await win.click('[data-testid="question-card"] button:has-text("Submit")')
+await win.waitForSelector('[data-testid="question-card"]', { state: 'detached' })
+await win.waitForSelector('text=You chose Python.', { timeout: 15000 })
+step('question card validates, submits once and resumes the run')
+
+// ---- settings sections
+await win.click('button[title="Settings (Ctrl+,)"]')
+await win.click('.settings-tab[data-tab="profiles"]')
+await win.waitForSelector('[data-testid="profile-card"]:has-text("Personal")')
+await win.click('.settings-tab[data-tab="subagents"]')
+await win.waitForSelector('[data-testid="subagent-settings"] .check-chip:has-text("Claude Opus 5.5")')
+await win.screenshot({ path: join(shots, '13-settings-subagents.png') })
+await win.click('.settings-tab[data-tab="mcp"]')
+await win.click('button:has-text("Add MCP server")')
+await win.click('.mcp-form button:has-text("K2 MCPGateway")')
+await win.waitForSelector('.mcp-form >> text=X-Gateway-Token')
+await win.screenshot({ path: join(shots, '14-settings-mcp-k2.png') })
+await win.click('.mcp-form button:has-text("Cancel")')
+await win.click('.settings-tab[data-tab="plugins"]')
+await win.waitForSelector('[data-testid="plugin-settings"]')
+await win.screenshot({ path: join(shots, '15-settings-plugins.png') })
+await win.keyboard.press('Escape')
+step('settings: API profiles, subagents, MCP (K2 preset) and plugins sections render')
+
 await app.close()
+
+// ---- upgrading an older Forge: single legacy key, old settings, sessions and usage
+const legacyData = mkdtempSync(join(tmpdir(), 'forge-e2e-legacy-'))
+const legacyKey = 'sk-ant-api03-e2e-test-key-0000000000'
+if (process.platform === 'win32') {
+  // real DPAPI, written by Electron's safeStorage like Forge 1.0.x did
+  const r = spawnSync(electronPath, [join(here, 'legacy-key.cjs'), legacyData, legacyKey], { stdio: 'inherit' })
+  assert.equal(r.status, 0, 'legacy key helper failed')
+} else {
+  writeFileSync(join(legacyData, 'api-key.bin'), `forge-test:${Buffer.from(legacyKey).toString('base64')}`)
+}
+const legacyBytes = readFileSync(join(legacyData, 'api-key.bin'))
+writeFileSync(join(legacyData, 'settings.json'), JSON.stringify({ defaultModel: 'claude-opus-5-5', defaultEffort: 'high', approvalMode: 'ask', refusalFallback: true, subagentModel: 'claude-haiku-5-5', subagentEffort: 'low', maxStepsPerRun: 80, limitPerSession: 0, limitDaily: 0, limitMonthly: 0, lastProjectDir: project, remote: { enabled: false, port: 47821 } }))
+mkdirSync(join(legacyData, 'sessions'))
+const oldId = '0d4f2a6c-1b3e-4f5a-9c7d-2e8b6a4c1f0d'
+writeFileSync(join(legacyData, 'sessions', `${oldId}.json`), JSON.stringify({ id: oldId, title: 'Old session from 1.0', createdAt: Date.now() - 86400000, updatedAt: Date.now() - 86400000, projectDir: project, model: 'claude-opus-5-5', effort: 'high', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello from the old version' }] }, { role: 'assistant', content: [{ type: 'text', text: 'Answer saved by Forge 1.0.' }] }], toolMeta: {}, usage: [{ index: 1, model: 'claude-opus-5-5', usage: { input: 1000, output: 500, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }, cost: 0.014, stopReason: 'end_turn' }], lastStop: 'completed' }))
+writeFileSync(join(legacyData, 'usage.jsonl'), JSON.stringify({ ts: Date.now(), sessionId: oldId, model: 'claude-opus-5-5', usage: { input: 1000, output: 500, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }, cost: 0.014 }) + '\n')
+;({ app, win } = await launch(legacyData))
+await win.waitForSelector('[data-testid="migration-prompt"]', { timeout: 15000 })
+assert.match(await win.textContent('[data-testid="migration-prompt"]'), /We noticed you already have a saved API key from an older version of Forge, but it doesn't have a name yet\. What would you like to name it\?/)
+assert.match(await win.textContent('[data-testid="migration-prompt"]'), /sk-ant-api…0000/)
+await win.screenshot({ path: join(shots, '16-migration-prompt.png') })
+await win.fill('[data-testid="migration-prompt"] input', 'Voidcraft')
+await win.click('[data-testid="migration-prompt"] button:has-text("Save name")')
+await win.waitForSelector('[data-testid="migration-prompt"]', { state: 'detached' })
+await win.waitForSelector('.session-item:has-text("Old session from 1.0")')
+await win.waitForSelector('text=Answer saved by Forge 1.0.')
+await win.waitForSelector('.key-status:has-text("Voidcraft")')
+assert.ok(readFileSync(join(legacyData, 'api-key.bin')).equals(legacyBytes), 'the legacy key file is left untouched')
+step('upgrade: legacy key imported without re-entry, named via the one-time prompt; old sessions kept')
+// the imported key works without being entered again
+await win.fill('.composer textarea', 'Delegate a review after the upgrade')
+await win.keyboard.press('Enter')
+await win.waitForSelector('text=The subagent says hello.py looks correct.', { timeout: 20000 })
+await win.click('button[title="Settings (Ctrl+,)"]')
+await win.click('.settings-tab[data-tab="subagents"]')
+assert.equal(await win.inputValue('[data-testid="subagent-settings"] select >> nth=0'), 'claude-haiku-5-5', 'old subagent model carried over')
+await win.keyboard.press('Escape')
+await app.close()
+;({ app, win } = await launch(legacyData))
+await win.waitForSelector('.session-item:has-text("Old session from 1.0")', { timeout: 15000 })
+await win.waitForTimeout(800)
+assert.equal(await win.locator('[data-testid="migration-prompt"]').count(), 0, 'the naming prompt is one-time')
+step('upgrade: the imported key works, the old subagent model carried over, and the prompt does not return')
+await app.close()
+
 mock.server.close()
 assert.ok(existsSync(join(shots, '05-conversation.png')))
 console.log('\nE2E PASSED')

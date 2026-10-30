@@ -79,7 +79,41 @@ export function startMockApi() {
       }
       const last = params.messages.at(-1)
       const userTexts = params.messages.filter((m) => m.role === 'user' && Array.isArray(m.content)).flatMap((m) => m.content.filter((b) => b.type === 'text').map((b) => b.text))
-      const lastUserText = userTexts.filter((t) => !t.startsWith('Continue from where')).at(-1) ?? ''
+      const lastUserText = userTexts.filter((t) => !t.startsWith('Continue from where') && !t.startsWith('<')).at(-1) ?? ''
+      const system = (params.system ?? []).map((b) => b.text).join('\n')
+      const results = (msg) => (Array.isArray(msg?.content) ? msg.content.filter((b) => b.type === 'tool_result') : [])
+
+      // --- a subagent's own requests (recognised by its system prompt)
+      if (system.includes('You are a subagent')) {
+        if (!hasResultFor(last, 'toolu_sub_read')) {
+          streamMessage(res, [{ type: 'thinking', thinking: 'Let me read the file under review.' }, { type: 'tool_use', id: 'toolu_sub_read', name: 'read_file', input: { path: 'hello.py' } }], 'tool_use')
+        } else {
+          streamMessage(res, [{ type: 'text', text: 'Review: hello.py looks correct. No bugs found.' }], 'end_turn')
+        }
+        return
+      }
+
+      // --- delegation: the main agent hands a review to a Sonnet subagent and waits
+      if (lastUserText.includes('Delegate a review')) {
+        if (!hasResultFor(last, 'toolu_task')) {
+          streamMessage(res, [{ type: 'text', text: 'I will ask a Sonnet subagent to review it.' }, { type: 'tool_use', id: 'toolu_task', name: 'task', input: { description: 'Review hello.py', prompt: 'Review hello.py for bugs and report.', model: 'claude-sonnet-5-5', effort: 'low' } }], 'tool_use')
+        } else {
+          streamMessage(res, [{ type: 'text', text: 'The subagent says hello.py looks correct.' }], 'end_turn')
+        }
+        return
+      }
+
+      // --- ask_user_question: one card, the run resumes with the answer
+      if (lastUserText.includes('Ask me something')) {
+        const r = results(last).find((b) => b.tool_use_id === 'toolu_ask')
+        if (!r) {
+          streamMessage(res, [{ type: 'tool_use', id: 'toolu_ask', name: 'ask_user_question', input: { questions: [{ header: 'Language', question: 'Which language should the script use?', type: 'single', options: [{ label: 'Python', description: 'Keep the existing hello.py' }, { label: 'Rust' }], allow_other: true }, { header: 'Extras', question: 'Anything to add?', type: 'multi', options: [{ label: 'Tests' }, { label: 'Docs' }], required: false }] } }], 'tool_use')
+        } else {
+          const chose = /→ (Python|Rust|Other[^\n]*)/.exec(String(r.content))?.[1] ?? 'nothing'
+          streamMessage(res, [{ type: 'text', text: `You chose ${chose}.` }], 'end_turn')
+        }
+        return
+      }
       if (lastUserText.includes('slowly')) {
         slowCalls++
         if (slowCalls === 1) {
