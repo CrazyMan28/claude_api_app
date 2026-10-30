@@ -32,6 +32,8 @@ export interface McpManagerOptions {
 
 const MAX_OUTPUT = 30_000
 const CALL_TIMEOUT_MS = 10 * 60_000
+/** hard ceiling even for a server that keeps reporting progress (a tool call can never block forever) */
+const CALL_MAX_TOTAL_MS = 30 * 60_000
 
 const slug = (s: string, max: number): string =>
   s
@@ -360,7 +362,7 @@ export class McpManager implements McpToolProvider {
     signal.addEventListener('abort', onAbort, { once: true })
     conn.inflight.add(ctl)
     try {
-      const res = await conn.client.callTool({ name: toolName, arguments: args }, undefined, { signal: ctl.signal, timeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: true })
+      const res = await conn.client.callTool({ name: toolName, arguments: args }, undefined, { signal: ctl.signal, timeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: true, maxTotalTimeout: CALL_MAX_TOTAL_MS })
       return this.formatResult(res as { content?: unknown[]; structuredContent?: unknown; isError?: boolean; toolResult?: unknown })
     } catch (e) {
       if (ctl.signal.aborted) {

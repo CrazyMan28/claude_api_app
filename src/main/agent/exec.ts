@@ -73,20 +73,33 @@ export function killTree(pid: number | undefined | null): Promise<void> {
   return Promise.resolve()
 }
 
-/** Synchronous variant for app shutdown, when there is no event loop left to wait on. */
-export function killTreeSync(pid: number | undefined | null): void {
-  if (!pid) return
+/**
+ * Synchronous variant for app shutdown, when there is no event loop left to wait on. Several
+ * trees are killed with one bounded taskkill call on Windows (quitting never waits per job).
+ */
+export function killTreeSync(pids: number | undefined | null | readonly (number | null | undefined)[]): void {
+  const list = (Array.isArray(pids) ? pids : [pids]).filter((p): p is number => typeof p === 'number' && p > 0)
+  if (!list.length) return
   if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 4000 })
+    spawnSync('taskkill', [...list.flatMap((p) => ['/pid', String(p)]), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 })
+    for (const p of list) {
+      try {
+        process.kill(p) // in case taskkill was too slow: at least the direct child goes
+      } catch {
+        /* already gone */
+      }
+    }
     return
   }
-  try {
-    process.kill(-pid, 'SIGKILL')
-  } catch {
+  for (const p of list) {
     try {
-      process.kill(pid, 'SIGKILL')
+      process.kill(-p, 'SIGKILL')
     } catch {
-      /* already gone */
+      try {
+        process.kill(p, 'SIGKILL')
+      } catch {
+        /* already gone */
+      }
     }
   }
 }

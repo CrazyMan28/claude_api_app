@@ -118,8 +118,6 @@ interface LiveJob {
   deadline: NodeJS.Timeout | null
   done: Promise<void>
   resolveDone: () => void
-  /** tool calls currently blocked on this job (foreground wait, command_wait) */
-  waiters: number
   /** why the supervisor is killing it */
   killing: JobStatus | null
   onEnd: (() => void)[]
@@ -155,6 +153,12 @@ export class JobManager {
   private live = new Map<string, LiveJob>()
   /** output of recently ended jobs (older ones are read from their log file) */
   private ended = new Map<string, Buffers>()
+  /**
+   * Tool calls currently blocked on a job (foreground wait, command_wait), by job id. Kept apart
+   * from the live entry so a job that ends is still "claimed" until its waiter has resumed and
+   * taken the result (no notification can be drained for it in between).
+   */
+  private waiters = new Map<string, number>()
   private readonly dir: string
   private saveChain: Promise<void> = Promise.resolve()
   private ticker: NodeJS.Timeout | null = null
@@ -300,7 +304,7 @@ export class JobManager {
     } catch {
       log = null
     }
-    live = { rec, sup, buf, red, log, logBytes: 0, deadline: null, done, resolveDone, waiters: 0, killing: null, onEnd: o.onEnd ? [o.onEnd] : [], lastEmittedChars: 0 }
+    live = { rec, sup, buf, red, log, logBytes: 0, deadline: null, done, resolveDone, killing: null, onEnd: o.onEnd ? [o.onEnd] : [], lastEmittedChars: 0 }
     this.records.set(id, rec)
     this.live.set(id, live)
     this.armDeadline(live)
@@ -371,7 +375,7 @@ export class JobManager {
     void this.save()
     this.emitUpdate(rec)
     l.resolveDone()
-    if (!rec.delivered && l.waiters === 0 && !this.shuttingDown) this.deps.onPending(rec.sessionId, this.route(rec), rec.quiet)
+    if (!rec.delivered && !this.waiters.get(rec.id) && !this.shuttingDown) this.deps.onPending(rec.sessionId, this.route(rec), rec.quiet)
   }
 
   /** Kill a running job's whole process tree. Bounded: settles even if the OS never reports the exit. */
@@ -390,12 +394,15 @@ export class JobManager {
 
   /**
    * Block (bounded) until the job ends, the time passes or the signal aborts. While someone
-   * waits, a finishing job is handed to that waiter instead of being queued as a notification.
+   * waits, a finishing job is handed to that waiter instead of being queued as a notification:
+   * when it ended, its result is claimed (marked delivered) for the caller before the wait is
+   * released, so it can never also be drained as a notification. Callers must return the
+   * final output of an ended job.
    */
   async waitFor(id: string, ms: number, signal?: AbortSignal): Promise<JobSummary | null> {
     const l = this.live.get(id)
     if (!l) return this.get(id)
-    l.waiters++
+    this.waiters.set(id, (this.waiters.get(id) ?? 0) + 1)
     let timer: NodeJS.Timeout | undefined
     let onAbort: (() => void) | undefined
     try {
@@ -412,16 +419,27 @@ export class JobManager {
     } finally {
       clearTimeout(timer)
       if (onAbort) signal?.removeEventListener('abort', onAbort)
-      l.waiters--
-      const rec = l.rec
-      // ended while we waited: if the caller does not take the result, queue it as a notification
-      if (rec.status !== 'running' && l.waiters === 0) {
-        setImmediate(() => {
-          if (!rec.delivered && !this.shuttingDown) this.deps.onPending(rec.sessionId, this.route(rec), rec.quiet)
-        })
-      }
+      // ended while we waited: the result is this caller's (claimed before the wait is released)
+      if (l.rec.status !== 'running') this.markDelivered(id)
+      const left = (this.waiters.get(id) ?? 1) - 1
+      if (left > 0) this.waiters.set(id, left)
+      else this.waiters.delete(id)
     }
     return this.get(id)
+  }
+
+  /** Kill a job on behalf of a tool call that returns its result (claimed: never also notified). */
+  private async terminateClaimed(id: string, reason: 'cancelled', opts: { quiet?: boolean; note?: string }): Promise<JobSummary | null> {
+    this.waiters.set(id, (this.waiters.get(id) ?? 0) + 1)
+    try {
+      const r = await this.terminate(id, reason, opts)
+      if (r && r.status !== 'running') this.markDelivered(id)
+      return r
+    } finally {
+      const left = (this.waiters.get(id) ?? 1) - 1
+      if (left > 0) this.waiters.set(id, left)
+      else this.waiters.delete(id)
+    }
   }
 
   markDelivered(id: string): void {
@@ -510,7 +528,7 @@ export class JobManager {
   }
 
   private pending(key: string): JobRecord[] {
-    return [...this.records.values()].filter((r) => !r.delivered && r.status !== 'running' && this.route(r) === key && (this.live.get(r.id)?.waiters ?? 0) === 0)
+    return [...this.records.values()].filter((r) => !r.delivered && r.status !== 'running' && !this.waiters.get(r.id) && this.route(r) === key)
   }
 
   pendingCount(key: string, loudOnly = false): number {
@@ -583,10 +601,11 @@ export class JobManager {
   shutdown(): void {
     this.shuttingDown = true
     if (this.ticker) clearInterval(this.ticker)
+    killTreeSync([...this.live.values()].map((l) => l.sup.pid))
     for (const l of this.live.values()) {
       l.killing = 'interrupted'
       l.rec.quiet = true
-      killTreeSync(l.sup.pid)
+      l.sup.forceSettle()
       if (l.deadline) clearTimeout(l.deadline)
       l.red.out.flush()
       l.red.err.flush()
@@ -684,7 +703,7 @@ export class JobManager {
         if (r && r.status !== 'running') return finalOutput(r)
         if (signal.aborted) {
           // the run was stopped while the command ran in the foreground: stop it too (as before)
-          const k = await this.terminate(rec.id, 'cancelled', { quiet: true, note: 'Stopped by the user.' })
+          const k = await this.terminateClaimed(rec.id, 'cancelled', { quiet: true, note: 'Stopped by the user.' })
           return { ...(await finalOutput(k ?? r!)), meta: { jobId: rec.id, status: 'interrupted' } }
         }
         // Still running after the foreground wait: do NOT kill it; hand it to the background.
@@ -728,8 +747,7 @@ export class JobManager {
         const r = find(id)
         if (!r) return notFound(id)
         if (r.status !== 'running') return { content: `Job ${id} already ended (${r.status}).`, meta: { jobId: id } }
-        const k = await this.terminate(id, 'cancelled', { note: `Cancelled by ${agent.isMain ? 'the main agent' : agent.label}.` })
-        if (k) this.markDelivered(id)
+        const k = await this.terminateClaimed(id, 'cancelled', { note: `Cancelled by ${agent.isMain ? 'the main agent' : agent.label}.` })
         return { content: `Background job ${id} was cancelled; its process and child processes were terminated.${k ? `\n\n${this.statusText(k)}` : ''}`, meta: { jobId: id } }
       },
       extend: async (id, seconds) => {

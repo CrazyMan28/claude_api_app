@@ -33,7 +33,9 @@ const SCRIPTS: Record<string, string> = {
     "const { spawn } = require('child_process'); const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); require('fs').writeFileSync(process.argv[2], String(c.pid)); console.log('spawned'); setInterval(() => {}, 1000)",
   'secret.js': "console.log('key=sk-ant-api03-abcdefghijklmnop and token my-super-secret-token-123 done')",
   // keeps stdout open in a grandchild after the parent exits (pipe-holding descendant)
-  'orphan.js': "const { spawn } = require('child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref(); console.log('parent done')"
+  // (its pid is written to argv[2] so the test can clean it up and leave no process behind)
+  'orphan.js':
+    "const { spawn } = require('child_process'); const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }); c.unref(); require('fs').writeFileSync(process.argv[2], String(c.pid)); console.log('parent done')"
 }
 
 beforeEach(() => {
@@ -260,10 +262,54 @@ describe('foreground and background commands', () => {
 
   it('never hangs on a command whose child keeps the output pipes open', async () => {
     const t0 = Date.now()
-    const sh = shellFor('node orphan.js')
-    const r = await runProcess(sh.file, sh.args, { cwd: projectDir, timeoutMs: 60_000 })
-    expect(r.stdout).toContain('parent done')
-    expect(Date.now() - t0).toBeLessThan(20_000)
+    const pidFile = join(projectDir, 'orphan.pid')
+    const sh = shellFor(`node orphan.js "${pidFile}"`)
+    try {
+      const r = await runProcess(sh.file, sh.args, { cwd: projectDir, timeoutMs: 60_000 })
+      expect(r.stdout).toContain('parent done')
+      expect(Date.now() - t0).toBeLessThan(20_000)
+    } finally {
+      // the detached grandchild would otherwise hold inherited handles (and the test runner) for 30s
+      if (existsSync(pidFile)) {
+        try {
+          process.kill(Number(readFileSync(pidFile, 'utf8')))
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+  })
+
+  it('a background job whose grandchild keeps the output pipes open still completes and notifies', async () => {
+    const { jm, pending } = makeJobs()
+    const api = jm.toolApi('s1', main)
+    const pidFile = join(projectDir, 'orphan-bg.pid')
+    try {
+      const id = jobIdOf((await api.run({ command: `node orphan.js "${pidFile}"`, cwd: projectDir, toolUseId: 't', background: true }, never)).content)
+      await waitFor(() => jm.get(id)!.status === 'completed', 20_000)
+      expect((await jm.output(id)).text).toContain('parent done')
+      await waitFor(() => pending.length === 1)
+      expect(jm.runningCount()).toBe(0)
+    } finally {
+      if (existsSync(pidFile)) {
+        try {
+          process.kill(Number(readFileSync(pidFile, 'utf8')))
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+  })
+
+  it('reports a command that cannot be started as an error instead of hanging', async () => {
+    const { jm } = makeJobs()
+    const api = jm.toolApi('s1', main)
+    const t0 = Date.now()
+    const r = await api.run({ command: 'node ok.js', cwd: join(projectDir, 'no-such-dir'), toolUseId: 't', timeoutSeconds: 30 }, never)
+    expect(Date.now() - t0).toBeLessThan(15_000)
+    expect(r.isError).toBe(true)
+    expect(jm.runningCount()).toBe(0)
+    if (r.meta?.jobId) expect(jm.get(r.meta.jobId)!.status).toBe('failed')
   })
 
   it('works with the native shell of this platform (PowerShell on Windows, bash on Linux)', async () => {
@@ -331,12 +377,21 @@ describe('restart, shutdown and ownership', () => {
 
   it('kills running jobs at shutdown and records them as interrupted', async () => {
     const { jm } = makeJobs()
-    const id = jobIdOf((await jm.toolApi('s1', main).run({ command: 'node hang.js', cwd: projectDir, toolUseId: 't', background: true }, never)).content)
+    const api = jm.toolApi('s1', main)
+    const pidFile = join(projectDir, 'child.pid')
+    const id = jobIdOf((await api.run({ command: 'node hang.js', cwd: projectDir, toolUseId: 't', background: true }, never)).content)
+    const id2 = jobIdOf((await api.run({ command: `node tree.js "${pidFile}"`, cwd: projectDir, toolUseId: 't2', background: true }, never)).content)
+    await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').length > 0, 20_000)
+    const childPid = Number(readFileSync(pidFile, 'utf8'))
     const pid = jm.get(id)!.pid!
+    const t0 = Date.now()
     jm.shutdown()
-    await waitFor(() => !isAlive(pid), 15_000)
+    expect(Date.now() - t0).toBeLessThan(8000) // quitting never waits per job
+    await waitFor(() => !isAlive(pid) && !isAlive(childPid), 15_000)
     const saved = JSON.parse(readFileSync(join(dataDir, 'jobs', 'index.json'), 'utf8')) as { jobs: { id: string; status: string }[] }
     expect(saved.jobs.find((j) => j.id === id)!.status).toBe('interrupted')
+    expect(saved.jobs.find((j) => j.id === id2)!.status).toBe('interrupted')
+    expect(jm.runningCount()).toBe(0)
   })
 
   it('subagents only reach their own (and their children\'s) jobs; notifications go to the launcher', async () => {
