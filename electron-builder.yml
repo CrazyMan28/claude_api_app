@@ -19,6 +19,10 @@ extraResources:
     filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
   - from: resources/chrome-extension
     to: chrome-extension
+  # Forge's launcher that keeps the engine separate from a Cindro install
+  - from: resources/forge-engine
+    to: forge-engine
+    filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
   - from: resources/VENDORED.md
     to: VENDORED.md
 win:

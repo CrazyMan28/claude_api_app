@@ -32,7 +32,7 @@ On Linux the API key is encrypted with the desktop keyring (GNOME Keyring / KWal
 
 ## Computer use (desktop + Chrome)
 
-Forge bundles Cindro's computer-use engine as a built-in MCP server, so Claude can see your screen, control the mouse and keyboard, and drive Chrome. Turn it on in **Settings → Computer use**. The first start installs the engine (needs `uv` or Python 3.12+). The same page walks you through loading the Chrome extension and pairing it with a one-time code. Details: [docs/computer-use.md](docs/computer-use.md).
+Forge bundles Cindro's computer-use engine as a built-in MCP server, so Claude can see your screen, control the mouse and keyboard, and drive Chrome. Turn it on in **Settings → Computer use**. The first start installs the engine (needs `uv` or Python 3.12+). The same page walks you through loading the Chrome extension and pairing it with a one-time code. It runs fully separate from a Cindro install (its own port 8796, token, settings and "Forge Computer Use" extension), so both can be on the same machine. Details: [docs/computer-use.md](docs/computer-use.md).
 
 ## Forge for Android
 

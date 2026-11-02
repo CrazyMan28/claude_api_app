@@ -4,18 +4,19 @@ import { delimiter, join } from 'node:path'
 import { randomInt } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
+import { PAIR_PORT } from './engine'
 
 /**
- * One-paste Chrome pairing, compatible with the bundled extension's Options → "Pair with a code".
+ * One-paste Chrome pairing, compatible with the extension's Options → "Pair with a code".
  *
  * The extension opens ws://127.0.0.1:<port>/control/pair?code=NNNNNN and expects one JSON
  * message: {ok, bearer, bearer_port, control_token, control_port}. Cindro's daemon serves that
- * on 8795; Forge serves the same thing, loopback only, just while a code is live (single use,
- * 5 minutes, a few wrong guesses close it). If 8795 is taken (Cindro running), another port is
- * used and shown next to the code so it can be typed into the extension's "port" field.
+ * on 8795; Forge serves its own on 8797 (Forge's copy of the extension defaults to it), loopback
+ * only, just while a code is live (single use, 5 minutes, a few wrong guesses close it). If 8797
+ * is taken, another free port is used and shown next to the code. Forge never uses 8795.
  */
 
-export const PAIR_DEFAULT_PORT = 8795
+export const PAIR_DEFAULT_PORT = PAIR_PORT
 const PAIR_TTL_MS = 5 * 60_000
 const MAX_BAD_ATTEMPTS = 5
 
@@ -51,7 +52,7 @@ export class ChromePairing {
     try {
       wss = await this.listen(preferredPort)
     } catch {
-      wss = await this.listen(0) // 8795 busy (e.g. Cindro's daemon): any free loopback port
+      wss = await this.listen(0) // Forge's pairing port is busy: any free loopback port
     }
     const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
     this.wss = wss

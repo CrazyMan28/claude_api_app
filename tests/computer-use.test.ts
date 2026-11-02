@@ -7,7 +7,7 @@ import WebSocket from 'ws'
 import { SettingsStore } from '../src/main/store/settings'
 import { McpStore } from '../src/main/mcp/store'
 import { computerUseToolAllowed } from '../src/main/mcp/manager'
-import { ComputerUseEngine, freshEngineConfig, parseEngineConfig } from '../src/main/computerUse/engine'
+import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, freshEngineConfig, parseEngineConfig } from '../src/main/computerUse/engine'
 import { ChromePairing } from '../src/main/computerUse/chrome'
 import { clampPanel } from '../src/renderer/src/panelWidth'
 import { fakeCipher, tempDir } from './helpers'
@@ -77,42 +77,121 @@ describe('engine config', () => {
   it('reads PyYAML output, quoted or not', () => {
     expect(parseEngineConfig("bearer_token: abc_DEF-1\nhost: 0.0.0.0\nport: 8800\n")).toEqual({ bearer: 'abc_DEF-1', host: '0.0.0.0', port: 8800 })
     expect(parseEngineConfig("advertise_host: 127.0.0.1\nbearer_token: '-abc'\nport: 8794\n").bearer).toBe('-abc')
-    expect(parseEngineConfig('').port).toBe(8794)
+    expect(parseEngineConfig('').port).toBe(DEFAULT_PORT)
     const fresh = parseEngineConfig(freshEngineConfig())
     expect(fresh.host).toBe('127.0.0.1')
     expect(fresh.bearer).toMatch(/^f[A-Za-z0-9_-]{40,}$/)
   })
 
-  it('attaches to an engine that is already running instead of starting another', async () => {
+  it('reuses a Forge engine left running (same token)', async () => {
     const srv: Server = createServer((req, res) => {
       res.setHeader('content-type', 'application/json')
-      res.end(JSON.stringify(req.url === '/health' ? { status: 'ok', service: 'computer-use-mcp', extension_connected: true } : {}))
+      if (req.url === '/health') return res.end(JSON.stringify({ status: 'ok', service: 'computer-use-mcp', extension_connected: true }))
+      res.statusCode = req.headers.authorization === 'Bearer existing-token' ? 404 : 401
+      res.end('{}')
     })
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
     cleanup.push(() => new Promise((r) => srv.close(r)))
     const port = (srv.address() as AddressInfo).port
-    const home = tempDir()
-    mkdirSync(join(home, '.computer-use'))
-    writeFileSync(join(home, '.computer-use', 'config.yaml'), `bearer_token: existing-token\nhost: 0.0.0.0\nport: ${port}\n`)
+    const configDir = tempDir()
+    writeFileSync(join(configDir, 'config.yaml'), `bearer_token: existing-token\nhost: 127.0.0.1\nport: ${port}\n`)
     const statuses: string[] = []
-    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: tempDir(), homeDir: home, onLog: () => {}, onStatus: (s) => statuses.push(s.state) })
+    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: tempDir(), configDir, onLog: () => {}, onStatus: (s) => statuses.push(s.state) })
     cleanup.push(() => eng.stop())
     const cfg = await eng.start()
     expect(cfg).toMatchObject({ bearer: 'existing-token', port })
     const st = await eng.status()
     expect(st).toMatchObject({ state: 'attached', ownProcess: false, extensionConnected: true, url: `http://127.0.0.1:${port}/mcp` })
     // an existing config is never rewritten
-    expect(readFileSync(join(home, '.computer-use', 'config.yaml'), 'utf8')).toContain('existing-token')
+    expect(readFileSync(join(configDir, 'config.yaml'), 'utf8')).toContain('existing-token')
     expect((await eng.chromeInfo()).token).toBe('existing-token')
   })
 
-  it('creates a loopback config when there is none', async () => {
-    const home = tempDir()
-    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: tempDir(), homeDir: home, onLog: () => {}, onStatus: () => {} })
+  it('never uses another engine on its port (e.g. Cindro\'s)', async () => {
+    const srv: Server = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json')
+      if (req.url === '/health') return res.end(JSON.stringify({ status: 'ok', service: 'computer-use-mcp', extension_connected: true }))
+      res.statusCode = 401 // different token
+      res.end('{}')
+    })
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+    cleanup.push(() => new Promise((r) => srv.close(r)))
+    const port = (srv.address() as AddressInfo).port
+    const configDir = tempDir()
+    writeFileSync(join(configDir, 'config.yaml'), `bearer_token: forge-token\nhost: 127.0.0.1\nport: ${port}\n`)
+    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: tempDir(), configDir, onLog: () => {}, onStatus: () => {} })
+    cleanup.push(() => eng.stop())
+    await expect(eng.start()).rejects.toThrow(/not Forge's/)
+    expect((await eng.status()).state).toBe('error')
+  })
+
+  it('keeps its own config under Forge data, off Cindro\'s ports', async () => {
+    const data = tempDir()
+    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: data, onLog: () => {}, onStatus: () => {} })
+    expect(eng.configFile).toBe(join(data, 'computer-use', 'config', 'config.yaml'))
     const c = await eng.ensureConfig()
     expect(c.host).toBe('127.0.0.1')
+    expect(c.port).toBe(DEFAULT_PORT)
+    expect(CINDRO_PORTS).not.toContain(DEFAULT_PORT)
+    expect(CINDRO_PORTS).not.toContain(PAIR_PORT)
     expect(c.bearer).toBeTruthy()
     expect((await eng.status()).state).toBe('not_installed')
+    // a config pointing at Cindro's engine port is moved off it, token kept
+    writeFileSync(eng.configFile, 'bearer_token: keep-me\nhost: 127.0.0.1\nport: 8794\n')
+    expect(await eng.ensureConfig()).toMatchObject({ bearer: 'keep-me', port: DEFAULT_PORT })
+  })
+
+  it('runs the engine with Forge\'s own config and state, not Cindro\'s', () => {
+    const prev = process.env.JARVIS_AGENT_SESSION
+    process.env.JARVIS_AGENT_SESSION = 'cindro-session'
+    try {
+      const env = engineEnv({ venvDir: '/v', configDir: '/forge/config', stateDir: '/forge/state' })
+      expect(env).toMatchObject({ FORGE_CU_CONFIG_DIR: '/forge/config', FORGE_CU_STATE_DIR: '/forge/state', JARVIS_CONFIG_DIR: join('/forge/state', 'jarvis-config'), VIRTUAL_ENV: '/v' })
+      expect(env.JARVIS_AGENT_SESSION).toBeUndefined()
+      expect(env.PYTHONPATH).toBeUndefined()
+    } finally {
+      if (prev === undefined) delete process.env.JARVIS_AGENT_SESSION
+      else process.env.JARVIS_AGENT_SESSION = prev
+    }
+  })
+})
+
+describe('Forge\'s copy of the Chrome extension', () => {
+  it('is renamed, uses Forge\'s ports and lives in Forge data', async () => {
+    const res = tempDir()
+    const ext = join(res, 'chrome-extension')
+    mkdirSync(ext)
+    writeFileSync(join(ext, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'Computer Use Bridge', action: { default_title: 'CINDRO — Chrome co-worker' }, permissions: ['tabs', 'sidePanel'], side_panel: { default_path: 'sidepanel.html' } }))
+    writeFileSync(join(ext, 'sw.js'), 'const cfg = await chrome.storage.local.get({ port: 8794, token: "" }); const v = CINDRO_VISUAL_VERSION;')
+    writeFileSync(join(ext, 'options.html'), '<label>Cindro control port</label><input id="pairPort" value="8795">')
+    writeFileSync(join(ext, 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    const data = tempDir()
+    const eng = new ComputerUseEngine({ resourcesDir: res, dataDir: data, onLog: () => {}, onStatus: () => {} })
+    const info = await eng.chromeInfo()
+    expect(info.extensionPath).toBe(join(data, 'computer-use', 'chrome-extension'))
+    const m = JSON.parse(readFileSync(join(info.extensionPath, 'manifest.json'), 'utf8'))
+    expect(m.name).toBe('Forge Computer Use')
+    expect(m.action.default_title).not.toMatch(/cindro/i)
+    expect(m.side_panel).toBeUndefined()
+    expect(m.permissions).toEqual(['tabs'])
+    const sw = readFileSync(join(info.extensionPath, 'sw.js'), 'utf8')
+    expect(sw).toContain(`port: ${DEFAULT_PORT}`)
+    expect(sw).toContain('CINDRO_VISUAL_VERSION') // code identifiers untouched
+    const opt = readFileSync(join(info.extensionPath, 'options.html'), 'utf8')
+    expect(opt).toContain(`value="${PAIR_PORT}"`)
+    expect(opt).not.toMatch(/cindro/i)
+    expect(readFileSync(join(info.extensionPath, 'icon.png'))).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    // the vendored folder is never modified
+    expect(readFileSync(join(ext, 'sw.js'), 'utf8')).toContain('8794')
+  })
+
+  it('brands the real vendored extension', () => {
+    const dir = join(__dirname, '..', 'resources', 'chrome-extension')
+    for (const f of ['manifest.json', 'sw.js', 'options.js', 'options.html']) {
+      const out = brandExtensionFile(f, readFileSync(join(dir, f), 'utf8'))
+      expect(out, f).not.toMatch(/\b879[45]\b/)
+      if (f.startsWith('options') || f === 'manifest.json') expect(out, f).not.toMatch(/cindro/i)
+    }
   })
 })
 
@@ -128,7 +207,7 @@ describe('Chrome pairing code', () => {
     let paired = 0
     const p = new ChromePairing(async () => ({ bearer: 'engine-token', port: 8794 }), () => paired++)
     cleanup.push(() => p.stop())
-    // port 0 in tests: never collide with a real Cindro/Forge on 8795
+    // port 0 in tests: never collide with a real Forge/Cindro pairing port
     const offer = await p.start(0)
     expect(offer.code).toMatch(/^\d{6}$/)
     expect(offer.expiresAt).toBeGreaterThan(Date.now())

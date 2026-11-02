@@ -14,7 +14,7 @@ const STATE_LABEL: Record<ComputerUseStatus['state'], string> = {
   stopped: 'Stopped',
   starting: 'Starting…',
   running: 'Running',
-  attached: 'Running (existing engine)',
+  attached: 'Running',
   error: 'Error'
 }
 
@@ -122,7 +122,7 @@ export function ComputerUseSection({ settings, onChange }: Props) {
           <div className="input-row">
             <span className="grow">
               Let Claude see the screen and control the mouse, keyboard and windows, and drive Chrome through the extension below. This runs the bundled
-              computer-use engine (Cindro&apos;s, unchanged) as the built-in <strong>Computer Use</strong> MCP server on <code>127.0.0.1:{st?.port ?? 8794}</code>.
+              computer-use engine as the built-in <strong>Computer Use</strong> MCP server on <code>127.0.0.1:{st?.port ?? 8796}</code>. It is Forge&apos;s own, separate from Cindro: its own token, port, settings and Chrome extension, so both can be installed side by side.
               <span className="muted"> Every tool call follows your approval mode.</span>
             </span>
             <button
@@ -195,7 +195,7 @@ export function ComputerUseSection({ settings, onChange }: Props) {
         </h3>
         <div className="key-card">
           <div>
-            Add the extension to Chrome or Edge so Claude can drive your browser (tabs, clicks, typing, page reading, screenshots). It ships with Forge in the folder below. Chrome blocks one-click installs of unpacked extensions, so
+            Add Forge&apos;s extension (<strong>Forge Computer Use</strong>) to Chrome or Edge so Claude can drive your browser (tabs, clicks, typing, page reading, screenshots). It is separate from Cindro&apos;s &quot;Computer Use Bridge&quot;: load it from the folder below even if Cindro&apos;s is already installed; both can stay. Chrome blocks one-click installs of unpacked extensions, so
             load it once:
           </div>
           <div className="muted cu-steps">
@@ -249,7 +249,7 @@ export function ComputerUseSection({ settings, onChange }: Props) {
                 <CopyBtn text={pair.code} label="Copy code" />
                 <span className="muted" style={{ fontSize: 12 }}>
                   expires in {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}
-                  {pair.port !== 8795 && (
+                  {pair.port !== 8797 && (
                     <>
                       {' '}
                       · set the extension&apos;s pairing port to <strong>{pair.port}</strong>
@@ -271,8 +271,8 @@ export function ComputerUseSection({ settings, onChange }: Props) {
             <summary className="muted">Or enter the port and token by hand</summary>
             <div className="input-row wrap">
               <span className="muted">Port</span>
-              <code>{chrome?.port ?? 8794}</code>
-              <CopyBtn text={String(chrome?.port ?? 8794)} label="Copy" />
+              <code>{chrome?.port ?? 8796}</code>
+              <CopyBtn text={String(chrome?.port ?? 8796)} label="Copy" />
             </div>
             <div className="input-row wrap">
               <span className="muted">Token</span>
@@ -289,7 +289,7 @@ export function ComputerUseSection({ settings, onChange }: Props) {
               )}
             </div>
           </details>
-          <div className="help">The extension&apos;s own chat side panel is a Cindro feature and does nothing in Forge; Claude controls the browser from your Forge session.</div>
+          <div className="help">Pair Forge&apos;s extension with Forge, not Cindro&apos;s. If you loaded the extension from an older Forge folder before, remove that copy at chrome://extensions.</div>
         </div>
       </section>
     </>

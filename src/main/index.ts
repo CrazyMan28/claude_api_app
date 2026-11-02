@@ -472,7 +472,7 @@ function buildHandlers(): Handlers {
   handle('cu:pairStop', none, () => cuPairing.stop())
   handle('cu:openExtensionsPage', none, () => openExtensionsPage())
   handle('cu:openExtensionFolder', none, async () => {
-    const err = await shell.openPath(cuEngine.extensionDir)
+    const err = await shell.openPath(await cuEngine.prepareExtension())
     if (err) throw new Error(err)
   })
   handle('cu:log', none, () => [...cuLog])
