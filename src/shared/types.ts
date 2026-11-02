@@ -270,7 +270,7 @@ export interface ComputerUseStatus {
 
 export interface ComputerUsePairing {
   code: string
-  /** port the extension's "Pair with a code" connects to (8795 unless that was busy) */
+  /** port the extension's "Pair with a code" connects to (Forge's 8797 unless that was busy; never Cindro's 8795) */
   port: number
   expiresAt: number
 }
@@ -295,7 +295,7 @@ export interface ComputerUseApi {
 export interface ComputerUseChromeInfo {
   extensionPath: string
   port: number
-  /** bearer token the Chrome extension must be given (from ~/.computer-use/config.yaml) */
+  /** bearer token the Chrome extension must be given (from Forge's own engine config, not ~/.computer-use) */
   token: string | null
 }
 

@@ -1,5 +1,4 @@
 import { existsSync, promises as fs } from 'node:fs'
-import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { randomBytes, createHash } from 'node:crypto'
 import type { ComputerUseChromeInfo, ComputerUseStatus } from '@shared/types'
@@ -8,14 +7,26 @@ import { commandEnv, killTree, runProcess, spawnSupervised, type Supervised } fr
 /**
  * Supervisor for the bundled computer-use engine (Cindro's FastMCP server, vendored unchanged
  * under resources/). Forge installs it into its own venv, runs it on loopback and talks to it
- * as an ordinary Streamable-HTTP MCP server. The engine's Python is never modified: on Windows
- * it runs through the vendored `server_windows.py` shim, exactly as Cindro's Windows edition does.
+ * as an ordinary Streamable-HTTP MCP server. The engine's Python is never modified: it is
+ * started through Forge's `forge-engine/forge_launch.py` (and on Windows, through it, the
+ * vendored `server_windows.py` shim).
+ *
+ * Fully isolated from a Cindro install on the same machine: Forge's own config (token + port)
+ * under Forge's data dir instead of ~/.computer-use, its own port (8796, Cindro uses 8794), its
+ * own engine state (trust policies, logs) instead of ~/.config/jarvis + ~/.local/share/jarvis,
+ * and its own copy of the Chrome extension with Forge's name and ports. Forge never attaches to
+ * an engine it cannot prove is its own (same bearer token).
  */
 
-export const DEFAULT_PORT = 8794
+/** Cindro's engine uses 8794 and its daemon 8795; Forge stays off both. */
+export const DEFAULT_PORT = 8796
+/** Ports Forge never uses because Cindro does. */
+export const CINDRO_PORTS = [8794, 8795]
 const HEALTH_POLL_MS = 3_000
 const START_TIMEOUT_MS = 60_000
 const INSTALL_TIMEOUT_MS = 30 * 60_000
+/** Forge's pairing port (Cindro's daemon serves its pairing on 8795). */
+export const PAIR_PORT = 8797
 
 export interface EngineConfig {
   bearer: string | null
@@ -23,7 +34,7 @@ export interface EngineConfig {
   host: string | null
 }
 
-/** Minimal reader for the engine's flat ~/.computer-use/config.yaml (written by PyYAML's dump). */
+/** Minimal reader for the engine's flat config.yaml (written by PyYAML's dump). */
 export function parseEngineConfig(text: string): EngineConfig {
   const val = (key: string): string | null => {
     const m = new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(text)
@@ -50,8 +61,8 @@ export interface EngineOptions {
   dataDir: string
   onLog(line: string): void
   onStatus(s: ComputerUseStatus): void
-  /** override for tests */
-  homeDir?: string
+  /** override for tests: where config.yaml lives (default <dataDir>/computer-use/config) */
+  configDir?: string
   fetch?: typeof fetch
 }
 
@@ -76,8 +87,20 @@ export class ComputerUseEngine {
   get windowsDir(): string {
     return join(this.o.resourcesDir, 'computer-use-windows')
   }
-  get extensionDir(): string {
+  /** the extension as vendored (Cindro's name and ports) */
+  get vendoredExtensionDir(): string {
     return join(this.o.resourcesDir, 'chrome-extension')
+  }
+  /** Forge's own copy of the extension (Forge's name and ports): this is the one Chrome loads */
+  get extensionDir(): string {
+    return join(this.o.dataDir, 'computer-use', 'chrome-extension')
+  }
+  get launcher(): string {
+    return join(this.o.resourcesDir, 'forge-engine', 'forge_launch.py')
+  }
+  /** engine state (trust policies, logs, …) that Cindro would keep under ~/.config/jarvis */
+  get stateDir(): string {
+    return join(this.o.dataDir, 'computer-use', 'state')
   }
   get venvDir(): string {
     return join(this.o.dataDir, 'computer-use', 'venv')
@@ -85,8 +108,11 @@ export class ComputerUseEngine {
   private get stampFile(): string {
     return join(this.venvDir, '.forge-engine-stamp')
   }
+  get configDir(): string {
+    return this.o.configDir ?? join(this.o.dataDir, 'computer-use', 'config')
+  }
   get configFile(): string {
-    return join(this.o.homeDir ?? homedir(), '.computer-use', 'config.yaml')
+    return join(this.configDir, 'config.yaml')
   }
   private venvPython(): string {
     return process.platform === 'win32' ? join(this.venvDir, 'Scripts', 'python.exe') : join(this.venvDir, 'bin', 'python')
@@ -102,18 +128,53 @@ export class ComputerUseEngine {
     }
   }
 
-  /** Create the engine config (loopback, random token) when there is none yet; an existing one (e.g. Cindro's) is kept. */
+  /**
+   * Create Forge's engine config (loopback, random token, Forge's port) when there is none yet.
+   * A config that points at one of Cindro's ports is moved off it.
+   */
   async ensureConfig(): Promise<EngineConfig> {
     if (!existsSync(this.configFile)) {
-      await fs.mkdir(join(this.configFile, '..'), { recursive: true })
+      await fs.mkdir(this.configDir, { recursive: true })
       await fs.writeFile(this.configFile, freshEngineConfig(), { mode: 0o600 })
+    } else {
+      const text = await fs.readFile(this.configFile, 'utf8')
+      if (CINDRO_PORTS.includes(parseEngineConfig(text).port)) {
+        const fixed = /^port:.*$/m.test(text) ? text.replace(/^port:.*$/m, `port: ${DEFAULT_PORT}`) : `${text.replace(/\n?$/, '\n')}port: ${DEFAULT_PORT}\n`
+        await fs.writeFile(this.configFile, fixed, { mode: 0o600 })
+      }
     }
     return this.readConfig()
   }
 
   async chromeInfo(): Promise<ComputerUseChromeInfo> {
     const c = await this.readConfig()
+    await this.prepareExtension().catch((e) => this.o.onLog(`Could not prepare the Chrome extension: ${(e as Error).message}`))
     return { extensionPath: this.extensionDir, port: c.port, token: c.bearer }
+  }
+
+  /**
+   * Write Forge's copy of the vendored extension: renamed so Chrome shows it as Forge's (and, as
+   * an unpacked extension from a different folder, it gets its own ID and its own settings next
+   * to Cindro's), with Forge's ports as defaults, and without Cindro's chat side panel.
+   * Rewritten only when the vendored extension (or this transform) changed.
+   */
+  async prepareExtension(): Promise<string> {
+    const src = this.vendoredExtensionDir
+    const dest = this.extensionDir
+    const files = (await fs.readdir(src, { withFileTypes: true })).filter((f) => f.isFile()).map((f) => f.name).sort()
+    const h = createHash('sha256').update(`forge-extension-v1|${DEFAULT_PORT}|${PAIR_PORT}`)
+    for (const f of files) h.update(f).update(await fs.readFile(join(src, f)))
+    const stamp = h.digest('hex')
+    const stampFile = join(dest, '.forge-stamp')
+    if ((await fs.readFile(stampFile, 'utf8').catch(() => '')) === stamp) return dest
+    await fs.mkdir(dest, { recursive: true })
+    for (const f of files) {
+      let body: Buffer | string = await fs.readFile(join(src, f))
+      if (/\.(js|html|json)$/.test(f)) body = brandExtensionFile(f, body.toString('utf8'))
+      await fs.writeFile(join(dest, f), body)
+    }
+    await fs.writeFile(stampFile, stamp)
+    return dest
   }
 
   // ------------------------------------------------------------ status
@@ -167,6 +228,23 @@ export class ComputerUseEngine {
       return { ok: j.service === 'computer-use-mcp' || j.service === undefined, extension: !!j.extension_connected }
     } catch {
       return { ok: false, extension: false }
+    }
+  }
+
+  /**
+   * Whether the engine answering on the port is Forge's: the auth middleware rejects every path
+   * but /health and /ready with 401 unless the bearer token matches Forge's config.
+   */
+  private async isOurs(cfg: EngineConfig): Promise<boolean> {
+    if (!cfg.bearer) return false
+    try {
+      const r = await (this.o.fetch ?? fetch)(`http://127.0.0.1:${cfg.port}/forge-owner-check`, {
+        headers: { authorization: `Bearer ${cfg.bearer}` },
+        signal: AbortSignal.timeout(2500)
+      })
+      return r.status !== 401 && r.status !== 403
+    } catch {
+      return false
     }
   }
 
@@ -289,18 +367,29 @@ export class ComputerUseEngine {
 
   // ------------------------------------------------------------ run
 
-  /** Start the engine, or attach to one already answering on the port (Cindro's own, or a leftover). */
+  /**
+   * Start Forge's engine. A Forge engine left running from before (same token) is reused; anything
+   * else on Forge's port (e.g. Cindro's engine) is never used.
+   */
   async start(): Promise<EngineConfig> {
     if (this.proc || this.attached) return this.readConfig()
     this.error = null
     const cfg = await this.ensureConfig()
     await this.checkPrerequisites()
+    await this.prepareExtension().catch(() => undefined)
     const h = await this.health(cfg.port)
     if (h.ok) {
+      if (!(await this.isOurs(cfg))) {
+        this.state = 'error'
+        this.error = `Port ${cfg.port} is used by another computer-use engine (not Forge's). Forge does not share Cindro's engine; stop the other one or change "port" in ${this.configFile}.`
+        this.o.onLog(this.error)
+        await this.changed()
+        throw new Error(this.error)
+      }
       this.attached = true
       this.state = 'attached'
       this.extensionConnected = h.extension
-      this.o.onLog(`An engine is already running on port ${cfg.port}; using it.`)
+      this.o.onLog(`Forge's engine is already running on port ${cfg.port}; using it.`)
       this.startPolling(cfg.port)
       await this.changed()
       return cfg
@@ -312,11 +401,11 @@ export class ComputerUseEngine {
     this.state = 'starting'
     await this.changed()
     const win = process.platform === 'win32'
-    const file = win ? this.venvPython() : join(this.venvDir, 'bin', 'computer-use-mcp')
-    const args = win ? [join(this.windowsDir, 'server_windows.py')] : []
-    // no bytecode next to the bundled sources (read-only in an installed app)
-    const env = commandEnv({ PYTHONPATH: undefined, VIRTUAL_ENV: this.venvDir, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' })
-    delete env.PYTHONPATH
+    if (!existsSync(this.launcher)) throw new Error(`The engine launcher is missing (${this.launcher}).`)
+    const file = this.venvPython()
+    const args = win ? [this.launcher, join(this.windowsDir, 'server_windows.py')] : [this.launcher]
+    await fs.mkdir(this.stateDir, { recursive: true })
+    const env = engineEnv({ venvDir: this.venvDir, configDir: this.configDir, stateDir: this.stateDir })
     this.o.onLog(`Starting the engine on 127.0.0.1:${cfg.port}…`)
     const sup = spawnSupervised(file, args, { cwd: win ? this.windowsDir : this.venvDir, env }, {
       stdout: (d) => d.split(/\r?\n/).filter(Boolean).forEach((l) => this.o.onLog(l)),
@@ -384,4 +473,38 @@ export class ComputerUseEngine {
       void killTree(this.proc.pid)
     }
   }
+}
+
+/** Environment for Forge's engine process: Forge's config and state dirs, never Cindro's. */
+export function engineEnv(o: { venvDir: string; configDir: string; stateDir: string }): NodeJS.ProcessEnv {
+  // no bytecode next to the bundled sources (read-only in an installed app)
+  const env = commandEnv({
+    VIRTUAL_ENV: o.venvDir,
+    PYTHONUNBUFFERED: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONDONTWRITEBYTECODE: '1',
+    FORGE_CU_CONFIG_DIR: o.configDir,
+    FORGE_CU_STATE_DIR: o.stateDir,
+    JARVIS_CONFIG_DIR: join(o.stateDir, 'jarvis-config')
+  })
+  delete env.PYTHONPATH
+  // a Cindro agent session's variables must not leak into Forge's engine
+  for (const k of Object.keys(env)) if (/^JARVIS_/.test(k) && k !== 'JARVIS_CONFIG_DIR') delete env[k]
+  return env
+}
+
+/** Rebrand one file of the vendored extension for Forge (name, ports, wording; no side panel). */
+export function brandExtensionFile(name: string, text: string): string {
+  if (name === 'manifest.json') {
+    const m = JSON.parse(text) as Record<string, unknown> & { permissions?: string[]; action?: Record<string, unknown> }
+    m.name = 'Forge Computer Use'
+    m.description = 'Connects this browser to Forge\'s computer-use engine so Claude can drive it from your Forge session.'
+    m.action = { ...(m.action ?? {}), default_title: 'Forge — computer use' }
+    delete m.side_panel
+    if (Array.isArray(m.permissions)) m.permissions = m.permissions.filter((p) => p !== 'sidePanel')
+    return JSON.stringify(m, null, 2) + '\n'
+  }
+  let out = text.replace(/\b8794\b/g, String(DEFAULT_PORT)).replace(/\b8795\b/g, String(PAIR_PORT))
+  if (name === 'options.html' || name === 'options.js') out = out.replace(/Cindro co-worker side panel/g, 'Side panel (not used by Forge)').replace(/the Cindro app/g, 'Forge').replace(/Cindro/g, 'Forge')
+  return out
 }

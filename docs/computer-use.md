@@ -25,16 +25,28 @@ On the first start, Forge creates its own Python environment in `<Forge data>/co
 installs the engine there. It uses `uv` when it is on PATH, otherwise Python 3.12+. Install output appears
 under **Show log**.
 
-The engine listens on `127.0.0.1:8794` and appears as the built-in **Computer Use** server under
+The engine listens on `127.0.0.1:8796` and appears as the built-in **Computer Use** server under
 Settings → MCP servers. Every tool call goes through Forge's normal approval mode.
 
-Configuration:
+### Separate from Cindro
 
-- The engine uses `~/.computer-use/config.yaml`. If the file doesn't exist, Forge creates it with a
-  loopback-only host and a random token.
-- If Cindro is installed, its existing config is used as-is.
-- If an engine is already answering on the port, for example Cindro's, Forge uses it instead of starting a
-  second one.
+Forge's computer use is fully isolated, so Forge and Cindro can be installed on the same machine:
+
+| | Cindro | Forge |
+|---|---|---|
+| Engine port | 8794 | 8796 |
+| Pairing port | 8795 (daemon) | 8797 |
+| Config (token, port) | `~/.computer-use/config.yaml` | `<Forge data>/computer-use/config/config.yaml` |
+| Engine state (trust policies, logs, …) | `~/.config/jarvis`, `~/.local/share/jarvis` | `<Forge data>/computer-use/state` |
+| Chrome extension | "Computer Use Bridge" | "Forge Computer Use", from `<Forge data>/computer-use/chrome-extension` |
+
+- Forge creates its config on first start with a loopback-only host and a random token. It never reads or
+  writes `~/.computer-use`. A Forge config that points at 8794 or 8795 is moved to 8796.
+- Forge reuses an engine already answering on its port only if it accepts Forge's token (an engine Forge
+  left running). Anything else on that port, such as Cindro's engine, is never used. Forge shows an error
+  instead.
+- The engine is started through `resources/forge-engine/forge_launch.py`. This launcher points the vendored
+  engine at Forge's config and state folders without editing it, and it never contacts Cindro's daemon.
 
 Platform requirements:
 
@@ -48,13 +60,15 @@ Platform requirements:
 1. In Settings → Computer use → Browser extension, click **Open chrome://extensions**. If no browser is
    found, open it yourself.
 2. Turn on **Developer mode**, click **Load unpacked**, and pick the folder shown. **Copy path** and
-   **Open folder** help with this.
-3. Click **Generate pairing code**. In the extension's Options, paste the code under **Pair with a code**.
+   **Open folder** help with this. This is Forge's own copy of the extension, called **Forge Computer
+   Use**. It is separate from Cindro's "Computer Use Bridge", so load it even if Cindro's is installed;
+   both can stay. If you loaded the extension from Forge's `resources/chrome-extension` folder before,
+   remove that copy.
+3. Click **Generate pairing code**. In the Forge extension's Options, paste the code under **Pair with a code**.
    - The code is single use and expires after 5 minutes.
-   - Forge serves the pairing on `127.0.0.1:8795`. If Cindro is already using that port, Forge picks another
-     one and shows it next to the code; enter it as the pairing port.
+   - Forge serves the pairing on `127.0.0.1:8797`, which is the extension's default. If that port is busy,
+     Forge picks another one and shows it next to the code; enter it as the pairing port.
    - You can also enter the port and token by hand.
 4. The status line switches to **Chrome is connected**.
 
-The extension's chat side panel is a Cindro feature and does nothing in Forge. Claude drives the browser from
-your Forge session.
+Forge's copy leaves out Cindro's chat side panel. Claude drives the browser from your Forge session.
