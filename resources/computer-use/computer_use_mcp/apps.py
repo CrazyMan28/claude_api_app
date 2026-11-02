@@ -1,0 +1,218 @@
+"""Enumerate and launch desktop applications (.desktop entries).
+
+Launching goes through `systemd-run --user` with the ACTIVE session's env so
+apps get the right Wayland display, land in their own transient unit (they
+survive MCP server restarts — a plain child would die with the service
+cgroup), and work for remote agents that have no shell here. Exec= field
+codes (%u/%f/...) are stripped rather than going through gio, because gio
+exits right after spawning and systemd would reap the orphaned app.
+"""
+
+from __future__ import annotations
+
+import configparser
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from computer_use_mcp import session, windows
+
+# Chromium-family browsers are SINGLE-INSTANCE per --user-data-dir: launching
+# `google-chrome` with the user's default profile reconnects to whatever Chrome
+# is already running (on the user's REAL screen) and just opens a tab there —
+# NOT in the nested agent desktop. To keep the agent's browser confined to its
+# own desktop we give it a private profile dir.
+_CHROMIUM_HINTS = ("chrome", "chromium", "brave", "msedge", "microsoft-edge",
+                   "vivaldi", "opera")
+
+
+def _agent_profile_dir(subdir: str) -> Path:
+    """A per-agent-session writable dir, e.g. ~/.local/share/jarvis/agent/<sid>/<subdir>."""
+    sid = os.environ.get("JARVIS_AGENT_SESSION", "default")
+    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    d = base / "jarvis" / "agent" / sid / subdir
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _isolate_browser_argv(argv: list[str]) -> list[str]:
+    """For an AGENT-desktop launch of a chromium-family browser, force a private
+    --user-data-dir (+ skip first-run prompts) so it opens a FRESH instance inside
+    the nested compositor instead of hijacking the user's real Chrome window."""
+    if not argv:
+        return argv
+    exe = Path(argv[0]).name.lower()
+    if not any(h in exe for h in _CHROMIUM_HINTS):
+        return argv
+    if any(a.startswith("--user-data-dir") for a in argv):
+        return argv  # caller already pinned a profile
+    profile = _agent_profile_dir("chrome")
+    # Insert flags right after the binary so they apply before any URL args.
+    return [argv[0], f"--user-data-dir={profile}", "--no-first-run",
+            "--no-default-browser-check"] + argv[1:]
+
+APP_DIRS = [
+    Path.home() / ".local/share/applications",
+    Path.home() / ".local/share/flatpak/exports/share/applications",
+    Path("/var/lib/flatpak/exports/share/applications"),
+    Path("/var/lib/snapd/desktop/applications"),
+    Path("/usr/local/share/applications"),
+    Path("/usr/share/applications"),
+]
+
+
+def list_apps(filter_text: str | None = None) -> list[dict]:
+    apps: dict[str, dict] = {}
+    for d in APP_DIRS:  # earlier dirs shadow later ones (XDG precedence)
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.desktop")):
+            app_id = f.stem
+            if app_id in apps:
+                continue
+            cp = configparser.RawConfigParser(strict=False)
+            try:
+                cp.read(f, encoding="utf-8")
+            except (configparser.Error, OSError, UnicodeDecodeError):
+                continue
+            if not cp.has_section("Desktop Entry"):
+                continue
+            e = dict(cp.items("Desktop Entry"))
+            if e.get("type", "Application") != "Application":
+                continue
+            if e.get("nodisplay", "").lower() == "true" or e.get("hidden", "").lower() == "true":
+                continue
+            if not e.get("exec"):
+                continue
+            apps[app_id] = {
+                "id": app_id,
+                "name": e.get("name", app_id),
+                "comment": e.get("comment", ""),
+                "exec": e["exec"],
+                "terminal": e.get("terminal", "").lower() == "true",
+                "path": str(f),
+            }
+    out = sorted(apps.values(), key=lambda a: a["name"].lower())
+    if filter_text:
+        ft = filter_text.lower()
+        out = [a for a in out
+               if ft in a["id"].lower() or ft in a["name"].lower() or ft in a["comment"].lower()]
+    return out
+
+
+def _resolve(app: str) -> dict | None:
+    apps = list_apps()
+    al = app.lower()
+    for a in apps:
+        if a["id"].lower() == al or a["name"].lower() == al:
+            return a
+    for pool in (
+        [a for a in apps if a["id"].lower().startswith(al) or a["name"].lower().startswith(al)],
+        [a for a in apps if al in a["id"].lower() or al in a["name"].lower()],
+    ):
+        if len(pool) == 1:
+            return pool[0]
+        if pool:
+            names = ", ".join(f"{a['id']} ({a['name']})" for a in pool[:8])
+            raise RuntimeError(f"Ambiguous app {app!r} — candidates: {names}")
+    return None
+
+
+def _exec_argv(exec_line: str) -> list[str]:
+    """Strip .desktop Exec field codes (%u, %F, ...) down to a plain argv."""
+    argv = [t for t in shlex.split(exec_line) if not (t.startswith("%") and len(t) == 2)]
+    if not argv:
+        raise RuntimeError(f"Unusable Exec line: {exec_line!r}")
+    return argv
+
+
+def _default_which() -> str:
+    """When this engine is bound to a nested agent desktop (the daemon set
+    JARVIS_AGENT_*), app launches must land THERE by default — not on the host
+    seat. Outside agent mode the default stays the real active session."""
+    return "agent" if session.compositor_hint() == "agent" else "active"
+
+
+def launch(app: str, wait_for_window: bool = True, timeout: float = 10.0,
+           which: str | None = None) -> dict:
+    if which is None:
+        which = _default_which()
+    info = session.get_session(which)
+    is_agent = info.kind == "agent"
+    entry = _resolve(app)
+    if entry:
+        # A terminal .desktop entry on the host seat just nests gio/xterm wrongly,
+        # so it's refused there; in the nested agent desktop a terminal IS a
+        # first-class window we want to open, so allow it.
+        if entry["terminal"] and not is_agent:
+            raise RuntimeError(f"{entry['name']} is a terminal app — run it from a shell instead.")
+        argv = _exec_argv(entry["exec"])
+        label = entry["name"]
+    else:
+        argv = shlex.split(app)
+        if shutil.which(argv[0]) is None:
+            raise RuntimeError(
+                f"No installed app or command matches {app!r}. Use app_list to see "
+                "installed applications."
+            )
+        label = app
+
+    env = info.env()
+    # Scope window polling to THIS session. In agent mode this avoids the host
+    # KDE branch (kscreen-doctor blocks ~10s while the screen is locked), which
+    # otherwise makes wait_for_window — and the whole MCP call — time out.
+    win_scope = info.kind if is_agent else "all"
+    before = {w["id"] for w in windows.list_windows(win_scope) if "error" not in w}
+
+    if is_agent:
+        # Confine single-instance browsers to a private profile so they open in
+        # the nested desktop instead of hijacking the user's real browser window.
+        argv = _isolate_browser_argv(argv)
+        # Launch INTO the nested compositor: `swaymsg exec` spawns the process as
+        # a child of the nested sway, which inherits that sway's WAYLAND_DISPLAY
+        # so the window maps on HEADLESS-1 (never the host seat). systemd-run with
+        # the host bus would instead spawn under the user manager on wayland-0.
+        if not info.swaysock:
+            raise RuntimeError("agent session has no swaysock — nested compositor not ready")
+        cmd = ["swaymsg", "-s", info.swaysock, "exec", "--",
+               " ".join(shlex.quote(a) for a in argv)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"swaymsg exec failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        unit = None
+    else:
+        unit = f"cu-app-{int(time.time() * 1000)}"
+        cmd = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}"]
+        for key in ("WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR",
+                    "DBUS_SESSION_BUS_ADDRESS", "SWAYSOCK", "XDG_SESSION_TYPE"):
+            if key in env:
+                cmd.append(f"--setenv={key}={env[key]}")
+        cmd += ["--", *argv]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if proc.returncode != 0:
+            raise RuntimeError(f"systemd-run failed: {proc.stderr.strip()}")
+
+    result = {"launched": label, "argv": argv, "unit": unit,
+              "which": info.kind, "new_windows": []}
+    if wait_for_window:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            current = [w for w in windows.list_windows(win_scope) if "error" not in w]
+            new = [w for w in current if w["id"] not in before]
+            if new:
+                result["new_windows"] = new
+                break
+        if not result["new_windows"]:
+            # Single-instance apps just raise their existing window.
+            al = label.lower()
+            existing = [w for w in windows.list_windows(win_scope) if "error" not in w
+                        and (al in (w.get("app") or "").lower() or al in (w.get("title") or "").lower())]
+            result["existing_windows"] = existing
+            result["note"] = ("no new window appeared (single-instance app already running, "
+                              "still starting, or background service); see existing_windows")
+    return result

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Computer Use Bridge — Options</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 460px; margin: 2rem auto; color: #ddd; background: #1b1e23; }
+    h1 { font-size: 1.1rem; }
+    label { display: block; margin: 1rem 0 0.25rem; font-weight: 600; }
+    input { width: 100%; padding: 0.5rem; border-radius: 6px; border: 1px solid #444; background: #11141a; color: #eee; box-sizing: border-box; }
+    button { margin-top: 1.25rem; padding: 0.5rem 1.25rem; border-radius: 6px; border: 0; background: #3b82f6; color: white; font-weight: 600; cursor: pointer; }
+    #status { margin-top: 1rem; padding: 0.5rem 0.75rem; border-radius: 6px; background: #11141a; }
+    .ok { color: #4ade80; } .bad { color: #f87171; }
+    code { background: #11141a; padding: 0.1rem 0.3rem; border-radius: 4px; }
+    h2 { font-size: 0.95rem; margin: 1.75rem 0 0; padding-top: 1.25rem; border-top: 1px solid #2a2f38; }
+    .hint { color: #8aa; font-size: 0.8rem; margin: 0.35rem 0 0; }
+  </style>
+</head>
+<body>
+  <h1>Computer Use Bridge</h1>
+  <p>Connects to the local computer-use MCP server + the Cindro desktop daemon.</p>
+
+  <h2 style="margin-top:0.5rem;border:0;padding:0">Pair with a code (easy)</h2>
+  <p class="hint">In the Cindro app open <b>Settings → Browser Extension → “Generate
+     pairing code”</b>, then paste the code here. Cindro fills in both tokens for you —
+     no hunting through config files.</p>
+  <label for="pairCode">Pairing code</label>
+  <input id="pairCode" type="text" inputmode="numeric" autocomplete="off"
+         placeholder="6-digit code from the Cindro app">
+  <label for="pairPort">Cindro control port</label>
+  <input id="pairPort" type="number" value="8795">
+  <button id="pair">Pair</button>
+  <div id="pairStatus" class="hint"></div>
+
+  <h2>Or enter tokens manually</h2>
+  <p class="hint">The bearer token is in <code>~/.computer-use/config.yaml</code> on
+     this machine.</p>
+  <label for="port">Server port</label>
+  <input id="port" type="number" value="8794">
+  <label for="token">Bearer token</label>
+  <input id="token" type="password" placeholder="paste bearer_token here">
+
+  <h2>Cindro co-worker side panel</h2>
+  <p class="hint">The side panel chat connects to the desktop daemon's control
+     WebSocket. Token is in <code>~/.config/jarvis/control_token</code> on this
+     machine (the desktop daemon's control token).</p>
+  <label for="controlPort">Cindro control port</label>
+  <input id="controlPort" type="number" value="8795">
+  <label for="controlToken">Cindro control token</label>
+  <input id="controlToken" type="password" placeholder="paste control_token here">
+
+  <button id="save">Save &amp; Connect</button>
+  <div id="status">…</div>
+  <script src="options.js"></script>
+</body>
+</html>

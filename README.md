@@ -30,6 +30,10 @@ Same app, same UI and features as on Windows. Download one of these from [Releas
 
 On Linux the API key is encrypted with the desktop keyring (GNOME Keyring / KWallet, through libsecret). Most desktops already run one; if Settings says OS-level encryption is unavailable, install and unlock one and restart Forge. `run_command` uses bash. For phone pairing, install Tailscale so the `tailscale` CLI is on your PATH.
 
+## Computer use (desktop + Chrome)
+
+Forge bundles Cindro's computer-use engine as a built-in MCP server, so Claude can see your screen, control the mouse and keyboard, and drive Chrome. Turn it on in **Settings → Computer use**. The first start installs the engine (needs `uv` or Python 3.12+). The same page walks you through loading the Chrome extension and pairing it with a one-time code. Details: [docs/computer-use.md](docs/computer-use.md).
+
 ## Forge for Android
 
 Use Forge from your phone. You can:

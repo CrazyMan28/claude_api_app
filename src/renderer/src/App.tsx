@@ -9,6 +9,7 @@ import { Composer } from './components/Composer'
 import { ApprovalCard } from './components/ApprovalCard'
 import { QuestionCard } from './components/QuestionCard'
 import { SidePanel, type PanelTab } from './components/SidePanel'
+import { DEFAULT_PANEL_WIDTH, PanelResizer, clampPanel } from './components/PanelResizer'
 import { ModelOptions, SettingsModal, type SettingsTab } from './components/SettingsModal'
 import { Welcome } from './components/Welcome'
 import { ProjectPicker } from './components/ProjectPicker'
@@ -39,6 +40,9 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined)
   const [showPanel, setShowPanel] = useState(() => window.innerWidth >= 1280)
   const [panelTab, setPanelTab] = useState<PanelTab>('changes')
+  const [panelWidth, setPanelWidth] = useState<number | null>(null)
+  const [winWidth, setWinWidth] = useState(() => window.innerWidth)
+  const [resizing, setResizing] = useState(false)
   const [availableModels, setAvailableModels] = useState<string[] | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
   const [subagents, setSubagents] = useState<SubagentSummary[]>([])
@@ -50,6 +54,14 @@ export function App() {
   const [drawer, setDrawer] = useState(false)
   const [picking, setPicking] = useState(false)
   const [online, setOnline] = useState(true)
+
+  // side panel width: saved in settings, follows drags, always leaves room for the chat
+  useEffect(() => {
+    const onResize = (): void => setWinWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const effectivePanelWidth = clampPanel(panelWidth ?? settings?.panelWidth ?? DEFAULT_PANEL_WIDTH, winWidth)
 
   const currentIdRef = useRef<string | null>(null)
   currentIdRef.current = current?.id ?? null
@@ -744,8 +756,24 @@ export function App() {
             </motion.div>
           )}
           {showPanel && !mobile && (
-            <motion.div key="panel" initial={{ width: 0, opacity: 0 }} animate={{ width: 'auto', opacity: 1 }} exit={{ width: 0, opacity: 0 }} transition={{ duration: 0.22 }} style={{ display: 'flex', minHeight: 0, overflow: 'hidden' }}>
-              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} subagents={subagents} jobs={jobs} view={viewRec} tab={panelTab} onTab={setPanelTab} onOpenAgent={(id) => void openAgent(id)} />
+            <motion.div key="panel" initial={{ width: 0, opacity: 0 }} animate={{ width: 'auto', opacity: 1 }} exit={{ width: 0, opacity: 0 }} transition={{ duration: 0.22 }} style={{ display: 'flex', minHeight: 0, overflow: 'clip', position: 'relative', zIndex: 2 }}>
+              <PanelResizer
+                width={effectivePanelWidth}
+                active={resizing}
+                onStart={() => setResizing(true)}
+                onResize={(w) => setPanelWidth(clampPanel(w, winWidth))}
+                onEnd={(w) => {
+                  setResizing(false)
+                  const v = clampPanel(w, winWidth)
+                  setPanelWidth(v)
+                  void window.forge.updateSettings({ panelWidth: v }).then(setSettings).catch(() => undefined)
+                }}
+                onReset={() => {
+                  setPanelWidth(DEFAULT_PANEL_WIDTH)
+                  void window.forge.updateSettings({ panelWidth: DEFAULT_PANEL_WIDTH }).then(setSettings).catch(() => undefined)
+                }}
+              />
+              <SidePanel session={current} settings={settings} running={running} refreshKey={refreshKey} subagents={subagents} jobs={jobs} view={viewRec} tab={panelTab} onTab={setPanelTab} onOpenAgent={(id) => void openAgent(id)} width={effectivePanelWidth} />
             </motion.div>
           )}
         </AnimatePresence>

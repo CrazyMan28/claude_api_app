@@ -22,6 +22,8 @@ interface Props {
   onOpenAgent(id: string): void
   tab: PanelTab
   onTab(t: PanelTab): void
+  /** desktop: user-chosen width in px (the mobile sheet is full width) */
+  width?: number
 }
 
 function editsOf(messages: ApiMessage[], toolMeta: Record<string, ToolMeta>): { path: string; diffs: string[] }[] {
@@ -41,13 +43,13 @@ function editsOf(messages: ApiMessage[], toolMeta: Record<string, ToolMeta>): { 
   return [...byPath.values()]
 }
 
-export function SidePanel({ session, settings, running, refreshKey, subagents, jobs, view, onOpenAgent, tab, onTab }: Props) {
+export function SidePanel({ session, settings, running, refreshKey, subagents, jobs, view, onOpenAgent, tab, onTab, width }: Props) {
   const changes = useMemo(() => (view ? editsOf(view.messages, view.toolMeta) : session ? editsOf(session.messages, session.toolMeta) : []), [session, view])
   const active = subagents.filter(isActive).length
   const runningJobs = jobs.filter((j) => j.status === 'running').length
 
   return (
-    <aside className="side-panel">
+    <aside className="side-panel" style={width ? { width } : undefined}>
       <div className="tabs">
         <button className={`tab ${tab === 'changes' ? 'on' : ''}`} onClick={() => onTab('changes')}>
           <FileDiff size={14} /> Changes {changes.length > 0 && <span className="count">{changes.length}</span>}

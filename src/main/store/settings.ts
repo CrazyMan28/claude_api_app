@@ -42,8 +42,13 @@ export const DEFAULT_SETTINGS: Settings = {
   limitMonthly: 0,
   lastProjectDir: null,
   loadProjectClaudeDir: true,
-  remote: { enabled: false, port: 47821 }
+  remote: { enabled: false, port: 47821 },
+  computerUse: { enabled: false, autoStart: true },
+  panelWidth: 400
 }
+
+export const PANEL_MIN = 280
+export const PANEL_MAX = 1400
 
 const APPROVAL_MODES: ApprovalMode[] = ['ask', 'auto-edits', 'auto', 'read-only']
 const MODEL_ID = /^[a-z0-9][a-z0-9.\-]{1,99}$/
@@ -117,6 +122,13 @@ function sanitize(patch: Partial<Settings>, base: Settings): Settings {
     const port = num(patch.remote.port, 1024, 65535)
     if (port !== undefined) out.remote.port = Math.round(port)
   }
+  out.computerUse = { ...(base.computerUse ?? DEFAULT_SETTINGS.computerUse) }
+  if (patch.computerUse && typeof patch.computerUse === 'object') {
+    if (typeof patch.computerUse.enabled === 'boolean') out.computerUse.enabled = patch.computerUse.enabled
+    if (typeof patch.computerUse.autoStart === 'boolean') out.computerUse.autoStart = patch.computerUse.autoStart
+  }
+  const pw = num(patch.panelWidth, PANEL_MIN, PANEL_MAX)
+  out.panelWidth = Math.round(pw ?? base.panelWidth ?? DEFAULT_SETTINGS.panelWidth)
   return out
 }
 
@@ -157,7 +169,7 @@ export class SettingsStore {
   }
 
   get(): Settings {
-    return { ...this.settings, subagents: { ...this.settings.subagents }, jobs: { ...this.settings.jobs } }
+    return { ...this.settings, subagents: { ...this.settings.subagents }, jobs: { ...this.settings.jobs }, computerUse: { ...this.settings.computerUse } }
   }
 
   /** Key for a profile id; null/undefined selects the default profile. */

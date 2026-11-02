@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, session as electronSession, shell } from 'electron'
 import { join } from 'node:path'
+import { existsSync } from 'node:fs'
 import { z } from 'zod'
 import Anthropic from '@anthropic-ai/sdk'
 import { EFFORTS } from '@shared/models'
@@ -17,6 +18,8 @@ import { PluginManager } from './plugins/manager'
 import { DeviceStore } from './remote/devices'
 import { RemoteController } from './remote/controller'
 import { answersSchema, remoteMethods, type Handlers } from './remote/methods'
+import { ComputerUseEngine } from './computerUse/engine'
+import { ChromePairing, openExtensionsPage } from './computerUse/chrome'
 
 // Smoke-test hooks (used by CI/e2e only): isolated data dir.
 if (process.env.FORGE_USER_DATA) app.setPath('userData', process.env.FORGE_USER_DATA)
@@ -50,6 +53,10 @@ let plugins: PluginManager
 let devices: DeviceStore
 let remote: RemoteController
 let mainWindow: BrowserWindow | null = null
+let cuEngine: ComputerUseEngine
+let cuPairing: ChromePairing
+/** recent computer-use engine / install output (for Settings → Computer use) */
+const cuLog: string[] = []
 /** model ids each profile's key can list (used to validate delegation); filled by Test or on demand */
 const profileModels = new Map<string, string[]>()
 const profileModelsFetchedAt = new Map<string, number>()
@@ -131,6 +138,40 @@ function onApproval(sessionId: string, req: ApprovalRequest): void {
 function sessionsChanged(): void {
   mainWindow?.webContents.send('sessions:changed')
   remote?.broadcast({ type: 'sessions' })
+}
+
+/** Unpackaged runs: <repo>/resources (the app path is the repo for `electron .`, out/main for `electron out/main/index.js`). */
+function devResourcesDir(): string {
+  const candidates = [join(app.getAppPath(), 'resources'), join(__dirname, '..', '..', 'resources')]
+  return candidates.find((d) => existsSync(join(d, 'computer-use'))) ?? candidates[0]!
+}
+
+/** Point the built-in "Computer Use" MCP server at the engine and (re)connect it. */
+async function syncComputerUseServer(): Promise<void> {
+  const st = await cuEngine.status()
+  const live = st.state === 'running' || st.state === 'attached'
+  const cfg = await cuEngine.readConfig()
+  const enabled = settings.get().computerUse.enabled
+  const { config, changed } = await mcpStore.ensureBuiltinComputerUse({ port: cfg.port, bearer: cfg.bearer, enabled })
+  if (!enabled || !live) {
+    await mcp.disconnect(config.id).catch(() => undefined)
+  } else if (changed || !mcp.isConnected(config.id)) {
+    await mcp.disconnect(config.id).catch(() => undefined)
+    void mcp.connect(config.id).catch(() => undefined)
+  }
+  configChanged('mcp')
+}
+
+/** Apply the Computer use setting: start the engine when turned on, stop it when turned off. */
+async function applyComputerUse(): Promise<void> {
+  const cu = settings.get().computerUse
+  if (cu.enabled) {
+    if ((await cuEngine.isInstalled()) || cu.autoStart) await cuEngine.start().catch(() => undefined)
+  } else {
+    cuPairing.stop()
+    await cuEngine.stop()
+  }
+  await syncComputerUseServer()
 }
 
 function configChanged(what: 'mcp' | 'plugins' | 'settings'): void {
@@ -262,8 +303,10 @@ function buildHandlers(): Handlers {
 
   handle('settings:get', none, () => settings.publicView())
   handle('settings:update', z.tuple([z.record(z.string(), z.unknown())]), async (patch) => {
+    const before = settings.get().computerUse.enabled
     const view = await settings.update(patch as Partial<Settings>)
     if (patch.remote) await remote.refresh()
+    if (patch.computerUse && settings.get().computerUse.enabled !== before) void applyComputerUse()
     agent.subagents.sem.pump()
     return view
   })
@@ -383,6 +426,7 @@ function buildHandlers(): Handlers {
     configChanged('mcp')
   })
   handle('mcp:setEnabled', z.tuple([z.string().uuid(), z.boolean()]), async (sid, enabled) => {
+    if (mcpStore.get(sid)?.preset === 'computer-use') throw new Error('Turn the built-in Computer Use server on or off in Settings → Computer use.')
     await mcpStore.setEnabled(sid, enabled)
     if (!enabled) await mcp.disconnect(sid)
     else void mcp.connect(sid).catch(() => undefined)
@@ -405,6 +449,33 @@ function buildHandlers(): Handlers {
     configChanged('mcp')
     return { projectDir: d, overrides }
   })
+
+  // built-in computer use (desktop only: none of these are offered to phones)
+  handle('cu:status', none, () => cuEngine.status())
+  handle('cu:install', none, async () => {
+    await cuEngine.install()
+    return cuEngine.status()
+  })
+  handle('cu:start', none, async () => {
+    await cuEngine.start()
+    await syncComputerUseServer()
+    return cuEngine.status()
+  })
+  handle('cu:stop', none, async () => {
+    cuPairing.stop()
+    await cuEngine.stop()
+    await syncComputerUseServer()
+    return cuEngine.status()
+  })
+  handle('cu:chromeInfo', none, () => cuEngine.chromeInfo())
+  handle('cu:pairStart', none, () => cuPairing.start())
+  handle('cu:pairStop', none, () => cuPairing.stop())
+  handle('cu:openExtensionsPage', none, () => openExtensionsPage())
+  handle('cu:openExtensionFolder', none, async () => {
+    const err = await shell.openPath(cuEngine.extensionDir)
+    if (err) throw new Error(err)
+  })
+  handle('cu:log', none, () => [...cuLog])
 
   handle('plugins:marketplaces', none, () => plugins.marketplaces())
   handle('plugins:addMarketplace', z.tuple([str(1000)]), (src) => plugins.addMarketplace(src))
@@ -500,6 +571,24 @@ app.whenReady().then(async () => {
     // OAuth authorization pages open in the system browser (validated https/loopback URL)
     openExternal: (url) => shell.openExternal(url)
   })
+  cuEngine = new ComputerUseEngine({
+    resourcesDir: app.isPackaged ? process.resourcesPath : devResourcesDir(),
+    dataDir: dataDir(),
+    onLog: (line) => {
+      const l = redactSecrets(line, liveSecrets()).slice(0, 2000)
+      cuLog.push(l)
+      if (cuLog.length > 500) cuLog.splice(0, cuLog.length - 500)
+      mainWindow?.webContents.send('cu:log', l)
+    },
+    onStatus: (st) => {
+      mainWindow?.webContents.send('cu:status', st)
+      void syncComputerUseServer().catch(() => undefined)
+    }
+  })
+  cuPairing = new ChromePairing(
+    () => cuEngine.readConfig(),
+    () => mainWindow?.webContents.send('cu:paired')
+  )
   plugins = new PluginManager(dataDir(), { settings, mcpStore, onChange: () => configChanged('plugins') })
   await plugins.load()
   agent = new Agent({
@@ -552,8 +641,11 @@ app.whenReady().then(async () => {
       for (const n of agent.takeStartupNotices()) emit(n.sessionId, n.ev)
     }, 1500)
   })
-  // connect enabled MCP servers in the background (never opens a browser)
-  for (const s of mcpStore.list()) if (s.enabled && !(s.transport === 'stdio' && !s.stdioAuthorized)) void mcp.connect(s.id).catch(() => undefined)
+  // connect enabled MCP servers in the background (never opens a browser); the built-in
+  // Computer Use server connects once its engine is up
+  for (const s of mcpStore.list()) if (s.enabled && s.preset !== 'computer-use' && !(s.transport === 'stdio' && !s.stdioAuthorized)) void mcp.connect(s.id).catch(() => undefined)
+  if (settings.get().computerUse.enabled && settings.get().computerUse.autoStart) void applyComputerUse().catch(() => undefined)
+  else if (mcpStore.builtinComputerUse()) void syncComputerUseServer().catch(() => undefined)
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
@@ -561,6 +653,8 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   agent?.shutdown()
+  cuPairing?.stop()
+  cuEngine?.dispose()
   void mcp?.disposeAll()
   void remote?.dispose()
 })

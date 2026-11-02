@@ -56,6 +56,36 @@ function sanitizeSchema(schema: unknown): Record<string, unknown> {
   return s
 }
 
+/**
+ * The bundled computer-use engine also carries Cindro-only tools (memory, phone, widgets,
+ * schedules, workflows…) that proxy to Cindro's daemon or duplicate Forge features. Forge offers
+ * only its desktop and browser tools; the engine itself is unchanged.
+ */
+const COMPUTER_USE_ALLOW: RegExp[] = [
+  /^desktop_/,
+  /^mouse_/,
+  /^scroll(_smooth)?$/,
+  /^type_text(_paced)?$/,
+  /^key_(press|down|up)$/,
+  /^clipboard_/,
+  /^window_/,
+  /^workspace_/,
+  /^app_(list|launch)$/,
+  /^session_info$/,
+  /^browser_/,
+  // Windows edition extras
+  /^screen_/,
+  /^click_text$/,
+  /^ui_/,
+  /^wait_for_screen_(change|idle)$/,
+  /^input_release_all$/,
+  /^(excel|word|ppt|office|sheet)_/
+]
+
+export function computerUseToolAllowed(name: string): boolean {
+  return COMPUTER_USE_ALLOW.some((r) => r.test(name))
+}
+
 function emptyStatus(state: McpServerStatus['state']): McpServerStatus {
   return { state, error: null, toolCount: 0, serverInfo: null, protocolVersion: null, oauth: null, lastConnectedAt: null }
 }
@@ -233,7 +263,8 @@ export class McpManager implements McpToolProvider {
       cursor = r.nextCursor
       if (!cursor || tools.length > 1000) break
     }
-    conn.tools = tools.slice(0, 1000)
+    const builtin = this.store.get(id)?.preset === 'computer-use'
+    conn.tools = (builtin ? tools.filter((t) => computerUseToolAllowed(t.name)) : tools).slice(0, 1000)
     this.rebuildNames()
     this.setStatus(id, { toolCount: conn.tools.length })
   }
