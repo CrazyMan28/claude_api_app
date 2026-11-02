@@ -287,6 +287,7 @@ function ServerCard({ s, project, onEdit, onChanged, onError }: { s: McpServerVi
     }
   }
   const st = s.status
+  const builtin = s.preset === 'computer-use'
   const ov = project?.overrides[s.id]
   const inProject = ov ?? s.enabledByDefault
   const tone = st.state === 'connected' ? 'ok' : st.state === 'error' ? 'err' : st.state === 'disabled' ? '' : 'warn'
@@ -295,7 +296,7 @@ function ServerCard({ s, project, onEdit, onChanged, onError }: { s: McpServerVi
       <div className="input-row">
         <Plug size={16} style={{ flex: 'none', color: tone === 'ok' ? 'var(--ok)' : tone === 'err' ? 'var(--err)' : 'var(--text-3)' }} />
         <span className="grow" style={{ minWidth: 0 }}>
-          <strong>{s.name}</strong> {s.preset === 'k2-gateway' && <span className="badge">K2 gateway</span>} {s.pluginId && <span className="badge">from plugin</span>}
+          <strong>{s.name}</strong> {s.preset === 'k2-gateway' && <span className="badge">K2 gateway</span>} {s.preset === 'computer-use' && <span className="badge">built-in</span>} {s.pluginId && <span className="badge">from plugin</span>}
           <div className="muted truncate" style={{ fontSize: 12 }}>
             {s.transport === 'stdio' ? `${s.command} ${(s.args ?? []).join(' ')}` : s.url} · {s.transport === 'stdio' ? 'local command' : s.transport === 'sse' ? 'legacy SSE' : 'Streamable HTTP'}
             {s.headerNames.length > 0 && ` · headers: ${s.headerNames.join(', ')}`}
@@ -306,8 +307,9 @@ function ServerCard({ s, project, onEdit, onChanged, onError }: { s: McpServerVi
           {STATE_LABEL[st.state] ?? st.state}
           {st.state === 'connected' ? ` · ${st.toolCount} tools` : ''}
         </span>
-        <button className={`toggle ${s.enabled ? 'on' : ''}`} onClick={() => void run('enable', () => window.forge.mcpSetEnabled(s.id, !s.enabled))} aria-label="toggle server" title={s.enabled ? 'Disable' : 'Enable'} />
+        {!builtin && <button className={`toggle ${s.enabled ? 'on' : ''}`} onClick={() => void run('enable', () => window.forge.mcpSetEnabled(s.id, !s.enabled))} aria-label="toggle server" title={s.enabled ? 'Disable' : 'Enable'} />}
       </div>
+      {builtin && <div className="help">Bundled desktop + Chrome control. Turn it on, start it and add Chrome in Settings → Computer use.</div>}
       {st.error && st.state !== 'connected' && <div className={`test-result ${st.state === 'error' ? 'err' : ''}`}>{st.error}</div>}
       {s.requiredHeaders && s.requiredHeaders.length > 0 && <div className="test-result err">Needs values for: {s.requiredHeaders.join(', ')} (Edit).</div>}
       <div className="input-row wrap">
@@ -365,18 +367,22 @@ function ServerCard({ s, project, onEdit, onChanged, onError }: { s: McpServerVi
         )}
         <span className="grow" />
         {st.oauth?.signedIn && st.oauth.expiresAt && <span className="muted" style={{ fontSize: 11.5 }}>token until {new Date(st.oauth.expiresAt).toLocaleTimeString()}</span>}
-        <button className="icon-btn sm" title="Edit" onClick={onEdit}>
-          <Pencil size={12} />
-        </button>
-        <button
-          className="icon-btn sm"
-          title="Remove"
-          onClick={() => {
-            if (confirm(`Remove the MCP server "${s.name}" and its saved credentials?`)) void run('remove', () => window.forge.mcpRemove(s.id))
-          }}
-        >
-          <Trash2 size={12} />
-        </button>
+        {!builtin && (
+          <>
+            <button className="icon-btn sm" title="Edit" onClick={onEdit}>
+              <Pencil size={12} />
+            </button>
+            <button
+              className="icon-btn sm"
+              title="Remove"
+              onClick={() => {
+                if (confirm(`Remove the MCP server "${s.name}" and its saved credentials?`)) void run('remove', () => window.forge.mcpRemove(s.id))
+              }}
+            >
+              <Trash2 size={12} />
+            </button>
+          </>
+        )}
       </div>
       {project && <div className="muted" style={{ fontSize: 12 }}>{inProject && s.enabled ? `Available to Claude in ${basename(project.projectDir)}.` : `Not available in ${basename(project.projectDir)}.`}</div>}
       {open && (

@@ -1,0 +1,1255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CINDRO — Chrome co-worker</title>
+  <style>
+    :root {
+      --bg: #0A0E16;
+      --panel: #0E1420;
+      --panel-2: #121A28;
+      --accent: #29E7FF;
+      --accent-bright: #7FF4FF;
+      --muted: #8aa;
+      --text: #EAF6FF;
+      --hairline: rgba(41, 231, 255, 0.18);
+      --hairline-soft: rgba(120, 160, 180, 0.14);
+      --user-bg: rgba(41, 231, 255, 0.12);
+      --user-border: rgba(41, 231, 255, 0.45);
+      --bad: #ff5d6c;
+      --ok: #36e08a;
+      --violet: #B28BFF;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    /* ---- PLAN panel (pinned, above the transcript) ---------------------- */
+    .plan-panel {
+      margin: 6px 8px 0; border: 1px solid var(--hairline);
+      border-radius: 12px; background: var(--panel);
+      box-shadow: 0 0 0 1px rgba(41,231,255,0.04), 0 6px 18px rgba(0,0,0,0.35);
+      overflow: hidden; flex: none;
+    }
+    .plan-panel.hidden { display: none; }
+    .plan-head {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 12px; cursor: pointer; user-select: none;
+      background: linear-gradient(90deg, rgba(41,231,255,0.07), transparent);
+    }
+    .plan-title { font-size: 10px; letter-spacing: 1.6px; font-weight: 700;
+      color: var(--accent-bright); text-transform: uppercase; }
+    .plan-count { font-size: 10px; color: var(--muted); font-family: var(--mono); }
+    .plan-spacer { flex: 1; }
+    .plan-toggle, .plan-dismiss { color: var(--muted); font-size: 12px; padding: 0 3px; }
+    .plan-dismiss:hover { color: var(--bad); }
+    .plan-toggle { transition: transform 160ms; }
+    .plan-panel.collapsed .plan-toggle { transform: rotate(-90deg); }
+    .plan-body { padding: 4px 12px 12px; max-height: 40vh; overflow-y: auto; }
+    .plan-panel.collapsed .plan-body { display: none; }
+    /* checklist rows the renderer emits into the plan body */
+    .plan-item { display: flex; align-items: flex-start; gap: 8px; padding: 3px 0;
+      font-size: 12.5px; color: var(--text); }
+    .plan-item .box { flex: none; width: 15px; text-align: center; margin-top: 1px; }
+    .plan-item.done { color: var(--muted); text-decoration: line-through; }
+    .plan-item.done .box { color: var(--ok); }
+    .plan-item.in_progress .box { color: var(--accent); }
+    .plan-item.pending .box { color: var(--muted); }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: var(--sans); font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+    }
+
+    /* ---------------------------------------------------------- header */
+    header {
+      flex: none;
+      display: flex; align-items: center; gap: 8px;
+      padding: 10px 12px;
+      background: linear-gradient(180deg, rgba(41,231,255,0.06), transparent);
+      border-bottom: 1px solid var(--hairline);
+    }
+    .brand {
+      font-family: var(--mono); font-weight: 700; font-size: 12px;
+      letter-spacing: 1.2px; color: var(--accent-bright);
+      text-shadow: 0 0 10px rgba(41,231,255,0.35);
+      white-space: nowrap;
+    }
+    .brand .sub { color: var(--muted); font-weight: 500; letter-spacing: 0.4px; }
+    .spacer { flex: 1 1 auto; }
+
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%; flex: none;
+      background: var(--bad); box-shadow: 0 0 7px var(--bad);
+      transition: background 200ms, box-shadow 200ms;
+    }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+
+    select.brain {
+      font-family: var(--mono); font-size: 11px;
+      background: var(--panel-2); color: var(--accent-bright);
+      border: 1px solid var(--hairline); border-radius: 6px;
+      padding: 3px 6px; cursor: pointer; outline: none;
+    }
+    .hdrbtn {
+      font-family: var(--mono); font-size: 11px; font-weight: 600;
+      background: var(--panel-2); color: var(--accent-bright);
+      border: 1px solid var(--hairline); border-radius: 6px;
+      padding: 3px 8px; cursor: pointer; outline: none; white-space: nowrap;
+      transition: background 150ms, transform 120ms;
+    }
+    .hdrbtn:hover { background: rgba(41,231,255,0.12); }
+    .hdrbtn:active { transform: scale(0.94); }
+
+    /* --------------------------------------------------- session picker */
+    .sessions {
+      flex: none; max-height: 46vh; overflow-y: auto;
+      background: var(--panel); border-bottom: 1px solid var(--hairline);
+      scrollbar-width: thin; scrollbar-color: var(--hairline) transparent;
+    }
+    .sessions::-webkit-scrollbar { width: 8px; }
+    .sessions::-webkit-scrollbar-thumb { background: var(--hairline); border-radius: 4px; }
+    .sessions-head {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 12px; position: sticky; top: 0;
+      background: var(--panel); border-bottom: 1px solid var(--hairline-soft);
+      font-family: var(--mono); font-size: 11px; letter-spacing: 0.6px;
+      color: var(--accent-bright);
+    }
+    .sessions-head span { flex: 1 1 auto; }
+    .sess-item {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--hairline-soft);
+      transition: background 120ms;
+    }
+    .sess-item:hover { background: rgba(41,231,255,0.08); }
+    .sess-item.current { background: rgba(41,231,255,0.12); }
+    .sess-texts { flex: 1 1 auto; min-width: 0; cursor: pointer; }
+    .sess-title {
+      font-size: 12px; font-weight: 600;
+      color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .sess-meta {
+      font-family: var(--mono); font-size: 10px; color: var(--muted);
+      white-space: nowrap;
+    }
+    .sess-del {
+      flex: none; background: transparent; border: 1px solid transparent;
+      color: var(--muted); font-size: 12px; cursor: pointer; border-radius: 6px;
+      padding: 2px 7px; opacity: 0; transition: opacity 120ms, color 120ms, border-color 120ms;
+    }
+    .sess-item:hover .sess-del { opacity: 1; }
+    .sess-del:hover { color: var(--bad); border-color: rgba(255,93,108,0.45); }
+    .sess-del.armed { opacity: 1; color: var(--bad); border-color: var(--bad);
+      font-size: 10px; letter-spacing: 0.5px; }
+    .sess-empty { padding: 12px; color: var(--muted); font-size: 12px; text-align: center; }
+    .chip {
+      font-family: var(--mono); font-size: 10.5px;
+      color: var(--muted); background: var(--panel-2);
+      border: 1px solid var(--hairline-soft); border-radius: 999px;
+      padding: 3px 8px; white-space: nowrap;
+    }
+
+    /* ----------------------------------------------------- tab context */
+    .tabctx {
+      flex: none;
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--hairline-soft);
+    }
+    .tabctx .meta { min-width: 0; flex: 1 1 auto; }
+    .tabctx .t-title {
+      font-size: 12px; font-weight: 600; color: var(--text);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .tabctx .t-url {
+      font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .iconbtn {
+      flex: none; cursor: pointer; user-select: none;
+      width: 26px; height: 26px; border-radius: 6px;
+      display: grid; place-items: center;
+      background: var(--panel-2); color: var(--accent);
+      border: 1px solid var(--hairline); font-size: 13px;
+      transition: background 150ms, transform 150ms;
+    }
+    .iconbtn:hover { background: rgba(41,231,255,0.12); }
+    .iconbtn:active { transform: scale(0.92); }
+
+    /* ------------------------------------------------------- transcript */
+    #transcript {
+      flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;
+      padding: 12px 10px 4px; display: flex; flex-direction: column; gap: 9px;
+      scrollbar-width: thin; scrollbar-color: var(--hairline) transparent;
+    }
+    #transcript::-webkit-scrollbar { width: 8px; }
+    #transcript::-webkit-scrollbar-thumb { background: var(--hairline); border-radius: 4px; }
+
+    .row { display: flex; }
+    .row.user { justify-content: flex-end; }
+    .row.jarvis { justify-content: flex-start; }
+
+    .bubble {
+      max-width: 86%;
+      padding: 8px 11px; border-radius: 12px;
+      line-height: 1.45; white-space: pre-wrap; word-wrap: break-word;
+      overflow-wrap: anywhere;
+    }
+    .bubble.user {
+      background: var(--user-bg); border: 1px solid var(--user-border);
+      border-bottom-right-radius: 4px; color: var(--text);
+    }
+    .bubble.jarvis {
+      background: var(--panel-2); border: 1px solid var(--hairline-soft);
+      border-bottom-left-radius: 4px; color: var(--text);
+    }
+
+    .thinking {
+      max-width: 90%; font-style: italic; color: var(--muted);
+      font-size: 12px; line-height: 1.4; padding: 2px 4px;
+      white-space: pre-wrap; word-wrap: break-word; overflow-wrap: anywhere;
+    }
+    .thinking-head { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+    .thinking-toggle { transition: transform 160ms; }
+    .thinking.collapsed .thinking-toggle { transform: rotate(-90deg); }
+    .thinking-body { display: block; margin-top: 3px; }
+    .thinking.collapsed .thinking-body { display: none; }
+    .tool {
+      max-width: 92%; font-family: var(--mono); font-size: 11.5px; font-weight: 600;
+      color: var(--accent-bright); padding: 4px 10px;
+      background: rgba(41,231,255,0.10); border: 1px solid var(--hairline);
+      border-left: 3px solid var(--accent); border-radius: 7px;
+      white-space: pre-wrap; word-wrap: break-word; overflow-wrap: anywhere;
+      box-shadow: 0 0 8px rgba(41,231,255,0.08);
+    }
+    .tool.bad { border-left-color: var(--bad); }
+    .errmsg {
+      max-width: 90%; color: var(--bad); font-size: 12px;
+      padding: 6px 10px; background: rgba(255,93,108,0.08);
+      border: 1px solid rgba(255,93,108,0.35); border-radius: 8px;
+      white-space: pre-wrap; word-wrap: break-word; overflow-wrap: anywhere;
+    }
+    .sys {
+      align-self: center; color: var(--muted); font-size: 11px;
+      font-family: var(--mono); text-align: center; padding: 2px 8px;
+      opacity: 0.85;
+    }
+
+    .caret::after {
+      content: "▍"; color: var(--accent); margin-left: 1px;
+      animation: blink 1s step-start infinite;
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+
+    /* ----------------------------------------- whimsical "working" bar */
+    .working {
+      flex: none; display: flex; align-items: center; gap: 9px;
+      padding: 7px 12px; border-top: 1px solid var(--hairline);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 11px; letter-spacing: 0.6px; color: var(--accent);
+      background: linear-gradient(0deg, rgba(41,231,255,0.05), transparent);
+    }
+    .working.hidden { display: none; }
+    .working .spin {
+      width: 13px; height: 13px; border-radius: 50%;
+      border: 2px solid rgba(41,231,255,0.25);
+      border-top-color: var(--accent-bright);
+      animation: spin 0.8s linear infinite;
+    }
+    .working .dots { animation: blink 1.2s step-start infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* --------------------------------------------------------- composer */
+    .composer {
+      flex: none; display: flex; gap: 8px; align-items: flex-end;
+      padding: 10px 10px 12px;
+      border-top: 1px solid var(--hairline);
+      background: linear-gradient(0deg, rgba(41,231,255,0.04), transparent);
+    }
+    #input {
+      flex: 1 1 auto; resize: none; max-height: 120px; min-height: 38px;
+      font-family: var(--sans); font-size: 13px; line-height: 1.4;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--hairline); border-radius: 10px;
+      padding: 9px 11px; outline: none;
+    }
+    #input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(41,231,255,0.12); }
+    #input::placeholder { color: var(--muted); }
+    #input:disabled { opacity: 0.55; }
+
+    .sendbtn, .stopbtn {
+      flex: none; cursor: pointer; user-select: none; font-weight: 700;
+      height: 38px; padding: 0 16px; border-radius: 10px; font-size: 13px;
+      border: 1px solid var(--accent); transition: background 150ms, transform 120ms;
+    }
+    .sendbtn {
+      background: var(--accent); color: #04121a;
+      box-shadow: 0 0 14px rgba(41,231,255,0.35);
+    }
+    .sendbtn:hover { background: var(--accent-bright); }
+    .sendbtn:active { transform: scale(0.96); }
+    .sendbtn:disabled { opacity: 0.5; cursor: default; box-shadow: none; }
+    .stopbtn {
+      background: rgba(255,93,108,0.12); color: var(--bad);
+      border-color: rgba(255,93,108,0.55);
+    }
+    .stopbtn:hover { background: rgba(255,93,108,0.2); }
+
+    /* ----------------------------------------------------- quick flow + "/" palette */
+    .quickbar {
+      flex: none; display: flex; gap: 6px; padding: 6px 10px 0;
+      overflow-x: auto;
+    }
+    .quickbar .chip { cursor: pointer; transition: color 150ms, border-color 150ms, background 150ms; }
+    .quickbar .chip:hover { color: var(--accent-bright); border-color: var(--accent); background: rgba(41,231,255,0.08); }
+
+    .slash-palette {
+      flex: none; margin: 0 10px 6px; max-height: 260px; overflow-y: auto;
+      background: var(--panel); border: 1px solid var(--accent);
+      border-radius: 12px; box-shadow: 0 -8px 22px rgba(0,0,0,0.45);
+      animation: slashIn 160ms ease-out;
+    }
+    @keyframes slashIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .slash-row {
+      display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+      cursor: pointer; border-radius: 9px;
+    }
+    .slash-row:hover, .slash-row.sel { background: rgba(41,231,255,0.10); }
+    .slash-ic {
+      flex: none; width: 26px; height: 26px; border-radius: 8px;
+      display: grid; place-items: center; font-size: 13px;
+      background: var(--panel-2); color: var(--accent);
+    }
+    .slash-ic.agent { color: #B28BFF; background: rgba(178,139,255,0.16); }
+    .slash-ic.skill { color: #5B8CFF; background: rgba(91,140,255,0.16); }
+    .slash-main { min-width: 0; flex: 1 1 auto; }
+    .slash-label { font-family: var(--mono); font-size: 12.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .slash-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .slash-grp { flex: none; font-family: var(--mono); font-size: 8px; letter-spacing: 1px; color: var(--muted); }
+
+    .hidden { display: none !important; }
+
+    /* ================================================= phone panel */
+    .phone-panel {
+      flex: 1 1 auto; display: flex; flex-direction: column;
+      overflow: hidden; background: var(--panel);
+      position: relative; /* anchors new-chat overlay */
+    }
+
+    /* ===================================================== new-chat overlay (C-1) */
+    .phone-new-chat-overlay {
+      position: absolute; inset: 0; z-index: 50;
+      background: var(--panel); display: flex; flex-direction: column;
+      animation: phoneSlideIn 150ms ease-out;
+    }
+    .phone-new-chat-overlay.hidden { display: none !important; }
+    .new-chat-agent-list {
+      flex: 1 1 auto; overflow-y: auto; min-height: 60px; max-height: 220px;
+      border-bottom: 1px solid var(--hairline-soft);
+      scrollbar-width: thin; scrollbar-color: var(--hairline) transparent;
+    }
+    .new-chat-agent-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 12px; border-bottom: 1px solid var(--hairline-soft);
+      cursor: pointer; font-size: 11px; transition: background 120ms;
+    }
+    .new-chat-agent-row:hover { background: rgba(41,231,255,0.07); }
+    .new-chat-agent-row.selected { background: rgba(41,231,255,0.13); }
+    .new-chat-check { font-size: 13px; color: var(--accent); min-width: 16px; text-align: center; }
+
+    /* ===================================================== thread chat bubbles (C-3) */
+    .phone-bubble-wrap {
+      padding: 8px 12px 14px; display: flex; flex-direction: column; gap: 6px;
+      overflow-y: auto; flex: 1 1 auto;
+    }
+    .phone-bubble {
+      padding: 7px 11px; border-radius: 12px;
+      font-size: 11px; font-family: var(--mono);
+      line-height: 1.55; word-wrap: break-word; overflow-wrap: anywhere;
+      max-width: 85%;
+    }
+    .phone-bubble.out {
+      align-self: flex-end;
+      background: rgba(41,231,255,0.12); border: 1px solid rgba(41,231,255,0.25);
+      border-bottom-right-radius: 4px; color: var(--text);
+    }
+    .phone-bubble.in {
+      align-self: flex-start;
+      background: rgba(255,255,255,0.06); border: 1px solid var(--hairline-soft);
+      border-bottom-left-radius: 4px; color: var(--text);
+    }
+    .phone-bubble-title { font-weight: 700; color: var(--accent); margin-bottom: 2px; }
+    .phone-bubble-reply { color: var(--muted); font-size: 10px; margin-top: 4px; }
+    .phone-bubble-meta  { color: var(--muted); font-size: 9.5px; margin-top: 3px; opacity: 0.75; }
+
+    /* active / incoming call banner with pulsing ring */
+    .phone-banner {
+      flex: none; display: flex; align-items: center; gap: 10px;
+      padding: 10px 12px;
+      background: rgba(41,231,255,0.07);
+      border-bottom: 2px solid var(--accent);
+    }
+    .phone-banner-ring {
+      flex: none; width: 34px; height: 34px; border-radius: 50%;
+      background: rgba(41,231,255,0.12); border: 2px solid var(--accent);
+      display: grid; place-items: center; font-size: 17px;
+      animation: ringPulse 1.3s ease-in-out infinite;
+    }
+    @keyframes ringPulse {
+      0%,100% { box-shadow: 0 0 0 0 rgba(41,231,255,0.55); }
+      50%      { box-shadow: 0 0 0 9px rgba(41,231,255,0); }
+    }
+    .phone-banner-info { flex: 1 1 auto; min-width: 0; }
+    .phone-banner-label { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--accent-bright); }
+    .phone-banner-meta  { font-size: 10.5px; color: var(--muted); }
+    .phone-banner-actions { flex: none; display: flex; gap: 6px; }
+
+    /* tab bar */
+    .phone-tabs {
+      flex: none; display: flex; align-items: center; gap: 2px;
+      padding: 6px 8px; border-bottom: 1px solid var(--hairline);
+      background: var(--panel-2);
+    }
+    .phone-tab {
+      font-family: var(--mono); font-size: 11px; font-weight: 600;
+      background: transparent; color: var(--muted);
+      border: 1px solid transparent; border-radius: 7px;
+      padding: 4px 10px; cursor: pointer; outline: none;
+      transition: color 150ms, background 150ms, border-color 150ms;
+      white-space: nowrap;
+    }
+    .phone-tab.active {
+      color: var(--accent-bright); background: rgba(41,231,255,0.10);
+      border-color: var(--hairline);
+    }
+    .phone-tab:hover:not(.active) { color: var(--text); }
+
+    /* scrollable tab view */
+    .phone-view {
+      flex: 1 1 auto; overflow-y: auto;
+      scrollbar-width: thin; scrollbar-color: var(--hairline) transparent;
+    }
+    .phone-view::-webkit-scrollbar { width: 6px; }
+    .phone-view::-webkit-scrollbar-thumb { background: var(--hairline); border-radius: 3px; }
+
+    /* section headings */
+    .phone-section-head {
+      padding: 8px 12px 4px;
+      font-family: var(--mono); font-size: 10px; letter-spacing: 1.2px;
+      color: var(--accent); text-transform: uppercase;
+      display: flex; align-items: center; gap: 6px;
+      border-top: 1px solid var(--hairline-soft);
+    }
+    .phone-section-head:first-child { border-top: none; }
+
+    /* card list */
+    .phone-list { display: flex; flex-direction: column; }
+    .phone-card {
+      padding: 8px 12px; border-bottom: 1px solid var(--hairline-soft);
+      display: flex; flex-direction: column; gap: 2px;
+      transition: background 120ms;
+    }
+    .phone-card:hover { background: rgba(41,231,255,0.05); }
+    .phone-card-title {
+      font-size: 12px; font-weight: 600; color: var(--text);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .phone-card-meta { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+    .phone-card-badge {
+      display: inline-block; padding: 1px 6px; border-radius: 4px;
+      font-size: 10px; font-family: var(--mono);
+      background: rgba(41,231,255,0.12); color: var(--accent);
+    }
+    .phone-card-badge.bad { background: rgba(255,93,108,0.12); color: var(--bad); }
+    .phone-card-badge.ok  { background: rgba(54,224,138,0.12);  color: var(--ok); }
+
+    /* form area */
+    .phone-dialer { padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .phone-field-row { display: flex; flex-direction: column; gap: 3px; }
+    .phone-field-row label {
+      font-family: var(--mono); font-size: 10px; color: var(--muted); letter-spacing: 0.4px;
+    }
+    .phone-input {
+      font-family: var(--mono); font-size: 12px; color: var(--text);
+      background: var(--panel-2); border: 1px solid var(--hairline);
+      border-radius: 7px; padding: 6px 8px; outline: none;
+      resize: none; width: 100%;
+    }
+    .phone-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(41,231,255,0.10); }
+    .phone-select {
+      font-family: var(--mono); font-size: 11px; color: var(--accent-bright);
+      background: var(--panel-2); border: 1px solid var(--hairline);
+      border-radius: 7px; padding: 5px 7px; outline: none; cursor: pointer; width: 100%;
+    }
+
+    /* action buttons */
+    .phone-btn {
+      font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: 0.4px;
+      border-radius: 8px; padding: 7px 16px; cursor: pointer; outline: none;
+      border: 1px solid var(--accent); background: var(--accent); color: #04121a;
+      transition: background 150ms, transform 120ms;
+      box-shadow: 0 0 10px rgba(41,231,255,0.25);
+    }
+    .phone-btn:hover   { background: var(--accent-bright); }
+    .phone-btn:active  { transform: scale(0.96); }
+    .phone-btn:disabled { opacity: 0.45; cursor: default; }
+    .phone-btn.bad {
+      background: rgba(255,93,108,0.12); color: var(--bad);
+      border-color: rgba(255,93,108,0.55); box-shadow: none;
+    }
+    .phone-btn.bad:hover { background: rgba(255,93,108,0.22); }
+    .phone-btn.ok {
+      background: rgba(54,224,138,0.14); color: var(--ok);
+      border-color: rgba(54,224,138,0.5); box-shadow: none;
+    }
+    .phone-btn.ok:hover { background: rgba(54,224,138,0.24); }
+    .phone-sm-btn {
+      font-family: var(--mono); font-size: 10px; font-weight: 600;
+      border-radius: 6px; padding: 3px 8px; cursor: pointer; outline: none;
+      border: 1px solid var(--hairline); background: var(--panel-2); color: var(--accent);
+      transition: background 150ms; white-space: nowrap;
+    }
+    .phone-sm-btn:hover { background: rgba(41,231,255,0.12); }
+    .phone-sm-btn.ok  { color: var(--ok);  border-color: rgba(54,224,138,0.4); }
+    .phone-sm-btn.bad { color: var(--bad); border-color: rgba(255,93,108,0.4); }
+
+    /* result text */
+    .phone-result {
+      font-family: var(--mono); font-size: 11px; line-height: 1.5;
+      color: var(--muted); padding: 4px 0;
+      white-space: pre-wrap; word-wrap: break-word; min-height: 0;
+    }
+    .phone-result.ok  { color: var(--ok); }
+    .phone-result.bad { color: var(--bad); }
+
+    /* status readout */
+    .phone-status-box {
+      margin: 4px 12px 8px; padding: 10px;
+      background: var(--panel-2); border: 1px solid var(--hairline);
+      border-radius: 10px; font-family: var(--mono); font-size: 11px;
+      line-height: 1.7; color: var(--text); white-space: pre-wrap;
+    }
+
+    /* inline badge */
+    .phone-badge {
+      display: inline-block; padding: 2px 8px; border-radius: 6px;
+      font-family: var(--mono); font-size: 10px;
+      background: rgba(41,231,255,0.12); color: var(--accent);
+    }
+    .phone-badge.ok  { background: rgba(54,224,138,0.12); color: var(--ok); }
+    .phone-badge.bad { background: rgba(255,93,108,0.12); color: var(--bad); }
+
+    /* transcript / thread view */
+    .phone-transcript {
+      padding: 8px 12px 14px; font-family: var(--mono); font-size: 11px;
+      line-height: 1.6; color: var(--text);
+      white-space: pre-wrap; word-wrap: break-word;
+    }
+    /* slide-in animation for the phone panel */
+    @keyframes phoneSlideIn {
+      from { opacity: 0; transform: translateY(6px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+    .phone-panel:not(.hidden) { animation: phoneSlideIn 180ms ease-out; }
+
+    /* ===================================================== dialpad */
+    .phone-dial-wrap { padding: 0 0 6px; }
+    .dial-display-wrap {
+      text-align: center; padding: 16px 12px 8px;
+      background: linear-gradient(180deg, rgba(41,231,255,0.05), transparent);
+    }
+    .dial-display {
+      font-family: var(--mono); font-size: 38px; font-weight: 700;
+      color: var(--text); letter-spacing: 6px; min-height: 50px;
+      text-shadow: 0 0 18px rgba(41,231,255,0.22);
+    }
+    .dial-hint { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+    .dial-ext-chips {
+      display: flex; gap: 6px; justify-content: center; flex-wrap: wrap;
+      padding: 6px 12px 10px;
+    }
+    .dial-ext-chip {
+      font-family: var(--mono); font-size: 11px; font-weight: 600;
+      background: var(--panel-2); color: var(--accent-bright);
+      border: 1px solid var(--hairline); border-radius: 999px;
+      padding: 4px 14px; cursor: pointer; outline: none;
+      transition: background 130ms, border-color 130ms, transform 100ms;
+    }
+    .dial-ext-chip:hover { background: rgba(41,231,255,0.12); border-color: var(--accent); }
+    .dial-ext-chip:active { transform: scale(0.92); }
+    .dialpad {
+      display: grid; grid-template-columns: repeat(3, 1fr);
+      gap: 9px; padding: 0 14px;
+    }
+    .dialpad-key {
+      font-family: var(--mono); font-size: 22px; font-weight: 600;
+      background: var(--panel-2); color: var(--text);
+      border: 1px solid var(--hairline); border-radius: 16px;
+      height: 54px; cursor: pointer; outline: none;
+      transition: background 130ms, transform 100ms, box-shadow 130ms;
+      display: grid; place-items: center;
+    }
+    .dialpad-key:hover { background: rgba(41,231,255,0.09); box-shadow: 0 0 8px rgba(41,231,255,0.1); }
+    .dialpad-key:active { transform: scale(0.90); background: rgba(41,231,255,0.18); }
+    .dialpad-sym { font-size: 19px; color: var(--muted); }
+    .dial-action-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 24px 4px;
+    }
+    .dial-call-btn {
+      width: 64px; height: 64px; border-radius: 50%;
+      background: var(--accent); color: #04121a; font-size: 24px;
+      cursor: pointer; border: none; outline: none;
+      display: grid; place-items: center;
+      box-shadow: 0 0 22px rgba(41,231,255,0.45), 0 0 8px rgba(41,231,255,0.22);
+      transition: background 150ms, transform 120ms, box-shadow 150ms;
+    }
+    .dial-call-btn:hover { background: var(--accent-bright); box-shadow: 0 0 28px rgba(41,231,255,0.6); }
+    .dial-call-btn:active { transform: scale(0.91); }
+    .dial-call-btn:disabled { opacity: 0.4; cursor: default; box-shadow: none; }
+    .dialpad-backspace {
+      background: transparent; border: none; font-size: 22px;
+      color: var(--muted); cursor: pointer; outline: none;
+      padding: 10px; border-radius: 12px;
+      transition: color 150ms, background 150ms;
+    }
+    .dialpad-backspace:hover { color: var(--text); background: rgba(255,255,255,0.06); }
+    .dialpad-backspace:active { transform: scale(0.88); }
+    .dial-extras {
+      padding: 4px 14px 6px; font-family: var(--mono); font-size: 11px;
+    }
+    .dial-extras summary {
+      cursor: pointer; color: var(--accent); letter-spacing: 0.4px;
+      outline: none; user-select: none;
+      padding: 4px 0;
+    }
+    .dial-extras[open] summary { color: var(--accent-bright); }
+    .dial-extras > div { padding: 2px 0 4px; }
+
+    /* ===================================================== agent config */
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+    .config-chip {
+      font-family: var(--mono); font-size: 11px; font-weight: 600;
+      background: var(--panel-2); color: var(--muted);
+      border: 1px solid var(--hairline-soft); border-radius: 8px;
+      padding: 4px 11px; cursor: pointer; outline: none;
+      transition: background 130ms, color 130ms, border-color 130ms;
+      white-space: nowrap;
+    }
+    .config-chip.selected {
+      background: rgba(41,231,255,0.14); color: var(--accent-bright);
+      border-color: rgba(41,231,255,0.5);
+    }
+    .config-chip:hover:not(.selected) { color: var(--text); background: rgba(255,255,255,0.05); }
+    .phone-config-section-label {
+      font-family: var(--mono); font-size: 10px; letter-spacing: 1.1px;
+      color: var(--accent); text-transform: uppercase;
+      margin: 4px 0 3px; display: flex; align-items: center; gap: 6px;
+    }
+    .voice-group { padding: 6px 0; border-bottom: 1px solid var(--hairline-soft); }
+    .voice-group:last-child { border-bottom: none; }
+    .voice-group-label {
+      font-family: var(--mono); font-size: 9.5px; color: var(--muted);
+      letter-spacing: 0.7px; text-transform: uppercase; margin-bottom: 5px;
+    }
+    .dial-slider {
+      width: 100%; accent-color: var(--accent); cursor: pointer; height: 4px;
+    }
+
+    /* ===================================================== toggle switch */
+    .toggle-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 0; gap: 8px;
+    }
+    .toggle-row .tgl-body { flex: 1 1 auto; min-width: 0; }
+    .toggle-row .tgl-label { font-size: 12px; font-weight: 600; color: var(--text); }
+    .toggle-row .tgl-sub { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+    .toggle-switch { position: relative; width: 42px; height: 24px; flex: none; }
+    .toggle-switch input { opacity: 0; width: 0; height: 0; }
+    .toggle-slider {
+      position: absolute; inset: 0;
+      background: var(--panel-2); border: 1px solid var(--hairline);
+      border-radius: 12px; cursor: pointer; transition: background 200ms;
+    }
+    .toggle-slider::before {
+      content: ''; position: absolute; width: 18px; height: 18px;
+      left: 2px; top: 2px; background: var(--muted); border-radius: 50%;
+      transition: transform 200ms, background 200ms;
+    }
+    .toggle-switch input:checked + .toggle-slider { background: rgba(41,231,255,0.18); border-color: var(--accent); }
+    .toggle-switch input:checked + .toggle-slider::before { transform: translateX(18px); background: var(--accent); }
+
+    /* ===================================================== settings tiles */
+    .settings-tile {
+      display: flex; align-items: center; gap: 12px;
+      padding: 11px 12px; border-bottom: 1px solid var(--hairline-soft);
+      cursor: pointer; transition: background 120ms;
+    }
+    .settings-tile:hover { background: rgba(41,231,255,0.05); }
+    .settings-tile-icon {
+      width: 36px; height: 36px; border-radius: 50%;
+      background: rgba(41,231,255,0.12); display: grid; place-items: center;
+      font-size: 16px; flex: none;
+    }
+    .settings-tile-body { flex: 1 1 auto; min-width: 0; }
+    .settings-tile-label { font-size: 12px; font-weight: 600; color: var(--text); }
+    .settings-tile-desc { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+    .settings-tile-arrow { color: var(--muted); font-size: 14px; flex: none; }
+
+    /* ===================================================== HUD iframe */
+    .hud-frame-host {
+      flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0;
+      overflow: hidden;
+    }
+    #phoneHudFrame {
+      flex: 1; width: 100%; border: none; background: var(--bg);
+      min-height: 380px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="dot" id="dot" title="daemon connection"></span>
+    <span class="brand">CINDRO <span class="sub">— Chrome co-worker</span></span>
+    <span class="spacer"></span>
+    <button class="hdrbtn" id="sessionsBtn" title="continue an existing conversation (desktop / phone / here)">☰ Sessions</button>
+    <button class="hdrbtn" id="newBtn" title="start a fresh conversation">+ New</button>
+    <select class="brain" id="brain" title="brain">
+      <option value="codex">codex</option>
+      <option value="claude">claude</option>
+    </select>
+    <select class="brain" id="model" title="model">
+      <option value="">default model</option>
+    </select>
+    <span class="chip" id="tabchip">tabs: —</span>
+  </header>
+
+  <!-- Session picker drawer: filled by session.list; pick one to continue it. -->
+  <div class="sessions hidden" id="sessionsPanel">
+    <div class="sessions-head">
+      <span id="sessionsLabel">Conversations</span>
+      <div class="iconbtn" id="sessionsClose" title="close">✕</div>
+    </div>
+    <div id="sessionsList"></div>
+  </div>
+
+  <div class="tabctx">
+    <div class="meta">
+      <div class="t-title" id="ctxTitle">active tab —</div>
+      <div class="t-url" id="ctxUrl"></div>
+    </div>
+    <div class="iconbtn" id="refreshBtn" title="refresh tab context">⟳</div>
+  </div>
+
+  <!-- Phone panel — overlays transcript while open, toggled by ☎ Phone chip -->
+  <div id="phonePanel" class="phone-panel hidden">
+
+    <!-- Incoming / active call banner with pulsing ring -->
+    <div id="phoneBanner" class="phone-banner hidden">
+      <div class="phone-banner-ring">☎</div>
+      <div class="phone-banner-info">
+        <div class="phone-banner-label" id="phoneBannerLabel">Incoming call…</div>
+        <div class="phone-banner-meta"  id="phoneBannerMeta"></div>
+      </div>
+      <div class="phone-banner-actions">
+        <button class="phone-btn ok"  id="phoneBannerAccept" style="display:none">Accept</button>
+        <button class="phone-btn bad" id="phoneBannerReject" style="display:none">Reject</button>
+        <button class="phone-btn"     id="phoneBannerMute"   style="display:none">Mute</button>
+        <button class="phone-btn bad" id="phoneBannerEnd">End</button>
+      </div>
+    </div>
+
+    <!-- New Chat Overlay (C-1) -->
+    <div id="phoneNewChatOverlay" class="phone-new-chat-overlay hidden">
+      <div class="phone-section-head" style="justify-content:space-between;padding-right:8px">
+        <span id="newChatOverlayTitle">New Chat</span>
+        <button class="phone-sm-btn" id="newChatCancelBtn">✕ Cancel</button>
+      </div>
+      <div id="newChatAgentList" class="new-chat-agent-list"></div>
+      <div style="padding:8px 12px;display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--hairline)">
+        <textarea id="newChatMsg" class="phone-input" rows="3"
+          placeholder="First message to selected agent(s)…"></textarea>
+        <div style="display:flex;gap:6px">
+          <button class="phone-btn" id="newChatCallBtn" disabled
+            style="flex:1;font-size:10px;padding:5px 8px">📞 Call</button>
+          <button class="phone-btn" id="newChatStartBtn" disabled
+            style="flex:2">Start</button>
+        </div>
+        <div id="newChatResult" class="phone-result"></div>
+      </div>
+    </div>
+
+    <!-- Tab bar -->
+    <div class="phone-tabs" style="overflow-x:auto;scrollbar-width:none">
+      <button class="phone-tab active" data-ptab="calls">☎ Calls</button>
+      <button class="phone-tab"        data-ptab="agents">✦ Agents</button>
+      <button class="phone-tab"        data-ptab="inbox">✉ Inbox</button>
+      <button class="phone-tab"        data-ptab="hud">◉ HUD</button>
+      <button class="phone-tab"        data-ptab="settings">⚙ Settings</button>
+      <span class="spacer"></span>
+      <div class="iconbtn" id="phoneClose" title="close phone panel">✕</div>
+    </div>
+
+    <!-- ===== CALLS TAB ===== -->
+    <div class="phone-view" id="phoneViewCalls">
+      <div class="phone-section-head">
+        Active Calls
+        <button class="phone-sm-btn" id="phoneRefreshCalls">↻</button>
+      </div>
+      <div id="phoneCallsList" class="phone-list"></div>
+
+      <div id="phoneTranscriptWrap" class="hidden">
+        <div class="phone-section-head">
+          <span id="phoneTranscriptLiveDot" class="hidden" style="font-size:9px;color:var(--ok);animation:ringPulse 1.3s ease-in-out infinite;margin-right:4px">● LIVE</span>
+          Call Transcript
+          <button class="phone-sm-btn" id="phoneTranscriptBack">✕ Close</button>
+        </div>
+        <div id="phoneTranscriptBody" class="phone-transcript">Loading…</div>
+      </div>
+
+      <!-- Live Screening section — shown when twilio_status reports screening.active -->
+      <div id="phoneScreeningLive" class="hidden">
+        <div class="phone-section-head" style="gap:6px">
+          <span style="color:var(--ok);animation:ringPulse 1.3s ease-in-out infinite">●</span>
+          Live Screening
+          <button class="phone-sm-btn" id="phoneScreeningRefresh" style="margin-left:auto">↻</button>
+        </div>
+        <div id="phoneScreeningInfo" class="phone-status-box" style="margin:4px 12px 6px;padding:8px;font-size:10.5px"></div>
+        <div id="phoneScreeningTranscript" class="phone-transcript" style="max-height:150px;overflow-y:auto;border-bottom:1px solid var(--hairline-soft)"></div>
+        <div style="display:flex;gap:6px;padding:8px 12px">
+          <button class="phone-btn ok"  id="phoneScreeningTakeOver" style="flex:1;font-size:10px;padding:6px 10px">📞 Take Over</button>
+          <button class="phone-btn bad" id="phoneScreeningEndBtn"   style="flex:1;font-size:10px;padding:6px 10px">End Screening</button>
+        </div>
+      </div>
+
+      <div class="phone-section-head">Dialer</div>
+      <div class="phone-dial-wrap">
+        <!-- Number display -->
+        <div class="dial-display-wrap">
+          <div id="dialDisplay" class="dial-display">•</div>
+          <div id="dialHint" class="dial-hint">tap a key or ext chip</div>
+        </div>
+        <!-- Extension quick-contact chips -->
+        <div class="dial-ext-chips">
+          <button class="dial-ext-chip" data-ext="101">101</button>
+          <button class="dial-ext-chip" data-ext="102">102</button>
+          <button class="dial-ext-chip" data-ext="103">103</button>
+          <button class="dial-ext-chip" data-ext="104">104</button>
+          <button class="dial-ext-chip" data-ext="105">105</button>
+          <button class="dial-ext-chip" data-ext="900">900</button>
+        </div>
+        <!-- Keypad grid 3×4 -->
+        <div class="dialpad">
+          <button class="dialpad-key" data-key="1">1</button>
+          <button class="dialpad-key" data-key="2">2</button>
+          <button class="dialpad-key" data-key="3">3</button>
+          <button class="dialpad-key" data-key="4">4</button>
+          <button class="dialpad-key" data-key="5">5</button>
+          <button class="dialpad-key" data-key="6">6</button>
+          <button class="dialpad-key" data-key="7">7</button>
+          <button class="dialpad-key" data-key="8">8</button>
+          <button class="dialpad-key" data-key="9">9</button>
+          <button class="dialpad-key dialpad-sym" data-key="*">✱</button>
+          <button class="dialpad-key" data-key="0">0</button>
+          <button class="dialpad-key dialpad-sym" data-key="#">#</button>
+        </div>
+        <!-- Call / backspace row -->
+        <div class="dial-action-row">
+          <div style="flex:1"></div>
+          <button class="dial-call-btn" id="phoneDialBtn" title="Call">☎</button>
+          <div style="flex:1;display:flex;justify-content:center;align-items:center">
+            <button class="dialpad-backspace" id="phoneDialBackspace" title="Backspace">⌫</button>
+          </div>
+        </div>
+        <!-- Advanced options (collapsed by default) -->
+        <details class="dial-extras">
+          <summary>⚙ Advanced options</summary>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <div class="phone-field-row">
+              <label>Mode</label>
+              <select id="phoneDialMode" class="phone-select">
+                <option value="extension">Extension Direct (call_extension)</option>
+                <option value="inapp">In-App (call_user_and_wait)</option>
+                <option value="twilio">PSTN / Twilio (twilio_call_and_wait)</option>
+              </select>
+            </div>
+            <div class="phone-field-row hidden" id="phoneToNumberRow">
+              <label>To Number (Twilio/In-App)</label>
+              <input id="phoneToNumber" class="phone-input" placeholder="+15555550100">
+            </div>
+            <div class="phone-field-row">
+              <label>Reason</label>
+              <input id="phoneDialReason" class="phone-input" placeholder="Why calling?">
+            </div>
+            <div class="phone-field-row">
+              <label>Say</label>
+              <textarea id="phoneDialSay" class="phone-input" rows="2" placeholder="What to say on the call…"></textarea>
+            </div>
+          </div>
+        </details>
+        <div id="phoneDialResult" class="phone-result" style="padding:4px 14px"></div>
+      </div>
+    </div>
+
+    <!-- ===== INBOX TAB ===== -->
+    <div class="phone-view hidden" id="phoneViewInbox">
+      <div class="phone-section-head">
+        Messages
+        <button class="phone-sm-btn" id="phoneRefreshInbox">↻</button>
+        <button class="phone-sm-btn" id="phoneNewChatBtn" style="margin-left:4px">+ New Chat</button>
+      </div>
+      <div id="phoneInboxList" class="phone-list"></div>
+
+      <div id="phoneThreadWrap" class="hidden">
+        <div class="phone-section-head">
+          Thread
+          <button class="phone-sm-btn" id="phoneThreadBack">✕ Close</button>
+        </div>
+        <div id="phoneThreadBody" class="phone-transcript"></div>
+        <!-- Response-option buttons + reply input for pending agent messages -->
+        <div id="phoneThreadReplyBar" class="hidden" style="border-top:1px solid var(--hairline);padding:8px 12px;display:flex;flex-direction:column;gap:6px">
+          <div id="phoneThreadOptions" style="display:flex;flex-wrap:wrap;gap:5px"></div>
+          <div style="display:flex;gap:6px;align-items:flex-end">
+            <textarea id="phoneThreadReplyText" class="phone-input" rows="2" placeholder="Free-text reply…" style="flex:1"></textarea>
+            <button class="phone-btn" id="phoneThreadReplySend" style="padding:6px 12px;white-space:nowrap">Send</button>
+          </div>
+          <div id="phoneThreadReplyResult" class="phone-result"></div>
+        </div>
+      </div>
+
+      <div class="phone-section-head">Compose</div>
+      <div class="phone-dialer">
+        <div class="phone-field-row">
+          <label>Title / Subject</label>
+          <input id="phoneComposeTitle" class="phone-input" placeholder="Subject">
+        </div>
+        <div class="phone-field-row">
+          <label>Body</label>
+          <textarea id="phoneComposeBody" class="phone-input" rows="3" placeholder="Message body…"></textarea>
+        </div>
+        <div class="phone-field-row" style="flex-direction:row;align-items:center;gap:8px">
+          <input type="checkbox" id="phoneComposeWait" style="accent-color:var(--accent);cursor:pointer">
+          <label for="phoneComposeWait" style="cursor:pointer;margin:0;font-family:var(--mono);font-size:10px;color:var(--muted)">
+            Wait for reply (notify_user_and_wait)
+          </label>
+        </div>
+        <button class="phone-btn" id="phoneComposeBtn">✉ Send</button>
+        <div id="phoneComposeResult" class="phone-result"></div>
+      </div>
+    </div>
+
+    <!-- ===== AGENTS TAB ===== -->
+    <div class="phone-view hidden" id="phoneViewAgents">
+
+      <!-- Agent list subview -->
+      <div id="agentListView">
+        <div class="phone-section-head">
+          Agents
+          <button class="phone-sm-btn" id="phoneRefreshAgents">↻</button>
+        </div>
+        <div id="phoneAgentsList" class="phone-list"></div>
+      </div>
+
+      <!-- Agent config subview (shown when tapping ⚙ Config on an agent) -->
+      <div id="agentConfigView" class="hidden">
+        <div class="phone-section-head" style="gap:8px">
+          <button class="phone-sm-btn" id="agentConfigBack">← Back</button>
+          <span id="agentConfigName" style="font-size:12px;color:var(--text);font-weight:600">Config</span>
+          <span id="agentConfigExt" class="phone-card-meta"></span>
+        </div>
+        <div class="phone-dialer">
+
+          <!-- Voice picker (grouped by speaker + emotion chips) -->
+          <div class="phone-config-section-label">Voice</div>
+          <div id="agentVoiceCurrent" class="phone-result" style="margin-bottom:6px">Loading…</div>
+          <div id="agentVoiceGroups"></div>
+          <button class="phone-sm-btn" id="agentVoicePreview" style="margin-top:6px">▶ Preview voice</button>
+
+          <!-- Speaking rate slider 0.5–2× -->
+          <div class="phone-config-section-label" style="margin-top:12px">
+            Speaking Rate
+            <span id="agentSpeedValue" style="color:var(--accent-bright)">1.0×</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;margin:4px 0 2px">
+            <span class="phone-card-meta">0.5×</span>
+            <input type="range" id="agentSpeedSlider" class="dial-slider"
+              min="0.5" max="2.0" step="0.05" value="1.0" style="flex:1">
+            <span class="phone-card-meta">2.0×</span>
+          </div>
+          <div class="phone-card-meta" style="text-align:center;font-size:9.5px">
+            0.5× slow · 1× normal · 2× fast
+          </div>
+
+          <!-- Model + thinking (shown only for agents with selectable models) -->
+          <div id="agentModelSection" class="hidden">
+            <div class="phone-config-section-label" style="margin-top:12px">Model</div>
+            <div id="agentModelChips" class="chip-row"></div>
+            <div class="phone-config-section-label" style="margin-top:8px">Thinking</div>
+            <div id="agentThinkingChips" class="chip-row"></div>
+          </div>
+
+          <div id="agentConfigResult" class="phone-result" style="margin-top:8px"></div>
+        </div>
+      </div>
+
+    </div><!-- /phoneViewAgents -->
+
+    <!-- ===== HUD TAB ===== -->
+    <div class="phone-view hidden hud-frame-host" id="phoneViewHud">
+      <div class="phone-section-head">
+        Ops HUD
+        <button class="phone-sm-btn" id="phoneHudRefresh">↻</button>
+        <button class="phone-sm-btn" id="phoneHudOpen" style="margin-left:auto">↗ New tab</button>
+      </div>
+      <div id="phoneHudPlaceholder" class="phone-status-box" style="margin:8px 12px">
+        Set Server URL in Settings → Connection to load the ops HUD.
+      </div>
+      <iframe id="phoneHudFrame" class="hidden"
+        sandbox="allow-scripts allow-same-origin allow-forms allow-popups">
+      </iframe>
+    </div><!-- /phoneViewHud -->
+
+    <!-- ===== SETTINGS TAB ===== -->
+    <div class="phone-view hidden" id="phoneViewSettings">
+
+      <!-- Connection -->
+      <div class="phone-section-head">Connection</div>
+      <div id="connStatus" class="phone-status-box">—</div>
+      <div class="phone-dialer">
+        <div class="phone-field-row">
+          <label>Server URL</label>
+          <input id="connServerUrl" class="phone-input" placeholder="https://your-server.example.com">
+        </div>
+        <div class="phone-field-row">
+          <label>Inbound Extension</label>
+          <input id="connExtension" class="phone-input" placeholder="101">
+        </div>
+        <div class="phone-field-row">
+          <label>Agent Token</label>
+          <input id="connToken" class="phone-input" type="password" placeholder="not set">
+        </div>
+        <div class="phone-field-row">
+          <label>TTS Audio Format (playback)</label>
+          <input id="connAudioFormat" class="phone-input" placeholder="mp3 / wav / ogg_opus / pcm_16000">
+          <div class="phone-card-meta">Used to gate the voice preview player in Agents → Config below.</div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="phone-sm-btn ok" id="connSave">Save</button>
+          <button class="phone-sm-btn"    id="connTest">Test</button>
+        </div>
+        <div id="connResult" class="phone-result"></div>
+      </div>
+
+      <!-- Twilio Status -->
+      <div class="phone-section-head">
+        Twilio Status
+        <button class="phone-sm-btn" id="phoneRefreshStatus">↻</button>
+      </div>
+      <div id="phoneTwilioStatus" class="phone-status-box">—</div>
+
+      <!-- Call History -->
+      <div class="phone-section-head">
+        Call History
+        <button class="phone-sm-btn" id="phoneRefreshHistory">↻</button>
+      </div>
+      <div id="phoneHistoryList" class="phone-list"></div>
+
+      <!-- Call Screening (expanded) -->
+      <div class="phone-section-head">
+        Call Screening
+        <span id="phoneScreeningBadge" class="phone-badge" style="margin-left:4px">—</span>
+      </div>
+      <div class="phone-dialer">
+        <div class="phone-config-section-label">Transport</div>
+        <div class="chip-row" style="margin-bottom:8px">
+          <button class="config-chip selected" id="screeningTransportTwilio">Twilio (anywhere)</button>
+          <button class="config-chip"          id="screeningTransportRelay">BT Relay (M507)</button>
+        </div>
+
+        <div class="toggle-row">
+          <div class="tgl-body">
+            <div class="tgl-label">Auto-screen calls</div>
+            <div class="tgl-sub">Agent answers declined / missed calls</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="screeningAutoToggle">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div id="screeningAgentSection">
+          <div class="phone-config-section-label" style="margin-top:8px">Who answers when you call in</div>
+          <div class="phone-card-meta" style="margin-bottom:4px">Picks up when you dial your own number</div>
+          <div id="screeningInboundPicker" class="chip-row"></div>
+          <div class="phone-config-section-label" style="margin-top:8px">Who screens unknown callers</div>
+          <div class="phone-card-meta" style="margin-bottom:4px">Screener agent for unrecognised inbound calls</div>
+          <div id="screeningScreenerPicker" class="chip-row"></div>
+        </div>
+
+        <div id="carrierForwardingSection">
+          <div class="phone-config-section-label" style="margin-top:10px">Carrier Forwarding (one-time)</div>
+          <div class="phone-card-meta" style="margin-bottom:6px">
+            Forwards missed/declined calls to agent instead of voicemail.
+            Tap to copy code, then dial it on your phone.
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:5px">
+            <button class="phone-sm-btn" id="cfAll">**004* all</button>
+            <button class="phone-sm-btn" id="cfBusy">**67* busy</button>
+            <button class="phone-sm-btn" id="cfNoAns">**61* no-ans</button>
+            <button class="phone-sm-btn" id="cfUnreach">**62* unreach</button>
+            <button class="phone-sm-btn bad" id="cfUndo">##002# undo</button>
+          </div>
+          <div class="phone-card-meta" style="margin-top:6px">
+            Verizon:
+            <button class="phone-sm-btn" style="margin:0 3px" id="vzBusyNoAns">*71 busy/no-ans</button>
+            <button class="phone-sm-btn" style="margin:0 3px" id="vzAll">*72 all</button>
+            <button class="phone-sm-btn bad" style="margin:0 3px" id="vzOff">*73 off</button>
+          </div>
+        </div>
+
+        <div id="screeningRoleSection" style="margin-top:8px">
+          <div class="phone-config-section-label">Permissions (Android only)</div>
+          <div class="phone-card-meta">Role + Decline + Bluetooth status shown here on Android.</div>
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+          <button class="phone-sm-btn ok"  id="phoneScreeningOn">Enable</button>
+          <button class="phone-sm-btn bad" id="phoneScreeningOff">Disable</button>
+        </div>
+        <div id="screeningResult" class="phone-result"></div>
+      </div>
+
+      <!-- SMS Agent -->
+      <div class="phone-section-head">Text Your Agent (SMS)</div>
+      <div class="phone-dialer">
+        <div class="toggle-row">
+          <div class="tgl-body">
+            <div class="tgl-label">SMS Agent</div>
+            <div class="tgl-sub">Texts to your number → agent replies back</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="smsAgentToggle">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div class="phone-config-section-label" style="margin-top:8px">Who answers your texts</div>
+        <div id="smsAgentPicker" class="chip-row"></div>
+        <div class="phone-card-meta" style="margin-top:6px">
+          Your number must be on the Twilio allowlist. Toll-free SMS may need carrier verification.
+        </div>
+        <div id="smsAgentResult" class="phone-result"></div>
+      </div>
+
+      <div class="phone-section-head">
+        Allowlist
+        <button class="phone-sm-btn" id="phoneRefreshAllowlist">↻</button>
+      </div>
+      <div id="phoneAllowlist" class="phone-list"></div>
+      <div class="phone-dialer" style="padding-top:4px">
+        <div class="phone-field-row">
+          <label>Phone number (E.164)</label>
+          <input id="phoneAllowlistNum" class="phone-input" placeholder="+15555550100">
+        </div>
+        <div class="phone-field-row">
+          <label>Label (optional)</label>
+          <input id="phoneAllowlistLabel" class="phone-input" placeholder="Home, Mom, …">
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="phone-sm-btn ok"  id="phoneAllowlistAdd">+ Add</button>
+          <button class="phone-sm-btn bad" id="phoneAllowlistRemove">− Remove</button>
+        </div>
+        <div id="phoneAllowlistResult" class="phone-result"></div>
+      </div>
+
+      <div class="phone-section-head">User Number</div>
+      <div class="phone-dialer">
+        <div class="phone-field-row">
+          <input id="phoneUserNumber" class="phone-input" placeholder="+15555550100">
+        </div>
+        <button class="phone-sm-btn ok" id="phoneSetUserNum">Set Number</button>
+        <div id="phoneUserNumResult" class="phone-result"></div>
+      </div>
+
+      <div class="phone-section-head">Voice Profile</div>
+      <div class="phone-dialer">
+        <div class="phone-field-row">
+          <label>Extension</label>
+          <input id="phoneVoiceExt" class="phone-input" value="101" placeholder="101">
+        </div>
+        <div class="phone-field-row">
+          <label>Voice ID</label>
+          <input id="phoneVoiceId" class="phone-input" placeholder="UUID or local:jarvis">
+        </div>
+        <div class="phone-field-row">
+          <label>Speed (0.5 – 2.0)</label>
+          <input id="phoneVoiceSpeed" class="phone-input" type="number" min="0.5" max="2" step="0.1" placeholder="1.0">
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="phone-sm-btn ok" id="phoneVoiceSet">Set</button>
+          <button class="phone-sm-btn"    id="phoneVoiceGet">Get</button>
+        </div>
+        <div id="phoneVoiceResult" class="phone-result"></div>
+      </div>
+
+      <div class="phone-section-head" style="color:var(--bad)">War Room</div>
+      <div class="phone-dialer">
+        <div class="phone-field-row">
+          <textarea id="phoneAlertMsg" class="phone-input" rows="2" placeholder="Red alert message…"></textarea>
+        </div>
+        <button class="phone-btn bad" id="phoneRedAlert">🚨 RED ALERT</button>
+        <div id="phoneAlertResult" class="phone-result"></div>
+      </div>
+    </div>
+
+  </div><!-- /phonePanel -->
+
+  <!-- PLAN panel (jarvis#66/UX): the model's live todo/checklist, pinned ABOVE
+       the transcript so it doesn't scroll away or clutter chat (parity with the
+       desktop peek's PLAN card). Collapsible; hidden until a todo_write lands. -->
+  <div id="planPanel" class="plan-panel hidden">
+    <div class="plan-head" id="planHead">
+      <span class="plan-title">📋 PLAN</span>
+      <span class="plan-count" id="planCount"></span>
+      <span class="plan-spacer"></span>
+      <span class="plan-toggle" id="planToggle">▾</span>
+      <span class="plan-dismiss" id="planDismiss" title="Dismiss">✕</span>
+    </div>
+    <div class="plan-body" id="planBody"></div>
+  </div>
+
+  <div id="transcript"></div>
+
+  <div class="working hidden" id="working">
+    <span class="spin"></span><span id="workTxt">Thinking</span><span class="dots">…</span>
+  </div>
+
+  <!-- "/" command palette: commands + agents + skills, filterable, animated -->
+  <div id="slashPalette" class="slash-palette hidden"></div>
+
+  <!-- quick-access flow chips (parity with desktop/phone) -->
+  <div class="quickbar" id="quickbar">
+    <button class="chip" data-cmd="phone">☎ Phone</button>
+    <button class="chip" data-cmd="/agents">✦ Agents</button>
+    <button class="chip" data-cmd="/skills">⚡ Skills</button>
+    <button class="chip" data-cmd="/running">◴ Running</button>
+    <button class="chip" data-cmd="slash">/ Commands</button>
+  </div>
+
+  <div class="composer">
+    <textarea id="input" rows="1" placeholder="Ask Cindro — or type / for commands…"></textarea>
+    <button class="sendbtn" id="sendBtn">Send</button>
+    <button class="stopbtn hidden" id="stopBtn">Stop</button>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

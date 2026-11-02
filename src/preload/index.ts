@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentEvent, ForgeApi } from '../shared/types'
+import type { AgentEvent, ComputerUseStatus, ForgeApi } from '../shared/types'
 
 const invoke = <T>(channel: string, ...args: unknown[]): Promise<T> => ipcRenderer.invoke(channel, ...args) as Promise<T>
 
@@ -91,6 +91,33 @@ const api: ForgeApi = {
     const listener = (_e: unknown, what: 'mcp' | 'plugins' | 'settings'): void => cb(what)
     ipcRenderer.on('config:changed', listener)
     return () => ipcRenderer.removeListener('config:changed', listener)
+  },
+  computerUse: {
+    status: () => invoke('cu:status'),
+    install: () => invoke('cu:install'),
+    start: () => invoke('cu:start'),
+    stop: () => invoke('cu:stop'),
+    chromeInfo: () => invoke('cu:chromeInfo'),
+    pairStart: () => invoke('cu:pairStart'),
+    pairStop: () => invoke('cu:pairStop'),
+    openExtensionsPage: () => invoke('cu:openExtensionsPage'),
+    openExtensionFolder: () => invoke('cu:openExtensionFolder'),
+    log: () => invoke('cu:log'),
+    onStatus: (cb) => {
+      const l = (_e: unknown, s: ComputerUseStatus): void => cb(s)
+      ipcRenderer.on('cu:status', l)
+      return () => ipcRenderer.removeListener('cu:status', l)
+    },
+    onLog: (cb) => {
+      const l = (_e: unknown, line: string): void => cb(line)
+      ipcRenderer.on('cu:log', l)
+      return () => ipcRenderer.removeListener('cu:log', l)
+    },
+    onPaired: (cb) => {
+      const l = (): void => cb()
+      ipcRenderer.on('cu:paired', l)
+      return () => ipcRenderer.removeListener('cu:paired', l)
+    }
   },
   platform: process.platform
 }

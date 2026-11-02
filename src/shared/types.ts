@@ -237,6 +237,66 @@ export interface Settings {
   loadProjectClaudeDir: boolean
   /** phone access over Tailscale; off until the user turns it on */
   remote: RemoteSettings
+  /** built-in computer-use engine (desktop + Chrome control through a bundled MCP server) */
+  computerUse: ComputerUseSettings
+  /** width of the right side panel in px (desktop) */
+  panelWidth: number
+}
+
+export interface ComputerUseSettings {
+  /** the built-in "Computer Use" MCP server is offered to projects */
+  enabled: boolean
+  /** start the engine when Forge starts */
+  autoStart: boolean
+}
+
+export type ComputerUseState = 'not_installed' | 'installing' | 'stopped' | 'starting' | 'running' | 'attached' | 'error'
+
+export interface ComputerUseStatus {
+  state: ComputerUseState
+  /** the venv exists and the engine package is installed */
+  installed: boolean
+  /** Forge started the engine itself (false when attached to one already running, e.g. Cindro's) */
+  ownProcess: boolean
+  pid: number | null
+  port: number
+  url: string
+  extensionConnected: boolean
+  error: string | null
+  platform: string
+  /** Linux helper programs the desktop tools need, and whether each was found */
+  prerequisites: { name: string; found: boolean; hint: string }[]
+}
+
+export interface ComputerUsePairing {
+  code: string
+  /** port the extension's "Pair with a code" connects to (8795 unless that was busy) */
+  port: number
+  expiresAt: number
+}
+
+export interface ComputerUseApi {
+  status(): Promise<ComputerUseStatus>
+  install(): Promise<ComputerUseStatus>
+  start(): Promise<ComputerUseStatus>
+  stop(): Promise<ComputerUseStatus>
+  chromeInfo(): Promise<ComputerUseChromeInfo>
+  pairStart(): Promise<ComputerUsePairing>
+  pairStop(): Promise<void>
+  openExtensionsPage(): Promise<boolean>
+  openExtensionFolder(): Promise<void>
+  /** recent engine/install log lines */
+  log(): Promise<string[]>
+  onStatus(cb: (s: ComputerUseStatus) => void): () => void
+  onLog(cb: (line: string) => void): () => void
+  onPaired(cb: () => void): () => void
+}
+
+export interface ComputerUseChromeInfo {
+  extensionPath: string
+  port: number
+  /** bearer token the Chrome extension must be given (from ~/.computer-use/config.yaml) */
+  token: string | null
 }
 
 export interface RemoteSettings {
@@ -438,7 +498,8 @@ export interface McpServerConfig {
   stdioAuthorized: boolean
   /** run tools that declare readOnlyHint without asking (otherwise every call follows the approval mode) */
   trustReadOnlyHints: boolean
-  preset: 'k2-gateway' | null
+  /** 'computer-use': the built-in engine server, managed in Settings → Computer use */
+  preset: 'k2-gateway' | 'computer-use' | null
   /** declared by an installed plugin */
   pluginId: string | null
   /** plugin servers: hash of the declaration this config was reviewed against (changes reset it) */
@@ -726,6 +787,8 @@ export interface ForgeApi {
   onSessionsChanged(cb: () => void): () => void
   /** MCP server status / plugin installation changed */
   onConfigChanged(cb: (what: 'mcp' | 'plugins' | 'settings') => void): () => void
+  /** built-in computer use (desktop app only; absent on the phone client) */
+  computerUse?: ComputerUseApi
   platform: string
   mobile?: MobileBridge
 }

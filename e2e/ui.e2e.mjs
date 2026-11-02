@@ -311,6 +311,52 @@ await win.screenshot({ path: join(shots, '15-settings-plugins.png') })
 await win.keyboard.press('Escape')
 step('settings: API profiles, subagents, MCP (K2 preset) and plugins sections render')
 
+// ---- the settings dialog keeps one size on every tab
+await win.click('button[title="Settings (Ctrl+,)"]')
+let modalBox = null
+for (const t of ['general', 'profiles', 'subagents', 'commands', 'mcp', 'computer', 'plugins', 'phone']) {
+  await win.click(`.settings-tab[data-tab="${t}"]`)
+  await win.waitForTimeout(350) // open/tab animations
+  const b = await win.locator('.modal.wide').boundingBox()
+  const r = { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) }
+  if (!modalBox) modalBox = r
+  else assert.deepEqual(r, modalBox, `settings dialog changed size/position on the "${t}" tab`)
+}
+await win.click('.settings-tab[data-tab="computer"]')
+await win.waitForSelector('[data-testid="cu-state"]')
+await win.waitForSelector('button:has-text("Generate pairing code")')
+await win.waitForSelector('button:has-text("Open chrome://extensions")')
+await win.waitForFunction(() => document.querySelector('[data-testid="cu-ext-path"]')?.value)
+assert.match(await win.inputValue('[data-testid="cu-ext-path"]'), /chrome-extension$/, 'extension folder shown')
+await win.screenshot({ path: join(shots, '16-settings-computer-use.png') })
+await win.keyboard.press('Escape')
+step('settings: the dialog keeps its size on every tab; Computer use tab with Chrome setup renders')
+
+// ---- the side panel can be resized by dragging its left edge, and the width is remembered
+await win.waitForSelector('.modal-backdrop', { state: 'detached' })
+await ensureSidePanel()
+await win.waitForTimeout(400) // panel open animation
+const panelW = async () => Math.round((await win.locator('.side-panel').boundingBox()).width)
+const before = await panelW()
+const handle = await win.locator('[data-testid="panel-resizer"]').boundingBox()
+await win.mouse.move(handle.x + handle.width / 2, handle.y + 200)
+await win.mouse.down()
+await win.mouse.move(handle.x + handle.width / 2 - 150, handle.y + 200, { steps: 8 })
+await win.mouse.up()
+await win.waitForTimeout(300)
+const after = await panelW()
+assert.ok(Math.abs(after - (before + 150)) <= 4, `panel widened by the drag (${before} → ${after})`)
+await win.screenshot({ path: join(shots, '17-side-panel-resized.png') })
+
+await app.close()
+;({ app, win } = await launch())
+await win.waitForSelector('.session-item')
+await win.waitForTimeout(1000)
+await ensureSidePanel()
+await win.waitForTimeout(400)
+assert.ok(Math.abs((await panelW()) - after) <= 4, 'panel width remembered after a restart')
+step('side panel: drag to resize, width persists across restarts')
+
 await app.close()
 
 // ---- upgrading an older Forge: single legacy key, old settings, sessions and usage

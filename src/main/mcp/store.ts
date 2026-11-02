@@ -73,6 +73,8 @@ export class McpStore {
   private readonly path: string
   private readonly secretsPath: string
   private secretChain: Promise<void> = Promise.resolve()
+  /** bearer tokens held in memory only (the built-in engine's token lives in its own config file) */
+  private runtimeBearers = new Map<string, string>()
 
   constructor(
     dataDir: string,
@@ -139,12 +141,13 @@ export class McpStore {
   }
 
   getSecrets(id: string): ServerSecrets {
-    return this.secrets[id] ?? {}
+    const rt = this.runtimeBearers.get(id)
+    return rt ? { ...(this.secrets[id] ?? {}), bearer: rt } : (this.secrets[id] ?? {})
   }
 
   /** Every secret value (for redacting error messages and tool output). */
   allSecretValues(): string[] {
-    const out: string[] = []
+    const out: string[] = [...this.runtimeBearers.values()]
     for (const s of Object.values(this.secrets)) {
       for (const v of Object.values(s.headers ?? {})) out.push(v)
       if (s.bearer) out.push(s.bearer)
@@ -167,6 +170,7 @@ export class McpStore {
   async save(input: McpServerInput, id?: string): Promise<McpServerConfig> {
     const existing = id ? this.get(id) : undefined
     if (id && !existing) throw new Error('Server not found.')
+    if (existing?.preset === 'computer-use') throw new Error('The built-in Computer Use server is managed in Settings → Computer use.')
     const name = cleanName(input.name)
     const transport = input.transport
     if (!['http', 'sse', 'stdio'].includes(transport)) throw new Error('Unknown transport.')
@@ -283,6 +287,11 @@ export class McpStore {
   }
 
   async remove(id: string): Promise<void> {
+    if (this.get(id)?.preset === 'computer-use') throw new Error('The built-in Computer Use server cannot be removed. Turn it off in Settings → Computer use.')
+    await this.removeAny(id)
+  }
+
+  private async removeAny(id: string): Promise<void> {
     this.file.servers = this.file.servers.filter((s) => s.id !== id)
     for (const p of Object.values(this.file.projects)) delete p[id]
     await this.saveFile()
@@ -373,9 +382,47 @@ export class McpStore {
     return { changed: !!existing }
   }
 
+  builtinComputerUse(): McpServerConfig | undefined {
+    return this.file.servers.find((s) => s.preset === 'computer-use')
+  }
+
+  /**
+   * The built-in "Computer Use" server (the bundled engine on loopback). Created once and kept in
+   * step with the engine's port and token. Its bearer comes from the engine's own config file
+   * and is kept in memory only (it is re-read every time the engine starts).
+   */
+  async ensureBuiltinComputerUse(opts: { port: number; bearer: string | null; enabled: boolean }): Promise<{ config: McpServerConfig; changed: boolean }> {
+    const url = `http://127.0.0.1:${opts.port}/mcp`
+    const existing = this.builtinComputerUse()
+    const cfg: McpServerConfig = {
+      id: existing?.id ?? randomUUID(),
+      name: 'Computer Use',
+      transport: 'http',
+      url,
+      enabled: opts.enabled,
+      enabledByDefault: existing?.enabledByDefault ?? true,
+      oauth: false,
+      headerNames: [],
+      hasBearer: !!opts.bearer,
+      stdioAuthorized: false,
+      trustReadOnlyHints: existing?.trustReadOnlyHints ?? false,
+      preset: 'computer-use',
+      pluginId: null,
+      createdAt: existing?.createdAt ?? Date.now()
+    }
+    if (opts.bearer) this.runtimeBearers.set(cfg.id, opts.bearer)
+    else this.runtimeBearers.delete(cfg.id)
+    const changed = !existing || JSON.stringify(existing) !== JSON.stringify(cfg)
+    if (changed) {
+      this.file.servers = existing ? this.file.servers.map((s) => (s.id === cfg.id ? cfg : s)) : [...this.file.servers, cfg]
+      await this.saveFile()
+    }
+    return { config: { ...cfg }, changed }
+  }
+
   async removePluginServers(pluginId: string, keep: string[] = []): Promise<string[]> {
     const gone = this.file.servers.filter((s) => s.pluginId === pluginId && !keep.includes(s.name)).map((s) => s.id)
-    for (const id of gone) await this.remove(id)
+    for (const id of gone) await this.removeAny(id)
     return gone
   }
 }
