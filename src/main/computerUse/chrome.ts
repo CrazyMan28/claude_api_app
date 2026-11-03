@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { delimiter, join } from 'node:path'
+import { existsSync, promises as fs } from 'node:fs'
+import { homedir } from 'node:os'
+import { delimiter, join, resolve } from 'node:path'
 import { randomInt } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
@@ -129,4 +130,67 @@ export function openExtensionsPage(): boolean {
   child.on('error', () => undefined)
   child.unref()
   return true
+}
+
+/** Browser user-data roots to scan for loaded unpacked extensions. */
+function browserDataDirs(): { browser: string; dir: string }[] {
+  const home = homedir()
+  if (process.platform === 'win32') {
+    const l = process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local')
+    return [
+      { browser: 'Chrome', dir: join(l, 'Google', 'Chrome', 'User Data') },
+      { browser: 'Edge', dir: join(l, 'Microsoft', 'Edge', 'User Data') },
+      { browser: 'Brave', dir: join(l, 'BraveSoftware', 'Brave-Browser', 'User Data') }
+    ]
+  }
+  if (process.platform === 'darwin') {
+    const a = join(home, 'Library', 'Application Support')
+    return [
+      { browser: 'Chrome', dir: join(a, 'Google', 'Chrome') },
+      { browser: 'Edge', dir: join(a, 'Microsoft Edge') },
+      { browser: 'Brave', dir: join(a, 'BraveSoftware', 'Brave-Browser') }
+    ]
+  }
+  return [
+    { browser: 'Chrome', dir: join(home, '.config', 'google-chrome') },
+    { browser: 'Chromium', dir: join(home, '.config', 'chromium') },
+    { browser: 'Edge', dir: join(home, '.config', 'microsoft-edge') },
+    { browser: 'Brave', dir: join(home, '.config', 'BraveSoftware', 'Brave-Browser') }
+  ]
+}
+
+const samePath = (a: string, b: string): boolean => {
+  const n = (x: string): string => resolve(x).replace(/[\/]+$/, '')
+  return process.platform === 'win32' ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b)
+}
+
+/**
+ * Where (browser + profile) the unpacked extension in `extensionDir` is registered, read from each
+ * profile's Secure Preferences. Empty when Chrome never loaded that exact folder. Chrome reloads
+ * an already-loaded folder (e.g. Cindro's) when it is picked again, which looks like "nothing
+ * was added", so this tells the two apart.
+ */
+export async function findLoadedExtension(extensionDir: string, roots = browserDataDirs()): Promise<string[]> {
+  const found: string[] = []
+  for (const { browser, dir } of roots) {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const e of entries) {
+      if (!e.isDirectory() || !(e.name === 'Default' || /^Profile \d+$/.test(e.name))) continue
+      for (const f of ['Secure Preferences', 'Preferences']) {
+        const raw = await fs.readFile(join(dir, e.name, f), 'utf8').catch(() => '')
+        if (!raw) continue
+        let settings: Record<string, { path?: unknown }> = {}
+        try {
+          settings = JSON.parse(raw)?.extensions?.settings ?? {}
+        } catch {
+          continue
+        }
+        if (Object.values(settings).some((v) => typeof v?.path === 'string' && samePath(v.path, extensionDir))) {
+          found.push(`${browser} (${e.name})`)
+          break
+        }
+      }
+    }
+  }
+  return found
 }

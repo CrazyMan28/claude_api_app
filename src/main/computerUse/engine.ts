@@ -255,7 +255,7 @@ export class ComputerUseEngine {
   async chromeInfo(): Promise<ComputerUseChromeInfo> {
     const c = await this.readConfig()
     await this.prepareExtension().catch((e) => this.o.onLog(`Could not prepare the Chrome extension: ${(e as Error).message}`))
-    return { extensionPath: this.extensionDir, port: c.port, token: c.bearer }
+    return { extensionPath: this.extensionDir, port: c.port, token: c.bearer, loadedIn: [] }
   }
 
   /**

@@ -19,7 +19,7 @@ import { DeviceStore } from './remote/devices'
 import { RemoteController } from './remote/controller'
 import { answersSchema, remoteMethods, type Handlers } from './remote/methods'
 import { ComputerUseEngine } from './computerUse/engine'
-import { ChromePairing, openExtensionsPage } from './computerUse/chrome'
+import { ChromePairing, findLoadedExtension, openExtensionsPage } from './computerUse/chrome'
 
 // Smoke-test hooks (used by CI/e2e only): isolated data dir.
 if (process.env.FORGE_USER_DATA) app.setPath('userData', process.env.FORGE_USER_DATA)
@@ -467,7 +467,10 @@ function buildHandlers(): Handlers {
     await syncComputerUseServer()
     return cuEngine.status()
   })
-  handle('cu:chromeInfo', none, () => cuEngine.chromeInfo())
+  handle('cu:chromeInfo', none, async () => {
+    const info = await cuEngine.chromeInfo()
+    return { ...info, loadedIn: await findLoadedExtension(info.extensionPath).catch(() => []) }
+  })
   handle('cu:pairStart', none, () => cuPairing.start())
   handle('cu:pairStop', none, () => cuPairing.stop())
   handle('cu:openExtensionsPage', none, () => openExtensionsPage())

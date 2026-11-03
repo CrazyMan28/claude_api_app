@@ -297,6 +297,8 @@ export interface ComputerUseChromeInfo {
   port: number
   /** bearer token the Chrome extension must be given (from Forge's own engine config, not ~/.computer-use) */
   token: string | null
+  /** browser profiles where Chrome has actually loaded Forge's extension folder (empty = not loaded yet) */
+  loadedIn: string[]
 }
 
 export interface RemoteSettings {

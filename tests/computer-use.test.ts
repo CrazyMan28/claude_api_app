@@ -8,6 +8,7 @@ import WebSocket from 'ws'
 import { SettingsStore } from '../src/main/store/settings'
 import { McpStore } from '../src/main/mcp/store'
 import { computerUseToolAllowed } from '../src/main/mcp/manager'
+import { findLoadedExtension } from '../src/main/computerUse/chrome'
 import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, isForgeEngineCommand, parseEngineConfig, parseNetstatOwner, portFree, portOwner } from '../src/main/computerUse/engine'
 import { ChromePairing } from '../src/main/computerUse/chrome'
 import { clampPanel } from '../src/renderer/src/panelWidth'
@@ -334,4 +335,24 @@ describe('Chrome pairing code', () => {
     const p = new ChromePairing(async () => ({ bearer: null, port: 8794 }))
     await expect(p.start(0)).rejects.toThrow(/Start the computer-use engine/)
   })
+
+describe('findLoadedExtension', () => {
+  it('finds the profile that registered the folder, and not one that only loaded another folder', async () => {
+    const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const root = await mkdtemp(join(tmpdir(), 'forge-chrome-'))
+    try {
+      for (const [prof, path] of [['Profile 2', 'C:\Other\ext'], ['Profile 3', join(root, 'forge-ext')]] as const) {
+        await mkdir(join(root, prof), { recursive: true })
+        await writeFile(join(root, prof, 'Secure Preferences'), JSON.stringify({ extensions: { settings: { abc: { path } } } }))
+      }
+      expect(await findLoadedExtension(join(root, 'forge-ext'), [{ browser: 'Chrome', dir: root }])).toEqual(['Chrome (Profile 3)'])
+      expect(await findLoadedExtension(join(root, 'nope'), [{ browser: 'Chrome', dir: root }])).toEqual([])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
 })
