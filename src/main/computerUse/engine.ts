@@ -1,4 +1,5 @@
 import { existsSync, promises as fs } from 'node:fs'
+import { createServer } from 'node:net'
 import { delimiter, join } from 'node:path'
 import { randomBytes, createHash } from 'node:crypto'
 import type { ComputerUseChromeInfo, ComputerUseStatus } from '@shared/types'
@@ -27,6 +28,38 @@ const START_TIMEOUT_MS = 60_000
 const INSTALL_TIMEOUT_MS = 30 * 60_000
 /** Forge's pairing port (Cindro's daemon serves its pairing on 8795). */
 export const PAIR_PORT = 8797
+
+/** How far past the configured port Forge looks for a free one when it is taken. */
+const PORT_SEARCH_SPAN = 40
+
+/** Whether nothing is listening on 127.0.0.1:port (we can bind it ourselves). */
+export function portFree(port: number, host = '127.0.0.1'): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = createServer()
+    s.unref()
+    s.once('error', () => resolve(false))
+    s.listen({ port, host, exclusive: true }, () => s.close(() => resolve(true)))
+  })
+}
+
+/** Ports Forge can never take: Cindro's and Forge's own pairing port. */
+function reservedPort(p: number): boolean {
+  return CINDRO_PORTS.includes(p) || p === PAIR_PORT
+}
+
+/** The first free port from `from` on, skipping reserved ones (null when none in range). */
+export async function findFreePort(from: number, span = PORT_SEARCH_SPAN): Promise<number | null> {
+  for (let p = from; p < from + span && p < 65536; p++) {
+    if (reservedPort(p)) continue
+    if (await portFree(p)) return p
+  }
+  return null
+}
+
+/** Whether a log line says the engine could not bind its port (EADDRINUSE / WinError 10048). */
+export function isAddrInUse(line: string): boolean {
+  return /\b(10048|EADDRINUSE)\b|address already in use|only one usage of each socket address/i.test(line)
+}
 
 export interface EngineConfig {
   bearer: string | null
@@ -76,6 +109,8 @@ export class ComputerUseEngine {
   private poll: NodeJS.Timeout | null = null
   private prereqs: ComputerUseStatus['prerequisites'] = []
   private stopping = false
+  /** set when the running engine logged that its port was already taken */
+  private sawAddrInUse = false
 
   constructor(private readonly o: EngineOptions) {}
 
@@ -143,6 +178,15 @@ export class ComputerUseEngine {
         await fs.writeFile(this.configFile, fixed, { mode: 0o600 })
       }
     }
+    return this.readConfig()
+  }
+
+  /** Point Forge's config at another port (token and other keys kept). */
+  async setPort(port: number): Promise<EngineConfig> {
+    const text = await fs.readFile(this.configFile, 'utf8').catch(() => freshEngineConfig())
+    const fixed = /^port:.*$/m.test(text) ? text.replace(/^port:.*$/m, `port: ${port}`) : `${text.replace(/\n?$/, '\n')}port: ${port}\n`
+    await fs.mkdir(this.configDir, { recursive: true })
+    await fs.writeFile(this.configFile, fixed, { mode: 0o600 })
     return this.readConfig()
   }
 
@@ -374,10 +418,19 @@ export class ComputerUseEngine {
   async start(): Promise<EngineConfig> {
     if (this.proc || this.attached) return this.readConfig()
     this.error = null
-    const cfg = await this.ensureConfig()
+    let cfg = await this.ensureConfig()
     await this.checkPrerequisites()
     await this.prepareExtension().catch(() => undefined)
-    const h = await this.health(cfg.port)
+    let h = await this.health(cfg.port)
+    if (!h.ok && !(await portFree(cfg.port))) {
+      // Something holds the port but did not answer /health. It may be a Forge engine left over
+      // from an earlier run that is slow to answer, or a port that is just being released.
+      for (let i = 0; i < 6 && !h.ok; i++) {
+        await new Promise((r) => setTimeout(r, 500))
+        if (await portFree(cfg.port)) break
+        h = await this.health(cfg.port)
+      }
+    }
     if (h.ok) {
       if (!(await this.isOurs(cfg))) {
         this.state = 'error'
@@ -394,6 +447,20 @@ export class ComputerUseEngine {
       await this.changed()
       return cfg
     }
+    if (!(await portFree(cfg.port))) {
+      // Taken by something that is not a computer-use engine (or a hung one Forge cannot
+      // prove is its own): move Forge's engine to the next free port instead of crashing.
+      const next = await findFreePort(cfg.port + 1)
+      if (next === null) {
+        this.state = 'error'
+        this.error = `Port ${cfg.port} is already in use and no free port was found after it. Close the program using it or change "port" in ${this.configFile}.`
+        this.o.onLog(this.error)
+        await this.changed()
+        throw new Error(this.error)
+      }
+      this.o.onLog(`Port ${cfg.port} is already in use by another program; moving Forge's engine to port ${next}. If the Chrome extension is set to ${cfg.port}, change its port to ${next}.`)
+      cfg = await this.setPort(next)
+    }
     if (!(await this.isInstalled()) || !(await this.isCurrent())) {
       this.o.onLog((await this.isInstalled()) ? 'The bundled engine changed; reinstalling…' : 'Installing the engine…')
       await this.install()
@@ -407,9 +474,14 @@ export class ComputerUseEngine {
     await fs.mkdir(this.stateDir, { recursive: true })
     const env = engineEnv({ venvDir: this.venvDir, configDir: this.configDir, stateDir: this.stateDir })
     this.o.onLog(`Starting the engine on 127.0.0.1:${cfg.port}…`)
+    this.sawAddrInUse = false
+    const onLine = (l: string): void => {
+      if (isAddrInUse(l)) this.sawAddrInUse = true
+      this.o.onLog(l)
+    }
     const sup = spawnSupervised(file, args, { cwd: win ? this.windowsDir : this.venvDir, env }, {
-      stdout: (d) => d.split(/\r?\n/).filter(Boolean).forEach((l) => this.o.onLog(l)),
-      stderr: (d) => d.split(/\r?\n/).filter(Boolean).forEach((l) => this.o.onLog(l))
+      stdout: (d) => d.split(/\r?\n/).filter(Boolean).forEach(onLine),
+      stderr: (d) => d.split(/\r?\n/).filter(Boolean).forEach(onLine)
     })
     this.proc = sup
     void sup.done.then((r) => {
@@ -419,7 +491,11 @@ export class ComputerUseEngine {
       this.extensionConnected = false
       if (!this.stopping) {
         this.state = 'error'
-        this.error = r.spawnError ?? `The engine exited (code ${r.code ?? r.signal}). See the log.`
+        this.error =
+          r.spawnError ??
+          (this.sawAddrInUse
+            ? `The engine could not use port ${cfg.port}: another program is already listening on it. Turn Computer use off and on again to move to a free port, or change "port" in ${this.configFile}.`
+            : `The engine exited (code ${r.code ?? r.signal}). See the log.`)
         this.o.onLog(this.error)
       } else this.state = 'stopped'
       void this.changed()
