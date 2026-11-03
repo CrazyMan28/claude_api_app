@@ -126,6 +126,16 @@ describe('engine config', () => {
     expect((await eng.status()).state).toBe('error')
   })
 
+  it('treats a port held on the wildcard address (0.0.0.0) as busy', async () => {
+    // another app (e.g. Cindro's outpost engine) bound 0.0.0.0:port; a loopback bind still succeeds on Windows
+    const srv: Server = createServer()
+    await new Promise<void>((r) => srv.listen(0, '0.0.0.0', r))
+    cleanup.push(() => new Promise((r) => srv.close(r)))
+    const port = (srv.address() as AddressInfo).port
+    expect(await portFree(port)).toBe(false)
+    expect(await findFreePort(port)).not.toBe(port)
+  })
+
   it('moves off a port another program holds instead of crashing', async () => {
     // a plain listener that is not a computer-use engine (no /health)
     const srv: Server = createServer((_req, res) => {
