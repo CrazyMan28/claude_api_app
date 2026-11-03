@@ -223,6 +223,18 @@ export function ComputerUseSection({ settings, onChange }: Props) {
             </button>
             {chrome && <CopyBtn text={chrome.extensionPath} label="Copy path" />}
           </div>
+          {chrome && (
+            <div className="muted" style={{ fontSize: 12.5 }} data-testid="cu-ext-loaded">
+              {chrome.loadedIn.length > 0 ? (
+                <span className="badge ok">Loaded in {chrome.loadedIn.join(', ')} ✓</span>
+              ) : (
+                <>
+                  Not loaded in any browser yet. If Chrome only flickered Cindro&apos;s &quot;Computer Use Bridge&quot;, the folder picker was still on Cindro&apos;s folder: click &quot;Copy path&quot;, paste it into the picker&apos;s Folder box, and pick exactly this folder. Then{' '}
+                  <a href="#" onClick={(e) => { e.preventDefault(); void api.chromeInfo().then(setChrome) }}>re-check</a>.
+                </>
+              )}
+            </div>
+          )}
 
           <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>
             Then pair it in one paste: generate a code here and paste it into the extension&apos;s Options → &quot;Pair with a code&quot;. It fills in the token for you. Single use, expires in 5 minutes.
