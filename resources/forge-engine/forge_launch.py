@@ -93,7 +93,63 @@ def _jarvis_overrides() -> None:
     })
 
 
+def _exit_with_parent() -> None:
+    """Exit as soon as Forge (FORGE_PARENT_PID) is gone, however it went.
+
+    Without this, an engine whose Forge quit uncleanly or crashed (on Windows nothing
+    kills a child when its parent dies, and the venv's python.exe is only a redirector
+    in front of the real interpreter) keeps holding Forge's port, and the next Forge
+    finds the port "in use by another program"."""
+    import threading
+
+    try:
+        ppid = int(os.environ.get("FORGE_PARENT_PID") or 0)
+    except ValueError:
+        ppid = 0
+    if ppid <= 0:
+        return
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        synchronize = 0x00100000
+        handle = k32.OpenProcess(synchronize, False, ppid)
+        if not handle:
+            if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: no such process
+                os._exit(0)
+            return  # cannot watch it (access denied): Forge still kills the tree itself
+
+        def wait() -> None:
+            # a handle (not a pid) cannot be fooled by pid reuse
+            k32.WaitForSingleObject(handle, 0xFFFFFFFF)
+            os._exit(0)
+    else:
+        import time
+
+        start_ppid = os.getppid()
+
+        def wait() -> None:
+            while True:
+                time.sleep(2)
+                if os.getppid() != start_ppid:
+                    os._exit(0)
+                try:
+                    os.kill(ppid, 0)
+                except ProcessLookupError:
+                    os._exit(0)
+                except OSError:
+                    pass
+
+    threading.Thread(target=wait, name="forge-parent-watch", daemon=True).start()
+
+
 def main() -> None:
+    _exit_with_parent()
     _jarvis_overrides()
     windows_shim = sys.argv[1] if len(sys.argv) > 1 else None
     saved = _private_env()

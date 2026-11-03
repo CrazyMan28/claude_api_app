@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { spawn } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
 import WebSocket from 'ws'
 import { SettingsStore } from '../src/main/store/settings'
 import { McpStore } from '../src/main/mcp/store'
 import { computerUseToolAllowed } from '../src/main/mcp/manager'
-import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, parseEngineConfig, portFree } from '../src/main/computerUse/engine'
+import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, isForgeEngineCommand, parseEngineConfig, parseNetstatOwner, portFree, portOwner } from '../src/main/computerUse/engine'
 import { ChromePairing } from '../src/main/computerUse/chrome'
 import { clampPanel } from '../src/renderer/src/panelWidth'
 import { fakeCipher, tempDir } from './helpers'
@@ -150,6 +151,73 @@ describe('engine config', () => {
     expect(cfg.bearer).toBe('forge-token')
     expect(logs.some((l) => l.includes(`Port ${port} is already in use`))).toBe(true)
   })
+
+  it('takes its port back from a Forge engine left over from an earlier run', async () => {
+    // a hung leftover engine: started through forge_launch.py, holds the port, never answers /health
+    const port = (await findFreePort(20000 + Math.floor(Math.random() * 20000)))!
+    const code = `require('http').createServer((q, s) => { s.statusCode = 404; s.end() }).listen(${port}, '127.0.0.1')`
+    const old = spawn(process.execPath, ['-e', code, '/old/forge-engine/forge_launch.py'], { stdio: 'ignore' })
+    cleanup.push(() => old.kill('SIGKILL'))
+    for (let i = 0; i < 50 && (await portFree(port)); i++) await new Promise((r) => setTimeout(r, 100))
+    expect(await portFree(port)).toBe(false)
+    const owner = await portOwner(port)
+    expect(owner?.pid).toBe(old.pid)
+    expect(isForgeEngineCommand(owner!.commandLine)).toBe(true)
+    const configDir = tempDir()
+    writeFileSync(join(configDir, 'config.yaml'), `bearer_token: forge-token\nhost: 127.0.0.1\nport: ${port}\n`)
+    const logs: string[] = []
+    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: tempDir(), configDir, onLog: (l) => logs.push(l), onStatus: () => {} })
+    cleanup.push(() => eng.stop())
+    await expect(eng.start()).rejects.toThrow() // no engine bundled here; fails after the port step
+    expect(logs.some((l) => l.includes('left over from an earlier run'))).toBe(true)
+    expect((await eng.readConfig()).port).toBe(port) // kept its port, Chrome needs no change
+    expect(await portFree(port)).toBe(true)
+  })
+
+  it('never stops a program that is not Forge\'s engine', () => {
+    expect(isForgeEngineCommand('"C:\\forge\\venv\\Scripts\\python.exe" C:\\Forge\\resources\\forge-engine\\forge_launch.py C:\\x\\server_windows.py')).toBe(true)
+    expect(isForgeEngineCommand('C:\\Program Files\\Something\\app.exe --port 8796')).toBe(false)
+  })
+
+  it('reads the listening pid from Windows netstat', () => {
+    const out = [
+      '  Proto  Local Address          Foreign Address        State           PID',
+      '  TCP    127.0.0.1:18796        0.0.0.0:0              LISTENING       11',
+      '  TCP    127.0.0.1:8796         127.0.0.1:50000        ESTABLISHED     22',
+      '  TCP    127.0.0.1:8796         0.0.0.0:0              LISTENING       15116',
+      '  TCP    [::]:8797              [::]:0                 LISTENING       33'
+    ].join('\r\n')
+    expect(parseNetstatOwner(out, 8796)).toBe(15116)
+    expect(parseNetstatOwner(out, 8797)).toBe(33)
+    expect(parseNetstatOwner(out, 8798)).toBeNull()
+  })
+
+  it('the launcher exits when Forge is gone (no orphan engine keeps the port)', async () => {
+    const launcherDir = resolve(__dirname, '..', 'resources', 'forge-engine')
+    const py = `import sys, time; sys.path.insert(0, ${JSON.stringify(launcherDir)}); import forge_launch; forge_launch._exit_with_parent(); print('watching', flush=True); time.sleep(60)`
+    // a stand-in for Forge that starts the engine and then dies
+    const parentCode = `const c = require('child_process').spawn('python3', ['-c', ${JSON.stringify(py)}], { stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, FORGE_PARENT_PID: String(process.pid) } }); console.log('child', c.pid)`
+    const parent = spawn(process.execPath, ['-e', parentCode + '; setTimeout(() => {}, 60000)'], { stdio: ['ignore', 'pipe', 'inherit'] })
+    let out = ''
+    parent.stdout!.on('data', (d) => (out += d))
+    for (let i = 0; i < 100 && !out.includes('watching'); i++) await new Promise((r) => setTimeout(r, 100))
+    const childPid = Number(/child (\d+)/.exec(out)?.[1])
+    expect(childPid).toBeGreaterThan(0)
+    const alive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    expect(alive(childPid)).toBe(true)
+    parent.kill('SIGKILL')
+    for (let i = 0; i < 80 && alive(childPid); i++) await new Promise((r) => setTimeout(r, 100))
+    const gone = !alive(childPid)
+    if (!gone) process.kill(childPid, 'SIGKILL')
+    expect(gone).toBe(true)
+  }, 20_000)
 
   it('recognises "address in use" from the engine on every platform', () => {
     expect(isAddrInUse("ERROR:    [Errno 10048] error while attempting to bind on address ('127.0.0.1', 8796): [winerror 10048] only one usage of each socket address")).toBe(true)

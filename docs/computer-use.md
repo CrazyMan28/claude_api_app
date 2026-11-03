@@ -28,6 +28,17 @@ under **Show log**.
 The engine listens on `127.0.0.1:8796` and appears as the built-in **Computer Use** server under
 Settings → MCP servers. Every tool call goes through Forge's normal approval mode.
 
+### When the port is busy
+
+- The engine exits on its own when Forge does, however Forge ends (quit, crash, Task Manager): the
+  launcher watches Forge's process and stops with it. So no old engine keeps holding the port.
+- If an engine from an earlier Forge run still holds the port (for example from a Forge version
+  before this check), Forge finds the process listening on the port (`netstat` on Windows, `lsof`/`ss`
+  elsewhere). If it was started through `forge_launch.py`, Forge stops it and keeps its port, so
+  Chrome needs no change. Forge never stops any other program.
+- If another program holds the port, Forge moves its engine to the next free port, names that program
+  in the log, and keeps the new port. Pair Chrome again (Settings → Computer use) so it uses the new port.
+
 ### Separate from Cindro
 
 Forge's computer use is fully isolated, so Forge and Cindro can be installed on the same machine:
