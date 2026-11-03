@@ -7,7 +7,7 @@ import WebSocket from 'ws'
 import { SettingsStore } from '../src/main/store/settings'
 import { McpStore } from '../src/main/mcp/store'
 import { computerUseToolAllowed } from '../src/main/mcp/manager'
-import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, freshEngineConfig, parseEngineConfig } from '../src/main/computerUse/engine'
+import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, parseEngineConfig, portFree } from '../src/main/computerUse/engine'
 import { ChromePairing } from '../src/main/computerUse/chrome'
 import { clampPanel } from '../src/renderer/src/panelWidth'
 import { fakeCipher, tempDir } from './helpers'
@@ -123,6 +123,38 @@ describe('engine config', () => {
     cleanup.push(() => eng.stop())
     await expect(eng.start()).rejects.toThrow(/not Forge's/)
     expect((await eng.status()).state).toBe('error')
+  })
+
+  it('moves off a port another program holds instead of crashing', async () => {
+    // a plain listener that is not a computer-use engine (no /health)
+    const srv: Server = createServer((_req, res) => {
+      res.statusCode = 404
+      res.end()
+    })
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+    cleanup.push(() => new Promise((r) => srv.close(r)))
+    const port = (srv.address() as AddressInfo).port
+    expect(await portFree(port)).toBe(false)
+    const next = await findFreePort(port)
+    expect(next).not.toBe(port)
+    expect(next).not.toBeNull()
+    const configDir = tempDir()
+    writeFileSync(join(configDir, 'config.yaml'), `bearer_token: forge-token\nhost: 127.0.0.1\nport: ${port}\n`)
+    const logs: string[] = []
+    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: tempDir(), configDir, onLog: (l) => logs.push(l), onStatus: () => {} })
+    cleanup.push(() => eng.stop())
+    // no engine is bundled in this test, so it fails later, but only after leaving the busy port
+    await expect(eng.start()).rejects.toThrow()
+    const cfg = await eng.readConfig()
+    expect(cfg.port).not.toBe(port)
+    expect(cfg.bearer).toBe('forge-token')
+    expect(logs.some((l) => l.includes(`Port ${port} is already in use`))).toBe(true)
+  })
+
+  it('recognises "address in use" from the engine on every platform', () => {
+    expect(isAddrInUse("ERROR:    [Errno 10048] error while attempting to bind on address ('127.0.0.1', 8796): [winerror 10048] only one usage of each socket address")).toBe(true)
+    expect(isAddrInUse('ERROR:    [Errno 98] error while attempting to bind on address: address already in use')).toBe(true)
+    expect(isAddrInUse('INFO:     Application startup complete.')).toBe(false)
   })
 
   it('keeps its own config under Forge data, off Cindro\'s ports', async () => {
