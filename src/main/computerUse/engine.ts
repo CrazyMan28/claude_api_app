@@ -3,7 +3,7 @@ import { createServer } from 'node:net'
 import { delimiter, join } from 'node:path'
 import { randomBytes, createHash } from 'node:crypto'
 import type { ComputerUseChromeInfo, ComputerUseStatus } from '@shared/types'
-import { commandEnv, killTree, runProcess, spawnSupervised, type Supervised } from '../agent/exec'
+import { commandEnv, killTree, killTreeSync, runProcess, spawnSupervised, type Supervised } from '../agent/exec'
 
 /**
  * Supervisor for the bundled computer-use engine (Cindro's FastMCP server, vendored unchanged
@@ -59,6 +59,58 @@ export async function findFreePort(from: number, span = PORT_SEARCH_SPAN): Promi
 /** Whether a log line says the engine could not bind its port (EADDRINUSE / WinError 10048). */
 export function isAddrInUse(line: string): boolean {
   return /\b(10048|EADDRINUSE)\b|address already in use|only one usage of each socket address/i.test(line)
+}
+
+/** The process listening on 127.0.0.1:port (TCP), or null when it cannot be told. */
+export async function portOwner(port: number): Promise<{ pid: number; commandLine: string } | null> {
+  const cwd = process.cwd()
+  let pid: number | null = null
+  if (process.platform === 'win32') {
+    const r = await runProcess('netstat', ['-ano', '-p', 'tcp'], { cwd, timeoutMs: 10_000 })
+    pid = parseNetstatOwner(r.stdout, port)
+  } else {
+    const r = await runProcess('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { cwd, timeoutMs: 10_000 })
+    const n = Number(r.stdout.trim().split(/\s+/)[0])
+    if (Number.isInteger(n) && n > 0) pid = n
+    else {
+      const s = await runProcess('ss', ['-ltnpH', `sport = :${port}`], { cwd, timeoutMs: 10_000 })
+      const m = /pid=(\d+)/.exec(s.stdout)
+      if (m) pid = Number(m[1])
+    }
+  }
+  if (!pid || pid === process.pid) return null
+  return { pid, commandLine: await processCommandLine(pid) }
+}
+
+/** The LISTENING pid for 127.0.0.1/0.0.0.0/[::]:port in `netstat -ano` output. */
+export function parseNetstatOwner(out: string, port: number): number | null {
+  for (const line of out.split(/\r?\n/)) {
+    const f = line.trim().split(/\s+/)
+    if (f.length < 5 || !/^TCP$/i.test(f[0]!)) continue
+    if (!f[1]!.endsWith(`:${port}`) || !/LISTEN/i.test(f[3]!)) continue
+    const pid = Number(f[4])
+    if (Number.isInteger(pid) && pid > 0) return pid
+  }
+  return null
+}
+
+async function processCommandLine(pid: number): Promise<string> {
+  const cwd = process.cwd()
+  if (process.platform === 'linux') {
+    const t = await fs.readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')
+    if (t) return t.replace(/\0/g, ' ').trim()
+  }
+  if (process.platform === 'win32') {
+    const r = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`], { cwd, timeoutMs: 15_000 })
+    return r.stdout.trim()
+  }
+  const r = await runProcess('ps', ['-o', 'command=', '-p', String(pid)], { cwd, timeoutMs: 10_000 })
+  return r.stdout.trim()
+}
+
+/** Whether a command line is Forge's engine (started through forge_launch.py). */
+export function isForgeEngineCommand(commandLine: string): boolean {
+  return /forge_launch\.py/i.test(commandLine)
 }
 
 export interface EngineConfig {
@@ -431,6 +483,11 @@ export class ComputerUseEngine {
         h = await this.health(cfg.port)
       }
     }
+    if (h.ok && !(await this.isOurs(cfg))) {
+      // a leftover Forge engine with an older token is still Forge's: take the port back
+      await this.reclaimPort(cfg.port)
+      if (await portFree(cfg.port)) h = { ok: false, extension: false }
+    }
     if (h.ok) {
       if (!(await this.isOurs(cfg))) {
         this.state = 'error'
@@ -447,6 +504,7 @@ export class ComputerUseEngine {
       await this.changed()
       return cfg
     }
+    if (!(await portFree(cfg.port))) await this.reclaimPort(cfg.port)
     if (!(await portFree(cfg.port))) {
       // Taken by something that is not a computer-use engine (or a hung one Forge cannot
       // prove is its own): move Forge's engine to the next free port instead of crashing.
@@ -458,7 +516,9 @@ export class ComputerUseEngine {
         await this.changed()
         throw new Error(this.error)
       }
-      this.o.onLog(`Port ${cfg.port} is already in use by another program; moving Forge's engine to port ${next}. If the Chrome extension is set to ${cfg.port}, change its port to ${next}.`)
+      const owner = await portOwner(cfg.port).catch(() => null)
+      const who = owner ? `${owner.commandLine.slice(0, 160) || 'another program'} (pid ${owner.pid})` : 'another program'
+      this.o.onLog(`Port ${cfg.port} is already in use by ${who}; moving Forge's engine to port ${next}. If Chrome was paired before, pair it again in Settings → Computer use (or set the extension's port to ${next}).`)
       cfg = await this.setPort(next)
     }
     if (!(await this.isInstalled()) || !(await this.isCurrent())) {
@@ -522,6 +582,20 @@ export class ComputerUseEngine {
     throw new Error(this.error ?? 'The engine failed to start.')
   }
 
+  /**
+   * The usual holder of Forge's port is Forge's own engine left over from an earlier run (Forge
+   * crashed or was killed, and Windows does not end a child with its parent). It does not answer
+   * /health in time or has another token, so it is not attached to: stop it and take the port back.
+   * Only a process started through forge_launch.py is ever stopped.
+   */
+  private async reclaimPort(port: number): Promise<void> {
+    const owner = await portOwner(port).catch(() => null)
+    if (!owner || !isForgeEngineCommand(owner.commandLine) || owner.pid === this.proc?.pid) return
+    this.o.onLog(`Port ${port} is held by a Forge engine left over from an earlier run (pid ${owner.pid}); stopping it.`)
+    await killTree(owner.pid)
+    for (let i = 0; i < 20 && !(await portFree(port)); i++) await new Promise((r) => setTimeout(r, 250))
+  }
+
   async stop(): Promise<void> {
     this.stopPolling()
     if (this.attached) {
@@ -546,7 +620,8 @@ export class ComputerUseEngine {
     this.stopPolling()
     if (this.proc) {
       this.stopping = true
-      void killTree(this.proc.pid)
+      // synchronous: the app exits right after, an async taskkill may never run
+      killTreeSync(this.proc.pid)
     }
   }
 }
@@ -561,7 +636,9 @@ export function engineEnv(o: { venvDir: string; configDir: string; stateDir: str
     PYTHONDONTWRITEBYTECODE: '1',
     FORGE_CU_CONFIG_DIR: o.configDir,
     FORGE_CU_STATE_DIR: o.stateDir,
-    JARVIS_CONFIG_DIR: join(o.stateDir, 'jarvis-config')
+    JARVIS_CONFIG_DIR: join(o.stateDir, 'jarvis-config'),
+    // the launcher exits when this process is gone, so no engine outlives Forge
+    FORGE_PARENT_PID: String(process.pid)
   })
   delete env.PYTHONPATH
   // a Cindro agent session's variables must not leak into Forge's engine
