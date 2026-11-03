@@ -32,14 +32,24 @@ export const PAIR_PORT = 8797
 /** How far past the configured port Forge looks for a free one when it is taken. */
 const PORT_SEARCH_SPAN = 40
 
-/** Whether nothing is listening on 127.0.0.1:port (we can bind it ourselves). */
-export function portFree(port: number, host = '127.0.0.1'): Promise<boolean> {
+/** Whether `port` can be bound on exactly this host (nothing already holds it there). */
+function bindable(port: number, host: string): Promise<boolean> {
   return new Promise((resolve) => {
     const s = createServer()
     s.unref()
     s.once('error', () => resolve(false))
     s.listen({ port, host, exclusive: true }, () => s.close(() => resolve(true)))
   })
+}
+
+/**
+ * Whether nothing is listening on port. On Windows a loopback bind succeeds next to a wildcard
+ * (0.0.0.0) listener, so a Cindro/outpost engine bound to 0.0.0.0:port looked free; check the
+ * wildcard too so Forge never picks (or trusts) a port another app already holds.
+ */
+export async function portFree(port: number, host = '127.0.0.1'): Promise<boolean> {
+  if (!(await bindable(port, host))) return false
+  return host === '0.0.0.0' ? true : bindable(port, '0.0.0.0')
 }
 
 /** Ports Forge can never take: Cindro's and Forge's own pairing port. */
