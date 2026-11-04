@@ -16,8 +16,10 @@ permissions:
 env:
   BINARY_RETENTION_DAYS: 3
   SCREENSHOT_RETENTION_DAYS: 7
-# Binary uploads are required only on a push to main (the release job needs
-# them); elsewhere a failed upload (e.g. quota) must not fail a green build.
+# On a push to main the build jobs attach their binaries straight to the GitHub
+# Release (created by create-release, made "latest" by release once every job
+# passed), so publishing never touches the artifact-storage quota. Elsewhere the
+# binaries are uploaded as short-lived artifacts that never fail a green build.
 # Screenshot uploads are diagnostics and never fail a job.
 
 concurrency:
@@ -26,6 +28,37 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  create-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create the (not yet latest) release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<'NOTES'
+          Forge — a Windows and Linux desktop coding agent (with an Android companion app) that calls the Anthropic Messages API directly with your own API key.
+
+          **Downloads**
+          - `Forge-Setup-1.0.${{ github.run_number }}.exe` — installer (recommended)
+          - `Forge-Portable-1.0.${{ github.run_number }}.exe` — single-file portable build, no install
+
+          - `Forge-1.0.${{ github.run_number }}-x86_64.AppImage` — Linux, runs on most distros (`chmod +x` it, then run it)
+          - `Forge-1.0.${{ github.run_number }}-amd64.deb` — Linux, Debian/Ubuntu package (`sudo apt install ./Forge-1.0.${{ github.run_number }}-amd64.deb`)
+
+          - `Forge-Android-1.0.${{ github.run_number }}.apk` — Forge for Android: pair it with Forge on your Windows or Linux PC (Settings → Phone) over Tailscale
+
+          The executables are not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info → Run anyway**.
+          To install the APK, open it on your phone and allow installs from your browser/files app when Android asks.
+
+          NOTES
+          echo "Built from ${{ github.sha }}." >> notes.md
+          gh release view "v1.0.${{ github.run_number }}" >/dev/null 2>&1 || \
+            gh release create "v1.0.${{ github.run_number }}" --target "${{ github.sha }}" \
+              --title "Forge v1.0.${{ github.run_number }}" --notes-file notes.md --latest=false
+
   test-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -55,6 +88,8 @@ jobs:
           retention-days: ${{ env.SCREENSHOT_RETENTION_DAYS }}
 
   build-windows:
+    needs: [create-release]
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -82,8 +117,15 @@ jobs:
       - name: List build output
         shell: bash
         run: ls -la dist
+      - name: Attach installers to the release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v1.0.${{ github.run_number }}" dist/Forge-Setup-*.exe dist/Forge-Portable-*.exe --clobber
       - uses: actions/upload-artifact@v4
-        continue-on-error: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        continue-on-error: true
         with:
           name: Forge-Windows-1.0.${{ github.run_number }}
           path: |
@@ -101,6 +143,8 @@ jobs:
           retention-days: ${{ env.SCREENSHOT_RETENTION_DAYS }}
 
   build-linux:
+    needs: [create-release]
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -120,8 +164,14 @@ jobs:
         run: xvfb-run -a -s "-screen 0 1600x1000x24" node e2e/packaged-smoke.mjs
       - name: List build output
         run: ls -la dist
+      - name: Attach AppImage and .deb to the release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v1.0.${{ github.run_number }}" dist/Forge-*.AppImage dist/Forge-*.deb --clobber
       - uses: actions/upload-artifact@v4
-        continue-on-error: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        continue-on-error: true
         with:
           name: Forge-Linux-1.0.${{ github.run_number }}
           path: |
@@ -139,6 +189,8 @@ jobs:
           retention-days: ${{ env.SCREENSHOT_RETENTION_DAYS }}
 
   build-android:
+    needs: [create-release]
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -187,8 +239,14 @@ jobs:
           mkdir -p dist-android
           cp "$apk" "dist-android/Forge-Android-1.0.${{ github.run_number }}.apk"
           ls -la dist-android
+      - name: Attach APK to the release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v1.0.${{ github.run_number }}" dist-android/*.apk --clobber
       - uses: actions/upload-artifact@v4
-        continue-on-error: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        continue-on-error: true
         with:
           name: Forge-Android-1.0.${{ github.run_number }}
           path: dist-android/*.apk
@@ -196,43 +254,19 @@ jobs:
           retention-days: ${{ env.BINARY_RETENTION_DAYS }}
 
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [test-linux, build-windows, build-linux, build-android]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [create-release, test-linux, build-windows, build-linux, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: Forge-*-1.0.${{ github.run_number }}
-          path: release
-          merge-multiple: true
-      - run: ls -la release
-      - name: Publish GitHub Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Forge v1.0.${{ github.run_number }}
-          make_latest: true
-          body: |
-            Forge — a Windows and Linux desktop coding agent (with an Android companion app) that calls the Anthropic Messages API directly with your own API key.
-
-            **Downloads**
-            - `Forge-Setup-1.0.${{ github.run_number }}.exe` — installer (recommended)
-            - `Forge-Portable-1.0.${{ github.run_number }}.exe` — single-file portable build, no install
-
-            - `Forge-1.0.${{ github.run_number }}-x86_64.AppImage` — Linux, runs on most distros (`chmod +x` it, then run it)
-            - `Forge-1.0.${{ github.run_number }}-amd64.deb` — Linux, Debian/Ubuntu package (`sudo apt install ./Forge-1.0.${{ github.run_number }}-amd64.deb`)
-
-            - `Forge-Android-1.0.${{ github.run_number }}.apk` — Forge for Android: pair it with Forge on your Windows or Linux PC (Settings → Phone) over Tailscale
-
-            The executables are not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info → Run anyway**.
-            To install the APK, open it on your phone and allow installs from your browser/files app when Android asks.
-
-            Built from ${{ github.sha }}.
-          files: |
-            release/Forge-Setup-*.exe
-            release/Forge-Portable-*.exe
-            release/Forge-*.AppImage
-            release/Forge-*.deb
-            release/Forge-Android-*.apk
+      - name: Publish as the latest release
+        if: needs.test-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && needs.build-android.result == 'success'
+        run: gh release edit "v1.0.${{ github.run_number }}" --latest
+      - name: Remove the incomplete release
+        if: needs.test-linux.result != 'success' || needs.build-windows.result != 'success' || needs.build-linux.result != 'success' || needs.build-android.result != 'success'
+        run: |
+          gh release delete "v1.0.${{ github.run_number }}" --cleanup-tag --yes || true
+          exit 1
