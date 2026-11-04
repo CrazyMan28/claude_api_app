@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
 import WebSocket from 'ws'
 import { SettingsStore } from '../src/main/store/settings'
@@ -229,6 +229,30 @@ describe('engine config', () => {
     if (!gone) process.kill(childPid, 'SIGKILL')
     expect(gone).toBe(true)
   }, 20_000)
+
+  it('the launcher turns off Cindro\'s plan-mode gate, which has no daemon to ask in Forge', () => {
+    const resources = resolve(__dirname, '..', 'resources')
+    const py = [
+      'import os, sys, types',
+      `sys.path[:0] = [${JSON.stringify(join(resources, 'computer-use'))}, ${JSON.stringify(join(resources, 'forge-engine'))}]`,
+      // the gate only needs daemon_client to fail to connect; stub websockets if this python lacks it
+      'try:\n    import websockets.sync.client\nexcept ImportError:\n    m = types.ModuleType("websockets.sync.client"); m.connect = None\n    sys.modules.update({"websockets": types.ModuleType("websockets"), "websockets.sync": types.ModuleType("websockets.sync"), "websockets.sync.client": m})',
+      'from computer_use_mcp import policy',
+      'try:\n    policy._plan_mode_gate("browser_tab_new", {})\n    print("before: allowed")\nexcept PermissionError as e:\n    print("before: blocked", e)',
+      'import forge_launch',
+      'forge_launch._forge_policy()',
+      'policy._plan_mode_gate("browser_tab_new", {})',
+      'print("after: allowed")'
+    ].join('\n')
+    const env: NodeJS.ProcessEnv = { ...process.env, JARVIS_CONFIG_DIR: tempDir() }
+    delete env.PYTHONPATH
+    delete env.JARVIS_AGENT_SESSION
+    const out = execFileSync('python3', ['-c', py], { env, encoding: 'utf8' })
+    // without the launcher's fix the vendored gate fails closed ("PLAN mode is active (unreachable)")
+    expect(out).toContain('before: blocked')
+    expect(out).toContain('unreachable')
+    expect(out).toContain('after: allowed')
+  })
 
   it('recognises "address in use" from the engine on every platform', () => {
     expect(isAddrInUse("ERROR:    [Errno 10048] error while attempting to bind on address ('127.0.0.1', 8796): [winerror 10048] only one usage of each socket address")).toBe(true)

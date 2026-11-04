@@ -58,6 +58,9 @@ Forge's computer use is fully isolated, so Forge and Cindro can be installed on 
   instead.
 - The engine is started through `resources/forge-engine/forge_launch.py`. This launcher points the vendored
   engine at Forge's config and state folders without editing it, and it never contacts Cindro's daemon.
+- Cindro's Plan Mode gate is turned off by the launcher. That gate asks Cindro's daemon whether the session
+  is planning and blocks every write tool when it gets no answer, which in Forge is always. Forge's own
+  approval mode (ask or auto-approve) is what decides whether a computer-use call runs.
 
 Platform requirements:
 
