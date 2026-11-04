@@ -69,9 +69,10 @@ Forge's computer use is fully isolated, so Forge and Cindro can be installed on 
 
 - Forge creates its config on first start with a loopback-only host and a random token. It never reads or
   writes `~/.computer-use`. A Forge config that points at 8794 or 8795 is moved to 8796.
-- Forge reuses an engine already answering on its port only if it accepts Forge's token (an engine Forge
-  left running). Anything else on that port, such as Cindro's engine, is never used. Forge shows an error
-  instead.
+- Forge reuses an engine already answering on its port only if it accepts Forge's token and reports this
+  exact Forge build at `/forge-build`. A Forge engine from an older build (for example one still carrying
+  Cindro's plan-mode gate) is stopped and Forge starts its own, reinstalling the engine if it changed.
+  Anything else on that port, such as Cindro's engine, is never used. Forge shows an error instead.
 - The engine is started through `resources/forge-engine/forge_launch.py`. This launcher points the engine
   at Forge's config and state folders, and it never contacts Cindro's daemon.
 
