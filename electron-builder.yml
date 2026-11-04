@@ -23,8 +23,8 @@ extraResources:
   - from: resources/forge-engine
     to: forge-engine
     filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
-  - from: resources/VENDORED.md
-    to: VENDORED.md
+  - from: resources/COMPUTER_USE.md
+    to: COMPUTER_USE.md
 win:
   icon: build/icon.png
   target:

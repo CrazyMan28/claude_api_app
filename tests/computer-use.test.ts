@@ -9,10 +9,11 @@ import { SettingsStore } from '../src/main/store/settings'
 import { McpStore } from '../src/main/mcp/store'
 import { computerUseToolAllowed } from '../src/main/mcp/manager'
 import { findLoadedExtension } from '../src/main/computerUse/chrome'
-import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, isForgeEngineCommand, parseEngineConfig, parseNetstatOwner, portFree, portOwner } from '../src/main/computerUse/engine'
+import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, isForgeEngineCommand, parseEngineConfig, parseNetstatOwner, portFree, portOwner, sourceFiles } from '../src/main/computerUse/engine'
 import { ChromePairing } from '../src/main/computerUse/chrome'
 import { clampPanel } from '../src/renderer/src/panelWidth'
 import { fakeCipher, tempDir } from './helpers'
+import { approvalPolicy } from '../src/main/agent/tools'
 
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
@@ -229,6 +230,34 @@ describe('engine config', () => {
     if (!gone) process.kill(childPid, 'SIGKILL')
     expect(gone).toBe(true)
   }, 20_000)
+
+  it('the engine has no permission layer of its own: Forge\'s approval mode decides every call', async () => {
+    const engine = resolve(__dirname, '..', 'resources', 'computer-use', 'computer_use_mcp')
+    const windows = resolve(__dirname, '..', 'resources', 'computer-use-windows')
+    // Cindro's engine-side gates (plan mode, trust policies, phone policy, command scanner) are gone
+    for (const f of ['policy.py', 'cmd_scan.py', 'tools_plan.py']) expect(existsSync(join(engine, f))).toBe(false)
+    const py = [...(await sourceFiles(engine)), ...(await sourceFiles(windows))].filter((f) => f.endsWith('.py'))
+    expect(py.length).toBeGreaterThan(10)
+    for (const f of py) {
+      const text = readFileSync(f, 'utf8')
+      expect(text, f).not.toMatch(/\bpolicy\.install\b|_plan_mode_gate|PLAN mode is active|from computer_use_mcp import .*\bpolicy\b|from \. import .*\b(policy|cmd_scan)\b/)
+    }
+    // and every computer-use call follows Forge's approval mode like any other MCP call
+    expect(approvalPolicy('auto', 'mcp')).toBe('allow')
+    expect(approvalPolicy('ask', 'mcp')).toBe('ask')
+    expect(approvalPolicy('auto-edits', 'mcp')).toBe('ask')
+    expect(approvalPolicy('read-only', 'mcp')).toBe('deny')
+  })
+
+  it('lists engine sources for the reinstall stamp, skipping caches', async () => {
+    const dir = tempDir()
+    mkdirSync(join(dir, 'pkg', '__pycache__'), { recursive: true })
+    writeFileSync(join(dir, 'pkg', 'b.py'), 'b')
+    writeFileSync(join(dir, 'a.py'), 'a')
+    writeFileSync(join(dir, 'pkg', '__pycache__', 'b.cpython-312.pyc'), 'x')
+    writeFileSync(join(dir, 'stale.pyc'), 'x')
+    expect(await sourceFiles(dir)).toEqual([join(dir, 'a.py'), join(dir, 'pkg', 'b.py')])
+  })
 
   it('recognises "address in use" from the engine on every platform', () => {
     expect(isAddrInUse("ERROR:    [Errno 10048] error while attempting to bind on address ('127.0.0.1', 8796): [winerror 10048] only one usage of each socket address")).toBe(true)

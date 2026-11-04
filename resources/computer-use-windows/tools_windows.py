@@ -1,9 +1,8 @@
 """Windows-only MCP tools, registered on the engine's FastMCP instance.
 
 ``server_windows.main()`` calls ``register(computer_use_mcp.server.mcp)`` before
-starting the server, so these sit next to the engine's own tools (same trust /
-plan-mode gate -- ``policy.install`` wraps ``call_tool`` by name at call time).
-Nothing under ``computer-use/`` is edited.
+starting the server, so these sit next to the engine's own tools. Like them, every
+call is approved by Forge (its approval mode), not by the engine.
 
 Groups:
   * human-style input -- real held drags, modifier clicks, hold/release,
@@ -26,7 +25,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from computer_use_mcp import policy, screen, selfheal
+from computer_use_mcp import screen, selfheal
 
 import backend_windows as bw
 import win_ocr as ocr
@@ -34,16 +33,6 @@ import win_office as office
 import win_platform as wp
 import win_sheet as sheet
 import win_uia as uia
-
-# Read-only tools that stay usable in PLAN mode (policy._PLAN_SAFE_TOOLS is a
-# module global the gate reads per call, so extending it here is enough).
-PLAN_SAFE = frozenset({
-    "mouse_position", "wait_for_screen_change", "wait_for_screen_idle",
-    "clipboard_get_table", "clipboard_formats",
-    "ui_tree", "ui_find", "ui_focused", "ui_element_at",
-    "office_status", "excel_read_range", "word_read", "ppt_list_slides",
-    "screen_ocr", "screen_find_text", "window_screenshot", "sheet_active_cell",
-})
 
 # Engine tools whose Linux bodies are wrong on Windows; replaced in register().
 OVERRIDDEN = ("desktop_calibrate", "desktop_reset")
@@ -265,7 +254,6 @@ def register(mcp: FastMCP) -> None:  # noqa: C901 - flat list of tool defs
     mgr = mcp._tool_manager
     for name in OVERRIDDEN:
         mgr._tools.pop(name, None)
-    policy._PLAN_SAFE_TOOLS = frozenset(policy._PLAN_SAFE_TOOLS | PLAN_SAFE)
 
     # -- human-style input ---------------------------------------------------
 

@@ -59,7 +59,7 @@ function sanitizeSchema(schema: unknown): Record<string, unknown> {
 /**
  * The bundled computer-use engine also carries Cindro-only tools (memory, phone, widgets,
  * schedules, workflows…) that proxy to Cindro's daemon or duplicate Forge features. Forge offers
- * only its desktop and browser tools; the engine itself is unchanged.
+ * only its desktop and browser tools.
  */
 const COMPUTER_USE_ALLOW: RegExp[] = [
   /^desktop_/,

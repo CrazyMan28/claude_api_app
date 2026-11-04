@@ -54,9 +54,8 @@ test-suite) with no Win32 installed.
 
 `server_windows.main()` calls `tools_windows.register(computer_use_mcp.server.mcp)` before
 starting the server. FastMCP reads its tool manager on every `tools/list`, and
-`policy.install` gates `call_tool` by name at call time. So these tools show up to every
-brain and go through the same trust and plan-mode checks. The read-only ones are added to
-`policy._PLAN_SAFE_TOOLS`.
+so these tools show up next to the engine's own. Like every computer-use tool, Forge approves
+each call through its approval mode; the engine has no permission gate of its own.
 
 | Module | Provides |
 |---|---|

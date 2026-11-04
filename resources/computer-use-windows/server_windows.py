@@ -243,8 +243,8 @@ def main() -> None:
     import tools_windows
     # Windows-only tools (human-style input, spreadsheet helpers, UI Automation,
     # Office) on the engine's own FastMCP instance -- tools/list reads the tool
-    # manager per request and the policy gate looks tools up by name at call
-    # time, so registering here (after the server module built its app) is fine.
+    # manager per request, so registering here (after the server module built
+    # its app) is fine.
     tools_windows.register(_srv.mcp)
     _srv.main()
 

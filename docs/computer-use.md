@@ -5,17 +5,18 @@ mouse, type, manage windows and apps, and drive Chrome through a browser extensi
 
 ## What's bundled
 
-These folders are copied unchanged from Cindro by `scripts/sync-computer-use.sh` (see `resources/VENDORED.md`):
+These folders are Forge's own code. They started as a copy of Cindro's computer-use engine, but Forge now
+owns and changes them directly; they are not synced from Cindro (see `resources/COMPUTER_USE.md`):
 
 | Folder | What it is |
 |---|---|
 | `resources/computer-use/` | The Python FastMCP engine (`computer-use-mcp`) |
-| `resources/computer-use-windows/` | Cindro's Win32 shim that runs the same engine on Windows |
-| `resources/chrome-extension/` | The "Computer Use Bridge" Chrome/Edge extension (MV3) |
+| `resources/computer-use-windows/` | The Win32 shim that runs the same engine on Windows |
+| `resources/chrome-extension/` | The Chrome/Edge extension (MV3) |
 
-Forge never edits the engine. It only limits which of the engine's tools it offers Claude: the desktop and
-browser tools (plus the Windows edition's OCR / UI Automation / Office helpers). The Cindro-only tools,
-such as memory, phone, widgets, schedules and workflows, need Cindro's daemon, so Forge hides them.
+Forge offers Claude only the engine's desktop and browser tools (plus the Windows edition's OCR / UI
+Automation / Office helpers). The leftover tools from Cindro, such as memory, phone, widgets, schedules and
+workflows, need Cindro's daemon, so Forge hides them.
 
 ## Turning it on
 
@@ -26,7 +27,22 @@ installs the engine there. It uses `uv` when it is on PATH, otherwise Python 3.1
 under **Show log**.
 
 The engine listens on `127.0.0.1:8796` and appears as the built-in **Computer Use** server under
-Settings → MCP servers. Every tool call goes through Forge's normal approval mode.
+Settings → MCP servers.
+
+### Permissions
+
+Computer use follows Forge's approval mode (Settings → approval mode), exactly like any other MCP server:
+
+| Approval mode | Computer-use tool calls |
+|---|---|
+| Ask | Forge asks before each call (or "Always allow" that tool for the session) |
+| Auto-approve edits | Forge asks before each call (computer use is not a file edit) |
+| Auto-approve everything | Run without asking |
+| Read-only | Blocked |
+
+The engine has no permission layer of its own. Cindro's engine-side gates (Plan Mode, the trust-policy
+file, phone policy and command-scanner prompts) answer to Cindro's daemon and settings, so they are not in
+Forge's engine.
 
 ### When the port is busy
 
@@ -48,7 +64,7 @@ Forge's computer use is fully isolated, so Forge and Cindro can be installed on 
 | Engine port | 8794 | 8796 |
 | Pairing port | 8795 (daemon) | 8797 |
 | Config (token, port) | `~/.computer-use/config.yaml` | `<Forge data>/computer-use/config/config.yaml` |
-| Engine state (trust policies, logs, …) | `~/.config/jarvis`, `~/.local/share/jarvis` | `<Forge data>/computer-use/state` |
+| Engine state (logs, todos, …) | `~/.config/jarvis`, `~/.local/share/jarvis` | `<Forge data>/computer-use/state` |
 | Chrome extension | "Computer Use Bridge" | "Forge Computer Use", from `<Forge data>/computer-use/chrome-extension` |
 
 - Forge creates its config on first start with a loopback-only host and a random token. It never reads or
@@ -56,8 +72,8 @@ Forge's computer use is fully isolated, so Forge and Cindro can be installed on 
 - Forge reuses an engine already answering on its port only if it accepts Forge's token (an engine Forge
   left running). Anything else on that port, such as Cindro's engine, is never used. Forge shows an error
   instead.
-- The engine is started through `resources/forge-engine/forge_launch.py`. This launcher points the vendored
-  engine at Forge's config and state folders without editing it, and it never contacts Cindro's daemon.
+- The engine is started through `resources/forge-engine/forge_launch.py`. This launcher points the engine
+  at Forge's config and state folders, and it never contacts Cindro's daemon.
 
 Platform requirements:
 
