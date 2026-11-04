@@ -121,6 +121,43 @@ async function processCommandLine(pid: number): Promise<string> {
 
 
 /** Every file under `dir` except caches, sorted so the order is stable across platforms. */
+async function hashFiles(resourcesDir: string, files: string[]): Promise<string> {
+  const h = createHash('sha256')
+  for (const f of files) {
+    h.update(f.slice(resourcesDir.length).replace(/\\/g, '/'))
+    h.update('\0')
+    h.update(await fs.readFile(f).catch(() => Buffer.alloc(0)))
+  }
+  return h.digest('hex')
+}
+
+/**
+ * Hash of the engine's sources: a Forge update that changes the engine in any way reinstalls it.
+ * The engine is installed into the venv as a copy (not editable), so every source file counts,
+ * not just pyproject.toml.
+ */
+export async function engineSourceStamp(resourcesDir: string): Promise<string> {
+  const engineDir = join(resourcesDir, 'computer-use')
+  return hashFiles(resourcesDir, [
+    join(engineDir, 'pyproject.toml'),
+    join(resourcesDir, 'computer-use-windows', 'requirements-windows.txt'),
+    ...(await sourceFiles(join(engineDir, 'computer_use_mcp')))
+  ])
+}
+
+/**
+ * Everything a running engine executes: the installed sources plus the launcher and the Windows
+ * shim, which run straight from Forge's resources. An engine left running by an earlier Forge
+ * (e.g. one that still had Cindro's plan-mode gate) reports a different build and is replaced.
+ */
+export async function engineBuildStamp(resourcesDir: string): Promise<string> {
+  return hashFiles(resourcesDir, [
+    ...(await sourceFiles(join(resourcesDir, 'computer-use'))),
+    ...(await sourceFiles(join(resourcesDir, 'computer-use-windows'))),
+    ...(await sourceFiles(join(resourcesDir, 'forge-engine')))
+  ])
+}
+
 export async function sourceFiles(dir: string): Promise<string[]> {
   const out: string[] = []
   const walk = async (d: string): Promise<void> => {
@@ -307,15 +344,27 @@ export class ComputerUseEngine {
    * The engine is installed into the venv as a copy (not editable), so every source file counts,
    * not just pyproject.toml.
    */
-  private async sourceStamp(): Promise<string> {
-    const h = createHash('sha256')
-    const files = [join(this.engineDir, 'pyproject.toml'), join(this.windowsDir, 'requirements-windows.txt'), ...(await sourceFiles(join(this.engineDir, 'computer_use_mcp')))]
-    for (const f of files) {
-      h.update(f.slice(this.o.resourcesDir.length).replace(/\\/g, '/'))
-      h.update('\0')
-      h.update(await fs.readFile(f).catch(() => Buffer.alloc(0)))
+  private sourceStamp(): Promise<string> {
+    return engineSourceStamp(this.o.resourcesDir)
+  }
+
+  /**
+   * The build of a Forge engine answering with Forge's token on the port ('' when it predates
+   * this check). Only an engine running exactly this Forge's build is reused.
+   */
+  private async runningBuild(cfg: EngineConfig): Promise<string> {
+    if (!cfg.bearer) return ''
+    try {
+      const r = await (this.o.fetch ?? fetch)(`http://127.0.0.1:${cfg.port}/forge-build`, {
+        headers: { authorization: `Bearer ${cfg.bearer}` },
+        signal: AbortSignal.timeout(2500)
+      })
+      if (!r.ok) return ''
+      const j = (await r.json()) as { build?: unknown }
+      return typeof j.build === 'string' ? j.build : ''
+    } catch {
+      return ''
     }
-    return h.digest('hex')
   }
 
   async isInstalled(): Promise<boolean> {
@@ -522,6 +571,14 @@ export class ComputerUseEngine {
       await this.reclaimPort(cfg.port)
       if (await portFree(cfg.port)) h = { ok: false, extension: false }
     }
+    const build = await engineBuildStamp(this.o.resourcesDir)
+    if (h.ok && (await this.isOurs(cfg)) && (await this.runningBuild(cfg)) !== build) {
+      // Forge's own engine, but started by an earlier Forge build: it keeps running whatever code
+      // that build had (and the venv would never be reinstalled). Replace it with this build's.
+      this.o.onLog(`The engine on port ${cfg.port} is from an older Forge build; restarting it.`)
+      await this.reclaimPort(cfg.port, true)
+      if (await portFree(cfg.port)) h = { ok: false, extension: false }
+    }
     if (h.ok) {
       if (!(await this.isOurs(cfg))) {
         this.state = 'error'
@@ -566,7 +623,7 @@ export class ComputerUseEngine {
     const file = this.venvPython()
     const args = win ? [this.launcher, join(this.windowsDir, 'server_windows.py')] : [this.launcher]
     await fs.mkdir(this.stateDir, { recursive: true })
-    const env = engineEnv({ venvDir: this.venvDir, configDir: this.configDir, stateDir: this.stateDir })
+    const env = engineEnv({ venvDir: this.venvDir, configDir: this.configDir, stateDir: this.stateDir, build })
     this.o.onLog(`Starting the engine on 127.0.0.1:${cfg.port}…`)
     this.sawAddrInUse = false
     const onLine = (l: string): void => {
@@ -622,10 +679,14 @@ export class ComputerUseEngine {
    * /health in time or has another token, so it is not attached to: stop it and take the port back.
    * Only a process started through forge_launch.py is ever stopped.
    */
-  private async reclaimPort(port: number): Promise<void> {
+  private async reclaimPort(port: number, olderBuild = false): Promise<void> {
     const owner = await portOwner(port).catch(() => null)
     if (!owner || !isForgeEngineCommand(owner.commandLine) || owner.pid === this.proc?.pid) return
-    this.o.onLog(`Port ${port} is held by a Forge engine left over from an earlier run (pid ${owner.pid}); stopping it.`)
+    this.o.onLog(
+      olderBuild
+        ? `Stopping the Forge engine from an older Forge build (pid ${owner.pid}).`
+        : `Port ${port} is held by a Forge engine left over from an earlier run (pid ${owner.pid}); stopping it.`
+    )
     await killTree(owner.pid)
     for (let i = 0; i < 20 && !(await portFree(port)); i++) await new Promise((r) => setTimeout(r, 250))
   }
@@ -661,9 +722,11 @@ export class ComputerUseEngine {
 }
 
 /** Environment for Forge's engine process: Forge's config and state dirs, never Cindro's. */
-export function engineEnv(o: { venvDir: string; configDir: string; stateDir: string }): NodeJS.ProcessEnv {
+export function engineEnv(o: { venvDir: string; configDir: string; stateDir: string; build?: string }): NodeJS.ProcessEnv {
   // no bytecode next to the bundled sources (read-only in an installed app)
   const env = commandEnv({
+    // reported at /forge-build so a later Forge can tell whether this engine runs its build
+    FORGE_ENGINE_BUILD: o.build ?? '',
     VIRTUAL_ENV: o.venvDir,
     PYTHONUNBUFFERED: '1',
     PYTHONIOENCODING: 'utf-8',

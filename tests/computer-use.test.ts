@@ -9,7 +9,7 @@ import { SettingsStore } from '../src/main/store/settings'
 import { McpStore } from '../src/main/mcp/store'
 import { computerUseToolAllowed } from '../src/main/mcp/manager'
 import { findLoadedExtension } from '../src/main/computerUse/chrome'
-import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, isForgeEngineCommand, parseEngineConfig, parseNetstatOwner, portFree, portOwner, sourceFiles } from '../src/main/computerUse/engine'
+import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineBuildStamp, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, isForgeEngineCommand, parseEngineConfig, parseNetstatOwner, portFree, portOwner, sourceFiles } from '../src/main/computerUse/engine'
 import { ChromePairing } from '../src/main/computerUse/chrome'
 import { clampPanel } from '../src/renderer/src/panelWidth'
 import { fakeCipher, tempDir } from './helpers'
@@ -86,11 +86,18 @@ describe('engine config', () => {
     expect(fresh.bearer).toMatch(/^f[A-Za-z0-9_-]{40,}$/)
   })
 
-  it('reuses a Forge engine left running (same token)', async () => {
+  it('reuses a Forge engine left running (same token, same build)', async () => {
+    const resourcesDir = tempDir()
+    const build = await engineBuildStamp(resourcesDir)
     const srv: Server = createServer((req, res) => {
       res.setHeader('content-type', 'application/json')
       if (req.url === '/health') return res.end(JSON.stringify({ status: 'ok', service: 'computer-use-mcp', extension_connected: true }))
-      res.statusCode = req.headers.authorization === 'Bearer existing-token' ? 404 : 401
+      if (req.headers.authorization !== 'Bearer existing-token') {
+        res.statusCode = 401
+        return res.end('{}')
+      }
+      if (req.url === '/forge-build') return res.end(JSON.stringify({ build }))
+      res.statusCode = 404
       res.end('{}')
     })
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
@@ -99,7 +106,7 @@ describe('engine config', () => {
     const configDir = tempDir()
     writeFileSync(join(configDir, 'config.yaml'), `bearer_token: existing-token\nhost: 127.0.0.1\nport: ${port}\n`)
     const statuses: string[] = []
-    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: tempDir(), configDir, onLog: () => {}, onStatus: (s) => statuses.push(s.state) })
+    const eng = new ComputerUseEngine({ resourcesDir, dataDir: tempDir(), configDir, onLog: () => {}, onStatus: (s) => statuses.push(s.state) })
     cleanup.push(() => eng.stop())
     const cfg = await eng.start()
     expect(cfg).toMatchObject({ bearer: 'existing-token', port })
@@ -184,6 +191,36 @@ describe('engine config', () => {
     expect(logs.some((l) => l.includes('left over from an earlier run'))).toBe(true)
     expect((await eng.readConfig()).port).toBe(port) // kept its port, Chrome needs no change
     expect(await portFree(port)).toBe(true)
+  })
+
+  it('replaces a running Forge engine from an older build instead of reusing it', async () => {
+    // the orphan that kept the Cindro plan-mode gate alive after an update: answers /health and
+    // accepts Forge's token, but predates the build check (/forge-build is not found)
+    const port = (await findFreePort(20000 + Math.floor(Math.random() * 20000)))!
+    const code = `require('http').createServer((q, s) => {
+      s.setHeader('content-type', 'application/json')
+      if (q.url === '/health') return s.end(JSON.stringify({ status: 'ok', service: 'computer-use-mcp', extension_connected: true }))
+      s.statusCode = q.headers.authorization === 'Bearer forge-token' ? 404 : 401
+      s.end('{}')
+    }).listen(${port}, '127.0.0.1')`
+    const old = spawn(process.execPath, ['-e', code, '/old/forge-engine/forge_launch.py'], { stdio: 'ignore' })
+    cleanup.push(() => old.kill('SIGKILL'))
+    for (let i = 0; i < 50 && (await portFree(port)); i++) await new Promise((r) => setTimeout(r, 100))
+    expect(await portFree(port)).toBe(false)
+    const configDir = tempDir()
+    writeFileSync(join(configDir, 'config.yaml'), `bearer_token: forge-token\nhost: 127.0.0.1\nport: ${port}\n`)
+    const logs: string[] = []
+    const eng = new ComputerUseEngine({ resourcesDir: tempDir(), dataDir: tempDir(), configDir, onLog: (l) => logs.push(l), onStatus: () => {} })
+    cleanup.push(() => eng.stop())
+    await expect(eng.start()).rejects.toThrow() // no engine bundled here; fails after the port step
+    expect(logs.some((l) => l.includes('already running on port'))).toBe(false)
+    expect(logs.some((l) => l.includes('older Forge build'))).toBe(true)
+    expect((await eng.readConfig()).port).toBe(port)
+    expect(await portFree(port)).toBe(true)
+  })
+
+  it('passes the build stamp to the engine it starts', () => {
+    expect(engineEnv({ venvDir: 'v', configDir: 'c', stateDir: 's', build: 'abc' }).FORGE_ENGINE_BUILD).toBe('abc')
   })
 
   it('never stops a program that is not Forge\'s engine', () => {

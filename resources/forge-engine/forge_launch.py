@@ -148,6 +148,21 @@ def _exit_with_parent() -> None:
     threading.Thread(target=wait, name="forge-parent-watch", daemon=True).start()
 
 
+def _report_build(server) -> None:
+    """GET /forge-build -> {"build": FORGE_ENGINE_BUILD}. Behind the engine's bearer-token
+    middleware, so only Forge can read it. A newer Forge uses it to replace an engine an
+    earlier Forge left running instead of reusing that engine's old code."""
+    build = os.environ.get("FORGE_ENGINE_BUILD", "")
+
+    @server.app.get("/forge-build")
+    async def forge_build() -> dict:
+        return {"build": build}
+
+    # the MCP app is mounted at "/" last and would swallow a route added after it
+    routes = server.app.router.routes
+    routes.insert(0, routes.pop())
+
+
 def main() -> None:
     _exit_with_parent()
     _jarvis_overrides()
@@ -170,6 +185,7 @@ def main() -> None:
             start = server.main
     finally:
         _restore(saved)
+    _report_build(server)
     start()
 
 
