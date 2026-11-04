@@ -41,6 +41,9 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: Forge
   artifactName: Forge-Setup-${version}.${ext}
+  # stop Forge and its computer-use engine before installing, start Forge again after
+  include: build/installer.nsh
+  runAfterFinish: true
 portable:
   artifactName: Forge-Portable-${version}.${ext}
 publish: null
