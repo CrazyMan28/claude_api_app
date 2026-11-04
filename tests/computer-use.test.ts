@@ -2,17 +2,18 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
 import WebSocket from 'ws'
 import { SettingsStore } from '../src/main/store/settings'
 import { McpStore } from '../src/main/mcp/store'
 import { computerUseToolAllowed } from '../src/main/mcp/manager'
 import { findLoadedExtension } from '../src/main/computerUse/chrome'
-import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, isForgeEngineCommand, parseEngineConfig, parseNetstatOwner, portFree, portOwner } from '../src/main/computerUse/engine'
+import { CINDRO_PORTS, ComputerUseEngine, DEFAULT_PORT, PAIR_PORT, brandExtensionFile, engineEnv, findFreePort, freshEngineConfig, isAddrInUse, isForgeEngineCommand, parseEngineConfig, parseNetstatOwner, portFree, portOwner, sourceFiles } from '../src/main/computerUse/engine'
 import { ChromePairing } from '../src/main/computerUse/chrome'
 import { clampPanel } from '../src/renderer/src/panelWidth'
 import { fakeCipher, tempDir } from './helpers'
+import { approvalPolicy } from '../src/main/agent/tools'
 
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
@@ -230,28 +231,32 @@ describe('engine config', () => {
     expect(gone).toBe(true)
   }, 20_000)
 
-  it('the launcher turns off Cindro\'s plan-mode gate, which has no daemon to ask in Forge', () => {
-    const resources = resolve(__dirname, '..', 'resources')
-    const py = [
-      'import os, sys, types',
-      `sys.path[:0] = [${JSON.stringify(join(resources, 'computer-use'))}, ${JSON.stringify(join(resources, 'forge-engine'))}]`,
-      // the gate only needs daemon_client to fail to connect; stub websockets if this python lacks it
-      'try:\n    import websockets.sync.client\nexcept ImportError:\n    m = types.ModuleType("websockets.sync.client"); m.connect = None\n    sys.modules.update({"websockets": types.ModuleType("websockets"), "websockets.sync": types.ModuleType("websockets.sync"), "websockets.sync.client": m})',
-      'from computer_use_mcp import policy',
-      'try:\n    policy._plan_mode_gate("browser_tab_new", {})\n    print("before: allowed")\nexcept PermissionError as e:\n    print("before: blocked", e)',
-      'import forge_launch',
-      'forge_launch._forge_policy()',
-      'policy._plan_mode_gate("browser_tab_new", {})',
-      'print("after: allowed")'
-    ].join('\n')
-    const env: NodeJS.ProcessEnv = { ...process.env, JARVIS_CONFIG_DIR: tempDir() }
-    delete env.PYTHONPATH
-    delete env.JARVIS_AGENT_SESSION
-    const out = execFileSync('python3', ['-c', py], { env, encoding: 'utf8' })
-    // without the launcher's fix the vendored gate fails closed ("PLAN mode is active (unreachable)")
-    expect(out).toContain('before: blocked')
-    expect(out).toContain('unreachable')
-    expect(out).toContain('after: allowed')
+  it('the engine has no permission layer of its own: Forge\'s approval mode decides every call', async () => {
+    const engine = resolve(__dirname, '..', 'resources', 'computer-use', 'computer_use_mcp')
+    const windows = resolve(__dirname, '..', 'resources', 'computer-use-windows')
+    // Cindro's engine-side gates (plan mode, trust policies, phone policy, command scanner) are gone
+    for (const f of ['policy.py', 'cmd_scan.py', 'tools_plan.py']) expect(existsSync(join(engine, f))).toBe(false)
+    const py = [...(await sourceFiles(engine)), ...(await sourceFiles(windows))].filter((f) => f.endsWith('.py'))
+    expect(py.length).toBeGreaterThan(10)
+    for (const f of py) {
+      const text = readFileSync(f, 'utf8')
+      expect(text, f).not.toMatch(/\bpolicy\.install\b|_plan_mode_gate|PLAN mode is active|from computer_use_mcp import .*\bpolicy\b|from \. import .*\b(policy|cmd_scan)\b/)
+    }
+    // and every computer-use call follows Forge's approval mode like any other MCP call
+    expect(approvalPolicy('auto', 'mcp')).toBe('allow')
+    expect(approvalPolicy('ask', 'mcp')).toBe('ask')
+    expect(approvalPolicy('auto-edits', 'mcp')).toBe('ask')
+    expect(approvalPolicy('read-only', 'mcp')).toBe('deny')
+  })
+
+  it('lists engine sources for the reinstall stamp, skipping caches', async () => {
+    const dir = tempDir()
+    mkdirSync(join(dir, 'pkg', '__pycache__'), { recursive: true })
+    writeFileSync(join(dir, 'pkg', 'b.py'), 'b')
+    writeFileSync(join(dir, 'a.py'), 'a')
+    writeFileSync(join(dir, 'pkg', '__pycache__', 'b.cpython-312.pyc'), 'x')
+    writeFileSync(join(dir, 'stale.pyc'), 'x')
+    expect(await sourceFiles(dir)).toEqual([join(dir, 'a.py'), join(dir, 'pkg', 'b.py')])
   })
 
   it('recognises "address in use" from the engine on every platform', () => {

@@ -6,15 +6,16 @@ import type { ComputerUseChromeInfo, ComputerUseStatus } from '@shared/types'
 import { commandEnv, killTree, killTreeSync, runProcess, spawnSupervised, type Supervised } from '../agent/exec'
 
 /**
- * Supervisor for the bundled computer-use engine (Cindro's FastMCP server, vendored unchanged
- * under resources/). Forge installs it into its own venv, runs it on loopback and talks to it
- * as an ordinary Streamable-HTTP MCP server. The engine's Python is never modified: it is
- * started through Forge's `forge-engine/forge_launch.py` (and on Windows, through it, the
- * vendored `server_windows.py` shim).
+ * Supervisor for Forge's computer-use engine (a FastMCP server under resources/ that Forge owns;
+ * it started as a copy of Cindro's, see resources/COMPUTER_USE.md). Forge installs it into its
+ * own venv, runs it on loopback and talks to it as an ordinary Streamable-HTTP MCP server. It is
+ * started through `forge-engine/forge_launch.py` (and on Windows, through it, the
+ * `server_windows.py` shim). The engine has no permission layer of its own: every tool call is
+ * approved by Forge's approval mode, like any other MCP call.
  *
  * Fully isolated from a Cindro install on the same machine: Forge's own config (token + port)
  * under Forge's data dir instead of ~/.computer-use, its own port (8796, Cindro uses 8794), its
- * own engine state (trust policies, logs) instead of ~/.config/jarvis + ~/.local/share/jarvis,
+ * own engine state (logs, todos) instead of ~/.config/jarvis + ~/.local/share/jarvis,
  * and its own copy of the Chrome extension with Forge's name and ports. Forge never attaches to
  * an engine it cannot prove is its own (same bearer token).
  */
@@ -118,6 +119,22 @@ async function processCommandLine(pid: number): Promise<string> {
   return r.stdout.trim()
 }
 
+
+/** Every file under `dir` except caches, sorted so the order is stable across platforms. */
+export async function sourceFiles(dir: string): Promise<string[]> {
+  const out: string[] = []
+  const walk = async (d: string): Promise<void> => {
+    const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => [])
+    for (const e of entries) {
+      if (e.name === '__pycache__' || e.name.endsWith('.pyc')) continue
+      const p = join(d, e.name)
+      if (e.isDirectory()) await walk(p)
+      else if (e.isFile()) out.push(p)
+    }
+  }
+  await walk(dir)
+  return out.sort()
+}
 /** Whether a command line is Forge's engine (started through forge_launch.py). */
 export function isForgeEngineCommand(commandLine: string): boolean {
   return /forge_launch\.py/i.test(commandLine)
@@ -285,10 +302,17 @@ export class ComputerUseEngine {
 
   // ------------------------------------------------------------ status
 
-  /** Hash of the vendored engine sources: a Forge update that ships a newer engine reinstalls it. */
+  /**
+   * Hash of the engine's sources: a Forge update that changes the engine in any way reinstalls it.
+   * The engine is installed into the venv as a copy (not editable), so every source file counts,
+   * not just pyproject.toml.
+   */
   private async sourceStamp(): Promise<string> {
     const h = createHash('sha256')
-    for (const f of [join(this.engineDir, 'pyproject.toml'), join(this.o.resourcesDir, 'VENDORED.md'), join(this.windowsDir, 'requirements-windows.txt')]) {
+    const files = [join(this.engineDir, 'pyproject.toml'), join(this.windowsDir, 'requirements-windows.txt'), ...(await sourceFiles(join(this.engineDir, 'computer_use_mcp')))]
+    for (const f of files) {
+      h.update(f.slice(this.o.resourcesDir.length).replace(/\\/g, '/'))
+      h.update('\0')
       h.update(await fs.readFile(f).catch(() => Buffer.alloc(0)))
     }
     return h.digest('hex')

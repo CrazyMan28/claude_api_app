@@ -1,20 +1,17 @@
-"""Forge's launcher for the vendored computer-use engine.
+"""Forge's launcher for its computer-use engine.
 
-Keeps Forge's engine fully separate from a Cindro install on the same machine
-without editing the vendored sources:
+Keeps Forge's engine fully separate from a Cindro install on the same machine:
 
 - config (bearer token, host, port) comes from FORGE_CU_CONFIG_DIR instead of
   ~/.computer-use, so Forge has its own token and its own port;
-- the engine's private state files (trust policies, logs, todos, ...) resolve
-  under FORGE_CU_STATE_DIR instead of ~/.config/jarvis and ~/.local/share/jarvis,
-  so Cindro's policies and data are never read or written;
+- the engine's private state files (logs, todos, ...) resolve under
+  FORGE_CU_STATE_DIR instead of ~/.config/jarvis and ~/.local/share/jarvis,
+  so Cindro's data is never read or written;
 - the Cindro daemon is never contacted (its token is looked up in Forge's
-  private dir, where there is none);
-- Cindro's Plan Mode gate is turned off. It asks Cindro's daemon whether the
-  session is planning and fails CLOSED when the daemon can't be reached, which
-  in Forge is always, so it blocked every write tool ("PLAN mode is active
-  (unreachable)") even in auto-approve. Forge has no Cindro plan mode: its own
-  approval mode governs every MCP call.
+  private dir, where there is none).
+
+The engine has no permission layer of its own: Forge approves every tool call
+in its main process, following the approval mode set in Forge's settings.
 
 The XDG variables are only swapped while the engine's modules are imported
 (they resolve their paths at import time); the originals are put back before
@@ -62,7 +59,7 @@ def _point_config() -> None:
 
 # modules that resolve state paths at import time; imported explicitly in case the
 # server only imports some of them lazily
-_PATH_MODULES = ("agent_bus", "ask_bus", "browser_bridge", "policy", "saved_widgets", "selfheal", "tools_todo")
+_PATH_MODULES = ("agent_bus", "ask_bus", "browser_bridge", "saved_widgets", "selfheal", "tools_todo")
 
 
 def _import_path_modules() -> None:
@@ -83,8 +80,6 @@ def _jarvis_overrides() -> None:
     data.mkdir(parents=True, exist_ok=True)
     os.environ.update({
         "JARVIS_CONFIG_DIR": str(state / "jarvis-config"),
-        "JARVIS_TRUST_POLICIES_FILE": str(state / "config" / "jarvis" / "trust_policies.json"),
-        "JARVIS_PHONE_POLICY_FILE": str(state / "jarvis-config" / "phone_policy.json"),
         "JARVIS_AGENT_POINTER_LOG": str(data / "agent_pointer.jsonl"),
         "JARVIS_QUESTIONS_DIR": str(data / "questions"),
         "JARVIS_BG_JOBS_DIR": str(data / "bg_jobs"),
@@ -96,25 +91,6 @@ def _jarvis_overrides() -> None:
         "JARVIS_WIDGET_VIEWERS": str(data / "widget_viewers"),
         "JARVIS_WIDGET_SUPERVISOR_PID": str(data / "widget_supervisor.pid"),
     })
-
-
-def _not_planning(sid: str | None = None) -> tuple[bool, str]:
-    """Stand-in for policy._plan_status: Forge never runs in Cindro's Plan Mode."""
-    return False, ""
-
-
-def _forge_policy() -> None:
-    """Disable the engine's daemon-backed Plan Mode gate (see the module docstring).
-
-    The gate looks _plan_status up as a module global on every call, so replacing it
-    here takes effect without editing the vendored policy.py. The trust-policy gate
-    (Forge's private, empty rules file) and the command scanner stay as they are."""
-    try:
-        from computer_use_mcp import policy
-    except Exception:  # noqa: BLE001 — no policy module, nothing to gate
-        return
-    policy._plan_status = _not_planning
-    policy._PLAN_CACHE.clear()
 
 
 def _exit_with_parent() -> None:
@@ -185,14 +161,12 @@ def main() -> None:
             _point_config()
             from computer_use_mcp import server  # noqa: F401  (import under the private env)
             _import_path_modules()
-            _forge_policy()
             start = shim["main"]
         else:
             _point_config()
             from computer_use_mcp import server
 
             _import_path_modules()
-            _forge_policy()
             start = server.main
     finally:
         _restore(saved)
