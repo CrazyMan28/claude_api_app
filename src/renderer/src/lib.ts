@@ -1,4 +1,4 @@
-import type { ApiBlock, ApiMessage, MessageUsageRecord, SubagentStatus, SubagentSummary } from '@shared/types'
+import type { ApiBlock, ApiMessage, MessageUsageRecord, SubagentStatus, SubagentSummary, TodoItem } from '@shared/types'
 import type { TokenUsage } from '@shared/models'
 
 /**
@@ -144,4 +144,23 @@ export function diffStats(diff: string): { add: number; del: number } {
     else if (line.startsWith('-')) del++
   }
   return { add, del }
+}
+
+/** Progress of the agent's todo list: done/total and the item being worked on. */
+export function todoProgress(todos: TodoItem[] | null | undefined): { done: number; total: number; current: TodoItem | null; finished: boolean } {
+  const list = todos ?? []
+  const done = list.filter((t) => t.status === 'completed').length
+  return { done, total: list.length, current: list.find((t) => t.status === 'in_progress') ?? null, finished: list.length > 0 && done === list.length }
+}
+
+/** todo_write tool input (snake_case, possibly partial) → display items. */
+export function todosFromInput(input: Record<string, unknown>): TodoItem[] {
+  if (!Array.isArray(input.todos)) return []
+  return (input.todos as unknown[]).flatMap((t, i) => {
+    if (!t || typeof t !== 'object') return []
+    const x = t as Record<string, unknown>
+    const status = x.status === 'in_progress' || x.status === 'completed' ? x.status : 'pending'
+    const content = str(x.content)
+    return content ? [{ id: `t${i + 1}`, content, activeForm: str(x.active_form) || content, status }] : []
+  })
 }

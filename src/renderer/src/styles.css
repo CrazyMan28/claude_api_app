@@ -1316,17 +1316,25 @@ body.col-resizing * {
 }
 .tabs {
   display: flex;
-  gap: 4px;
-  padding: 10px 10px 0;
+  gap: 2px;
+  padding: 10px 8px 0;
   border-bottom: 1px solid var(--line);
+  /* six tabs: scroll sideways in a narrow panel instead of clipping */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 .tab {
   position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: none;
   height: 34px;
-  padding: 0 12px;
+  padding: 0 9px;
   border: 0;
   background: transparent;
   color: var(--text-3);
@@ -2915,4 +2923,101 @@ details.unsupported ul {
   .tool-agent {
     flex-wrap: wrap;
   }
+}
+
+/* todos (written by Claude, read-only for the user) */
+.todo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.todo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+.todo-list.compact .todo-item {
+  padding: 3px 4px;
+  font-size: 12.5px;
+}
+.todo-item .todo-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+.todo-item .todo-icon.active {
+  color: var(--accent-2);
+}
+.todo-item .todo-icon.done {
+  color: var(--ok);
+}
+.todo-item.in_progress {
+  color: var(--text);
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.todo-item.completed .todo-text {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+.todo-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.todo-bar {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--line);
+  overflow: hidden;
+}
+.todo-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent-grad);
+  transition: width 0.3s ease;
+}
+.todo-pill {
+  max-width: 900px;
+  width: 100%;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 5px;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.todo-pill:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.todo-pill svg {
+  color: var(--accent-2);
+}
+.todo-pill .truncate {
+  min-width: 0;
+}
+.todo-pill-count {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.todo-pill .todo-bar {
+  grid-column: 1 / -1;
+  height: 3px;
 }

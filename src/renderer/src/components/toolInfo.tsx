@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
-import { BookOpen, Bot, CircleHelp, Clock, FileCode2, FilePen, FilePlus2, FolderTree, GitBranch, GitCompare, GitMerge, History, ListChecks, Plug, Search, SearchCode, SquareTerminal, Trash2, Wrench, XCircle } from 'lucide-react'
-import { str } from '../lib'
+import { BookOpen, Bot, CircleHelp, Clock, FileCode2, FilePen, FilePlus2, FolderTree, GitBranch, GitCompare, GitMerge, History, ListChecks, ListTodo, Plug, Search, SearchCode, SquareTerminal, Trash2, Wrench, XCircle } from 'lucide-react'
+import { str, todoProgress, todosFromInput } from '../lib'
 
 export type ToolCategory = 'read' | 'edit' | 'exec' | 'git' | 'agent' | 'mcp'
 
@@ -88,6 +88,15 @@ export function toolDisplay(name: string, input: Record<string, unknown>): ToolD
       return { icon: <BookOpen size={s} />, category: 'read', label: 'Skill', title: <>Read <code>{str(input.path)}</code> from skill <code>{str(input.skill)}</code></> }
     case 'ask_user_question':
       return { icon: <CircleHelp size={s} />, category: 'agent', label: 'Question', title: <>Asked you {Array.isArray(input.questions) && input.questions.length > 1 ? `${input.questions.length} questions` : 'a question'}</> }
+    case 'todo_write': {
+      const p = todoProgress(todosFromInput(input))
+      return {
+        icon: <ListTodo size={s} />,
+        category: 'agent',
+        label: 'Todos',
+        title: p.total ? <>Updated plan <span className="muted">· {p.done}/{p.total} done</span></> : <>Cleared plan</>
+      }
+    }
     default: {
       const mcp = parseMcpName(name)
       if (mcp) return { icon: <Plug size={s} />, category: 'mcp', label: 'MCP', title: <><span className="muted">{mcp.server} ·</span> {mcp.tool}</> }

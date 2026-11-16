@@ -9,6 +9,7 @@ import { Composer } from './components/Composer'
 import { ApprovalCard } from './components/ApprovalCard'
 import { QuestionCard } from './components/QuestionCard'
 import { SidePanel, type PanelTab } from './components/SidePanel'
+import { TodoPill } from './components/Todos'
 import { DEFAULT_PANEL_WIDTH, PanelResizer, clampPanel } from './components/PanelResizer'
 import { ModelOptions, SettingsModal, type SettingsTab } from './components/SettingsModal'
 import { Welcome } from './components/Welcome'
@@ -366,6 +367,9 @@ export function App() {
           }
           break
         }
+        case 'todos_update':
+          setCurrent((s) => (s ? { ...s, todos: ev.todos } : s))
+          break
         case 'job_update': {
           const j = ev.job
           setJobs((list) => {
@@ -508,6 +512,10 @@ export function App() {
   const openJobs = useCallback(() => {
     setShowPanel(true)
     setPanelTab('jobs')
+  }, [])
+  const openTodos = useCallback(() => {
+    setShowPanel(true)
+    setPanelTab('todos')
   }, [])
   const chain = useMemo(() => {
     const out: SubagentSummary[] = []
@@ -697,6 +705,7 @@ export function App() {
                 </motion.div>
               ))}
             </AnimatePresence>
+            {!viewRec && current && <TodoPill todos={current.todos} onOpen={openTodos} />}
             <Composer
               running={viewRec ? isActive(viewRec) : running}
               disabledReason={disabledReason}

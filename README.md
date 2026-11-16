@@ -30,6 +30,10 @@ Same app, same UI and features as on Windows. Download one of these from [Releas
 
 On Linux the API key is encrypted with the desktop keyring (GNOME Keyring / KWallet, through libsecret). Most desktops already run one; if Settings says OS-level encryption is unavailable, install and unlock one and restart Forge. `run_command` uses bash. For phone pairing, install Tailscale so the `tailscale` CLI is on your PATH.
 
+## Todos
+
+For multi-step tasks, Claude writes a plan with the `todo_write` tool and ticks items off as it works. You can follow it in three places: a progress pill above the message box, the side panel's **Todos** tab, and *Updated plan* cards in the chat. The phone app shows the same. Each chat has its own list, and only Claude writes it. Details: [docs/todos.md](docs/todos.md).
+
 ## Computer use (desktop + Chrome)
 
 Forge bundles Cindro's computer-use engine as a built-in MCP server, so Claude can see your screen, control the mouse and keyboard, and drive Chrome. Turn it on in **Settings → Computer use**. The first start installs the engine (needs `uv` or Python 3.12+). The same page walks you through loading the Chrome extension and pairing it with a one-time code. It runs fully separate from a Cindro install (its own port 8796, token, settings and "Forge Computer Use" extension), so both can be on the same machine. Details: [docs/computer-use.md](docs/computer-use.md).

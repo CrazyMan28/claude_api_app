@@ -46,7 +46,8 @@ export class SessionStore {
       messages: [],
       toolMeta: {},
       usage: [],
-      subagentCost: 0
+      subagentCost: 0,
+      todos: []
     }
     this.cache.set(s.id, s)
     await this.save(s)
@@ -64,6 +65,7 @@ export class SessionStore {
       s.profileId ??= null
       s.subagentCost ??= 0
       s.pendingQuestion ??= null
+      s.todos ??= []
       this.cache.set(id, s)
     }
     return s

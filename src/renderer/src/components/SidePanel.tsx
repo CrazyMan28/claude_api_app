@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { BarChart3, Bot, ExternalLink, FileDiff, GitBranch, Info, RefreshCw, SquareTerminal } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BarChart3, Bot, ExternalLink, FileDiff, GitBranch, Info, ListTodo, RefreshCw, SquareTerminal } from 'lucide-react'
 import type { ApiMessage, GitCommit, GitStatus, JobSummary, PublicSettings, Session, SessionUsage, SubagentGitView, SubagentRecord, SubagentSummary, ToolMeta, UsageSummary } from '@shared/types'
 import { addUsage, modelLabel, ZERO_USAGE } from '@shared/models'
 import { DiffView } from './DiffView'
 import { SubagentStatusBadge } from './SubagentStatus'
 import { JobsTab } from './JobsTab'
-import { diffStats, fmtCost, fmtDuration, fmtTokens, isActive, subagentTree, totalIn } from '../lib'
+import { TodosTab } from './Todos'
+import { diffStats, fmtCost, fmtDuration, fmtTokens, isActive, subagentTree, todoProgress, totalIn } from '../lib'
 
-export type PanelTab = 'changes' | 'git' | 'usage' | 'subagents' | 'jobs'
+export type PanelTab = 'todos' | 'changes' | 'git' | 'usage' | 'subagents' | 'jobs'
 
 interface Props {
   session: Session | null
@@ -47,10 +48,21 @@ export function SidePanel({ session, settings, running, refreshKey, subagents, j
   const changes = useMemo(() => (view ? editsOf(view.messages, view.toolMeta) : session ? editsOf(session.messages, session.toolMeta) : []), [session, view])
   const active = subagents.filter(isActive).length
   const runningJobs = jobs.filter((j) => j.status === 'running').length
+  const todos = session?.todos ?? []
+  const tp = todoProgress(todos)
+  const tabsRef = useRef<HTMLDivElement>(null)
+  // the tab bar scrolls sideways in a narrow panel: keep the selected tab visible
+  useEffect(() => {
+    const el = tabsRef.current?.querySelector<HTMLElement>('.tab.on')
+    el?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }, [tab])
 
   return (
     <aside className="side-panel" style={width ? { width } : undefined}>
-      <div className="tabs">
+      <div className="tabs" ref={tabsRef}>
+        <button className={`tab ${tab === 'todos' ? 'on' : ''}`} onClick={() => onTab('todos')} data-testid="todos-tab">
+          <ListTodo size={14} /> Todos {tp.total > 0 && <span className={`count ${tp.current ? 'live' : ''}`}>{tp.done}/{tp.total}</span>}
+        </button>
         <button className={`tab ${tab === 'changes' ? 'on' : ''}`} onClick={() => onTab('changes')}>
           <FileDiff size={14} /> Changes {changes.length > 0 && <span className="count">{changes.length}</span>}
         </button>
@@ -67,7 +79,7 @@ export function SidePanel({ session, settings, running, refreshKey, subagents, j
           <SquareTerminal size={14} /> Jobs {jobs.length > 0 && <span className={`count ${runningJobs ? 'live' : ''}`}>{runningJobs || jobs.length}</span>}
         </button>
       </div>
-      {view && tab !== 'subagents' && (
+      {view && tab !== 'subagents' && tab !== 'todos' && (
         <div className="panel-scope">
           <Bot size={12} /> Showing subagent <strong className="truncate">{view.description}</strong>
         </div>
@@ -78,6 +90,7 @@ export function SidePanel({ session, settings, running, refreshKey, subagents, j
         {tab === 'usage' && (view ? <AgentUsageTab agent={view} session={session} settings={settings} refreshKey={refreshKey} subagents={subagents} onOpenAgent={onOpenAgent} /> : <UsageTab session={session} settings={settings} refreshKey={refreshKey} />)}
         {tab === 'subagents' && <SubagentsTab subagents={subagents} selected={view?.id ?? null} onOpenAgent={onOpenAgent} />}
         {tab === 'jobs' && <JobsTab jobs={jobs} view={view} settings={settings} />}
+        {tab === 'todos' && <TodosTab todos={todos} view={view} />}
       </div>
     </aside>
   )
