@@ -202,6 +202,8 @@ export class JobManager {
   }
 
   private save(): Promise<void> {
+    // after shutdown() wrote the final state, an older snapshot must never replace it
+    if (this.shuttingDown) return this.saveChain.catch(() => undefined)
     const data = JSON.stringify({ jobs: [...this.records.values()] })
     this.saveChain = this.saveChain.catch(() => undefined).then(() => writeFileAtomic(this.indexPath, data))
     return this.saveChain.catch(() => undefined)
@@ -626,6 +628,11 @@ export class JobManager {
     } catch {
       /* best effort */
     }
+    // A save queued before shutdown may still be in flight and would land after the synchronous
+    // write above with records still marked running: write the final state again after it.
+    const final = JSON.stringify({ jobs: [...this.records.values()] })
+    this.saveChain = this.saveChain.catch(() => undefined).then(() => writeFileAtomic(this.indexPath, final))
+    this.saveChain.catch(() => undefined)
   }
 
   // ------------------------------------------------------------ tool API
