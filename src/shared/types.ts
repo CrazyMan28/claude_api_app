@@ -60,6 +60,8 @@ export interface Session {
   lastStop?: RunEndStatus
   /** an ask_user_question card waiting for answers (survives restarts) */
   pendingQuestion?: PendingQuestion | null
+  /** the main agent's plan for this chat (written only by the todo_write tool) */
+  todos?: TodoItem[]
 }
 
 export interface SessionSummary {
@@ -465,6 +467,20 @@ export interface PendingQuestion {
   answers?: QuestionAnswer[]
 }
 
+// ---------------------------------------------------------------- todos
+
+export type TodoStatus = 'pending' | 'in_progress' | 'completed'
+
+/** One step of the agent's plan. Only the agent writes these; the user sees them read-only. */
+export interface TodoItem {
+  id: string
+  /** imperative form, e.g. "Run the tests" */
+  content: string
+  /** present continuous form shown while in progress, e.g. "Running the tests" */
+  activeForm: string
+  status: TodoStatus
+}
+
 // ---------------------------------------------------------------- MCP
 
 export type McpTransport = 'http' | 'sse' | 'stdio'
@@ -663,6 +679,8 @@ export type AgentEvent =
   | { type: 'approval_resolved'; requestId: string }
   | { type: 'question'; question: PendingQuestion }
   | { type: 'question_resolved'; question: PendingQuestion }
+  /** the main agent replaced its todo list */
+  | { type: 'todos_update'; todos: TodoItem[] }
   | { type: 'notice'; level: 'info' | 'warn' | 'error'; message: string; agentId?: string }
   | { type: 'run_end'; status: RunEndStatus; error?: string }
 

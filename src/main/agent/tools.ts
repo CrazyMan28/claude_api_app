@@ -5,13 +5,17 @@ import { glob } from 'tinyglobby'
 import { createTwoFilesPatch } from 'diff'
 import type Anthropic from '@anthropic-ai/sdk'
 import { EFFORTS, findModel } from '@shared/models'
-import type { ApprovalMode, JobSettings, QuestionItem, ToolMeta } from '@shared/types'
+import type { ApprovalMode, JobSettings, QuestionItem, TodoItem, ToolMeta } from '@shared/types'
 import { displayPath, resolveInProject } from './pathsafe'
 import { runProcess, shellFor, shellName, truncateMiddle } from './exec'
 import { git } from './git'
+import { formatTodos, normalizeTodos, todoWriteSchema } from './todos'
 
-/** 'job': managing background jobs the agent already started (with approval) */
-export type ToolKind = 'read' | 'edit' | 'exec' | 'agent' | 'mcp' | 'question' | 'job'
+/**
+ * 'job': managing background jobs the agent already started (with approval)
+ * 'todo': the main agent's own plan checklist (touches nothing in the project)
+ */
+export type ToolKind = 'read' | 'edit' | 'exec' | 'agent' | 'mcp' | 'question' | 'job' | 'todo'
 
 export interface ToolOutput {
   content: string
@@ -107,6 +111,8 @@ export interface ToolContext {
   jobs?: JobToolApi
   /** main agent only */
   askUser?(questions: QuestionItem[]): Promise<ToolOutput>
+  /** main agent only: replace this session's todo list */
+  setTodos?(todos: TodoItem[]): Promise<void>
 }
 
 /** Values tool descriptions depend on (allowlists, custom agents...). */
@@ -753,6 +759,23 @@ const askUserQuestionTool = defineTool({
   }
 })
 
+const todoWriteTool = defineTool({
+  name: 'todo_write',
+  kind: 'todo',
+  description:
+    "Create and update your plan for the current task as a checklist the user sees live (side panel, chat and phone). Use it for work with 3 or more distinct steps, or when the user gives you several things to do; skip it for trivial one-step requests. Send the COMPLETE list every time (it replaces the previous one). Keep exactly one item in_progress while you work, mark items completed as soon as they are done (never batch), add items you discover, and remove ones that no longer apply. Only mark an item completed when it is really finished (tests pass, nothing left half-done). The user cannot edit this list; it is your progress report.",
+  schema: todoWriteSchema,
+  async run(input, ctx) {
+    if (!ctx.agent.isMain || !ctx.setTodos) {
+      return { content: 'todo_write is only available to the main agent. Track your steps in your final report instead.', isError: true }
+    }
+    const items = normalizeTodos(input)
+    if (typeof items === 'string') return { content: items, isError: true }
+    await ctx.setTodos(items)
+    return { content: formatTodos(items) }
+  }
+})
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyTool = ToolDef<any>
 
@@ -762,8 +785,9 @@ export const JOB_TOOLS: AnyTool[] = [commandStatusTool, commandOutputTool, comma
 export const AGENT_TOOLS: AnyTool[] = [taskTool, agentStatusTool, agentWaitTool, agentCancelTool, agentChangesTool, agentIntegrateTool, agentDiscardTool, agentRetryTool]
 export const SKILL_TOOLS: AnyTool[] = [loadSkillTool, readSkillFileTool]
 export const QUESTION_TOOL: AnyTool = askUserQuestionTool
+export const TODO_TOOL: AnyTool = todoWriteTool
 /** Everything a main agent with a project can get (MCP tools are added per session). */
-export const ALL_TOOLS: AnyTool[] = [...CORE_TOOLS, ...JOB_TOOLS, ...AGENT_TOOLS, ...SKILL_TOOLS, QUESTION_TOOL]
+export const ALL_TOOLS: AnyTool[] = [...CORE_TOOLS, ...JOB_TOOLS, ...AGENT_TOOLS, ...SKILL_TOOLS, QUESTION_TOOL, TODO_TOOL]
 
 /** Claude Code tool names (used by plugin agents and hooks) mapped to Forge tools. */
 export const CLAUDE_TOOL_ALIASES: Record<string, string[]> = {
@@ -777,7 +801,8 @@ export const CLAUDE_TOOL_ALIASES: Record<string, string[]> = {
   Grep: ['grep'],
   LS: ['list_dir'],
   Task: ['task'],
-  Agent: ['task']
+  Agent: ['task'],
+  TodoWrite: ['todo_write']
 }
 
 export interface ToolSetOptions {
@@ -793,7 +818,7 @@ export interface ToolSetOptions {
 
 /**
  * The tool set for one agent. Subagents get the same tools as the main agent (permissions are
- * enforced at approval time), minus ask_user_question, minus delegation past the depth limit.
+ * enforced at approval time), minus ask_user_question and todo_write, minus delegation past the depth limit.
  */
 export function buildToolSet(o: ToolSetOptions): AnyTool[] {
   if (!o.hasProject) return []
@@ -802,7 +827,7 @@ export function buildToolSet(o: ToolSetOptions): AnyTool[] {
   else tools.push(...AGENT_TOOLS.filter((t) => t.name !== 'task' && t.name !== 'agent_retry'))
   if (o.hasSkills) tools.push(...SKILL_TOOLS)
   tools.push(...o.mcpTools)
-  if (o.isMain) tools.push(QUESTION_TOOL)
+  if (o.isMain) tools.push(QUESTION_TOOL, TODO_TOOL)
   if (o.allow && o.allow.length) {
     const names = new Set<string>()
     for (const a of o.allow) {
@@ -849,7 +874,7 @@ export function apiToolDefs(tools: AnyTool[], env?: ToolEnv): Anthropic.Beta.Bet
 /** Decide whether a tool call needs a prompt, runs automatically, or is refused. */
 export function approvalPolicy(mode: ApprovalMode, kind: ToolKind, opts: { trustedReadOnly?: boolean } = {}): 'allow' | 'ask' | 'deny' {
   // 'job': status/output/wait/kill/extend of processes the agent already got approval to start
-  if (kind === 'read' || kind === 'agent' || kind === 'question' || kind === 'job') return 'allow'
+  if (kind === 'read' || kind === 'agent' || kind === 'question' || kind === 'job' || kind === 'todo') return 'allow'
   if (kind === 'mcp' && opts.trustedReadOnly) return 'allow'
   switch (mode) {
     case 'auto':
@@ -866,8 +891,8 @@ export function approvalPolicy(mode: ApprovalMode, kind: ToolKind, opts: { trust
 
 /** Validate model input against the tool's schema before running (eager streaming skips server validation). */
 export async function executeTool(tool: AnyTool, rawInput: unknown, ctx: ToolContext): Promise<ToolOutput> {
-  if (tool.kind === 'question' && !ctx.agent.isMain) {
-    return { content: 'ask_user_question is only available to the main agent.', isError: true }
+  if ((tool.kind === 'question' || tool.kind === 'todo') && !ctx.agent.isMain) {
+    return { content: `${tool.name} is only available to the main agent.`, isError: true }
   }
   const parsed = tool.schema.safeParse(rawInput)
   if (!parsed.success) {

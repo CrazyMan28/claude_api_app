@@ -650,7 +650,12 @@ export class Agent {
           subagents: this.subagents.toolApi({ sessionId, agent, toolUseId, workDir: session.projectDir, mainProjectDir: session.projectDir, model: session.model, profileId }),
           skills: this.deps.plugins?.skillApi(session.projectDir),
           jobs: this.jobs.toolApi(sessionId, agent),
-          askUser: (qs) => this.ask(sessionId, toolUseId, qs, run.abort.signal)
+          askUser: (qs) => this.ask(sessionId, toolUseId, qs, run.abort.signal),
+          setTodos: async (todos) => {
+            session.todos = todos
+            await this.deps.sessions.save(session)
+            emit({ type: 'todos_update', todos })
+          }
         }),
         drainInbox: () => this.drainMain(sessionId),
         stopEvent: 'Stop'

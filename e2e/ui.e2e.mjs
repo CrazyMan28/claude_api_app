@@ -226,6 +226,25 @@ await win.waitForSelector('[data-testid="question-card"]', { state: 'detached' }
 await win.waitForSelector('text=You chose Python.', { timeout: 15000 })
 step('question card validates, submits once and resumes the run')
 
+// ---- todos: written only by Claude, shown in the chat, the composer pill and the Todos tab
+await win.fill('.composer textarea', 'Plan the refactor of hello.py')
+await win.keyboard.press('Enter')
+await win.waitForSelector('text=Halfway through the plan.', { timeout: 15000 })
+await win.waitForSelector('[data-testid="todo-pill"]:has-text("Extracting greet()")')
+assert.match(await win.textContent('[data-testid="todo-pill"]'), /1\/3/)
+await win.waitForSelector('.tool-title:has-text("Updated plan")')
+await win.click('[data-testid="todo-pill"]')
+await win.waitForSelector('[data-testid="todos-panel"] .todo-item.completed:has-text("Read hello.py")')
+await win.waitForSelector('[data-testid="todos-panel"] .todo-item.in_progress:has-text("Extracting greet()")')
+assert.equal(await win.locator('[data-testid="todos-panel"] input, [data-testid="todos-panel"] button').count(), 0, 'the todo list is read-only for the user')
+await win.screenshot({ path: join(shots, '12a-todos.png') })
+await win.fill('.composer textarea', 'Finish the plan')
+await win.keyboard.press('Enter')
+await win.waitForSelector('text=Plan complete.', { timeout: 15000 })
+await win.waitForSelector('[data-testid="todo-pill"]', { state: 'detached' })
+assert.match(await win.textContent('[data-testid="todos-tab"]'), /3\/3/)
+step('todos: Claude plans and ticks items off; pill, chat card and read-only Todos tab follow')
+
 // ---- background command job: same approval as foreground, live status in the chat, Jobs tab, auto-continue
 await win.fill('.composer textarea', 'Start a background build')
 await win.keyboard.press('Enter')

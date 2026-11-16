@@ -162,6 +162,22 @@ export function startMockApi() {
         return
       }
 
+      // --- todo_write: Claude plans, ticks items off; the GUI shows it read-only
+      if (lastUserText.includes('Plan the refactor') || lastUserText.includes('Finish the plan')) {
+        const t = (content, active, status) => ({ content, active_form: active, status })
+        const finish = lastUserText.includes('Finish the plan')
+        const steps = finish
+          ? [{ id: 'toolu_todo_done', todos: [t('Read hello.py', 'Reading hello.py', 'completed'), t('Extract a greet() function', 'Extracting greet()', 'completed'), t('Run the script', 'Running the script', 'completed')] }]
+          : [
+              { id: 'toolu_todo_1', todos: [t('Read hello.py', 'Reading hello.py', 'in_progress'), t('Extract a greet() function', 'Extracting greet()', 'pending'), t('Run the script', 'Running the script', 'pending')] },
+              { id: 'toolu_todo_2', todos: [t('Read hello.py', 'Reading hello.py', 'completed'), t('Extract a greet() function', 'Extracting greet()', 'in_progress'), t('Run the script', 'Running the script', 'pending')] }
+            ]
+        const next = steps.find((x) => !params.messages.some((m) => hasResultFor(m, x.id)))
+        if (next) streamMessage(res, [{ type: 'text', text: finish ? 'Wrapping up.' : 'Planning first.' }, { type: 'tool_use', id: next.id, name: 'todo_write', input: { todos: next.todos } }], 'tool_use')
+        else streamMessage(res, [{ type: 'text', text: finish ? 'Plan complete.' : 'Halfway through the plan.' }], 'end_turn')
+        return
+      }
+
       // --- ask_user_question: one card, the run resumes with the answer
       if (lastUserText.includes('Ask me something')) {
         const r = results(last).find((b) => b.tool_use_id === 'toolu_ask')

@@ -5,7 +5,8 @@ import type { JobStatus, JobSummary, SubagentSummary, ToolMeta } from '@shared/t
 import { modelLabel } from '@shared/models'
 import { DiffView } from './DiffView'
 import { toolDisplay } from './toolInfo'
-import { diffStats, fmtCost, str } from '../lib'
+import { diffStats, fmtCost, str, todosFromInput } from '../lib'
+import { TodoList } from './Todos'
 import { SubagentStatusBadge } from './SubagentStatus'
 
 export interface ToolCardProps {
@@ -70,6 +71,7 @@ function inputPreview(name: string, input: Record<string, unknown>): string | nu
   if (name === 'edit_file') return null
   if (name === 'run_command') return str(input.command)
   if (name === 'task') return str(input.prompt)
+  if (name === 'todo_write') return null
   const keys = Object.keys(input)
   return keys.length ? JSON.stringify(input, null, 2) : null
 }
@@ -160,6 +162,7 @@ export const ToolCard = memo(function ToolCard({ name, input, partialInput, resu
                   <pre className="codeblock">{preview}</pre>
                 </>
               )}
+              {name === 'todo_write' && state !== 'streaming' && <TodoList todos={todosFromInput(input)} compact />}
               {meta?.diff && <DiffView diff={meta.diff} title={meta.path} maxHeight={380} />}
               {!meta?.diff && name === 'write_file' && state !== 'streaming' && (
                 <pre className="codeblock">{str(input.content).slice(0, 20000)}</pre>
@@ -175,7 +178,7 @@ export const ToolCard = memo(function ToolCard({ name, input, partialInput, resu
                   {meta.subagent.model} · {meta.subagent.steps} steps · {fmtCost(meta.subagent.cost)} est.
                 </div>
               )}
-              {result && !(meta?.diff && !result.isError) && (
+              {result && !(meta?.diff && !result.isError) && !(name === 'todo_write' && !result.isError) && (
                 <>
                   <div className="tool-label">{result.isError ? 'Error' : 'Output'}</div>
                   <pre className="codeblock" style={result.isError ? { color: '#ffc2cc' } : undefined}>{result.text}</pre>

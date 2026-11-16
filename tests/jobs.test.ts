@@ -394,6 +394,19 @@ describe('restart, shutdown and ownership', () => {
     expect(jm.runningCount()).toBe(0)
   })
 
+  it('a save still in flight at shutdown cannot overwrite the interrupted record', async () => {
+    const { jm } = makeJobs({ maxRuntimeCapSeconds: 600 })
+    const api = jm.toolApi('s1', main)
+    const id = jobIdOf((await api.run({ command: 'node hang.js', cwd: projectDir, toolUseId: 't', background: true }, never)).content)
+    const pid = jm.get(id)!.pid!
+    jm.extend(id, 500) // queues an async save of the record while it is still running
+    jm.shutdown()
+    await waitFor(() => !isAlive(pid), 15_000)
+    await new Promise((r) => setTimeout(r, 300)) // let any queued write land
+    const saved = JSON.parse(readFileSync(join(dataDir, 'jobs', 'index.json'), 'utf8')) as { jobs: { id: string; status: string }[] }
+    expect(saved.jobs.find((j) => j.id === id)!.status).toBe('interrupted')
+  })
+
   it('subagents only reach their own (and their children\'s) jobs; notifications go to the launcher', async () => {
     const live = new Set(['A', 'B'])
     const parents = new Map([['A2', 'A']])
