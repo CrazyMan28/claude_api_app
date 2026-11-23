@@ -524,11 +524,12 @@ export function App() {
     ? 'You are viewing a subagent. Return to the main agent to send messages.'
     : !settings?.hasApiKey
       ? mobile
-        ? 'Add your Anthropic API key in Forge on your PC to start'
+        ? 'Add your Anthropic API key in Forge on your computer to start'
         : 'Add your Anthropic API key in Settings to start'
       : null
   const modelInfo = current ? findModel(current.model) : undefined
   const isWin = window.forge.platform === 'win32'
+  const isMac = window.forge.platform === 'darwin' && !mobile
   const agentsById = useMemo(() => Object.fromEntries(subagents.map((a) => [a.id, a])), [subagents])
   const jobsById = useMemo(() => Object.fromEntries(jobs.map((j) => [j.id, j])), [jobs])
   const openJobs = useCallback(() => {
@@ -558,7 +559,7 @@ export function App() {
       <div className="aurora" />
       <div className="grid-overlay" />
       <div className={`app ${mobile ? 'mobile' : ''} ${drawer ? 'drawer-open' : ''}`}>
-        <header className={`titlebar ${isWin ? 'win' : ''}`}>
+        <header className={`titlebar ${isWin ? 'win' : isMac ? 'mac' : ''}`}>
           {mobile && (
             <button className="icon-btn" onClick={() => setDrawer(!drawer)} title="Sessions" aria-label="Sessions">
               {drawer ? <X size={18} /> : <Menu size={18} />}

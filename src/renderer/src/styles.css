@@ -1,3 +1,48 @@
+/* Ship the same open-source fonts on every host; no OS font installation needed. */
+@font-face {
+  font-family: 'Forge Sans';
+  src: url('./assets/fonts/selawkl.woff2') format('woff2');
+  font-weight: 100 300;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Forge Sans';
+  src: url('./assets/fonts/selawksl.woff2') format('woff2');
+  font-weight: 301 350;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Forge Sans';
+  src: url('./assets/fonts/selawk.woff2') format('woff2');
+  font-weight: 351 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Forge Sans';
+  src: url('./assets/fonts/selawksb.woff2') format('woff2');
+  font-weight: 501 650;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Forge Sans';
+  src: url('./assets/fonts/selawkb.woff2') format('woff2');
+  font-weight: 651 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Forge Mono';
+  src: url('./assets/fonts/CascadiaCode.ttf') format('truetype');
+  font-weight: 200 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Forge Mono';
+  src: url('./assets/fonts/CascadiaCode-Italic.ttf') format('truetype');
+  font-style: italic;
+  font-weight: 200 700;
+  font-display: swap;
+}
+
 :root {
   --bg: #06070c;
   --bg-2: #0b0d16;
@@ -21,8 +66,8 @@
   --radius-sm: 9px;
   --shadow: 0 20px 60px -20px rgba(0, 0, 0, 0.7), 0 0 0 1px var(--line);
   --glow: 0 0 0 1px rgba(139, 123, 255, 0.35), 0 8px 32px -8px rgba(91, 140, 255, 0.45);
-  --font: 'Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif;
-  --mono: 'Cascadia Code', 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', monospace;
+  --font: 'Forge Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --mono: 'Forge Mono', 'Cascadia Code', Consolas, 'SFMono-Regular', monospace;
   --titlebar: 40px;
   color-scheme: dark;
 }
@@ -147,6 +192,9 @@ button {
 }
 .titlebar.win {
   padding-right: 150px;
+}
+.titlebar.mac {
+  padding-left: 88px;
 }
 .titlebar .no-drag,
 .titlebar button,

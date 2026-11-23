@@ -387,6 +387,180 @@ class KeyboardDispatcherTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PlatformTests(unittest.TestCase):
+    def _activation_fixture(self, *, focused=True, accepts_focus=True):
+        root, window, other = object(), object(), object()
+        current = [window if focused else other]
+        app = SimpleNamespace(processIdentifier=lambda: 42, activateWithOptions_=Mock(return_value=True))
+        workspace = SimpleNamespace(frontmostApplication=lambda: app)
+        appkit = SimpleNamespace(NSApplicationActivateIgnoringOtherApps=2,
+            NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace),
+            NSRunningApplication=SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda _: app))
+        ax = SimpleNamespace(AXUIElementCreateApplication=lambda _: root,
+                             AXUIElementSetMessagingTimeout=lambda *_: 0)
+        def get(element, attribute, default=None):
+            if element is root and attribute == "AXFocusedWindow":
+                return current[0]
+            return True if attribute == "AXMain" else default
+        def set_value(element, attribute, value):
+            if accepts_focus and element is root and attribute == "AXFocusedWindow":
+                current[0] = value
+        ui = SimpleNamespace(_ax=lambda: ax, _get=get, _set=Mock(side_effect=set_value),
+                             _action=Mock(), _settable=Mock(return_value=True))
+        row = {"id": "mac:7", "pid": 42, "minimized": False}
+        return ui, appkit, row, window, root
+
+    def test_activate_focused_modal_does_not_require_it_to_become_main(self):
+        ui, appkit, row, window, _root = self._activation_fixture()
+        ui._settable.side_effect = AssertionError("A focused modal needs no focus attribute mutation")
+        with patch.object(platform, "_uia", return_value=ui), \
+             patch.object(platform, "_appkit", return_value=appkit), \
+             patch.object(platform, "resolve_ax_window", return_value=(row, window)):
+            self.assertEqual(platform.activate("mac:7"), {"activated": "mac:7", "foreground": True})
+        ui._action.assert_called_once_with(window, "AXRaise")
+        ui._set.assert_not_called()
+
+    def test_activate_requests_and_verifies_actual_focused_window(self):
+        ui, appkit, row, window, root = self._activation_fixture(focused=False)
+        with patch.object(platform, "_uia", return_value=ui), \
+             patch.object(platform, "_appkit", return_value=appkit), \
+             patch.object(platform, "resolve_ax_window", return_value=(row, window)):
+            self.assertTrue(platform.activate("mac:7")["foreground"])
+        ui._set.assert_called_once_with(root, "AXFocusedWindow", window)
+
+    def test_activate_rejects_main_document_when_modal_keeps_focus(self):
+        ui, appkit, row, window, root = self._activation_fixture(focused=False, accepts_focus=False)
+        clock = iter((0, 0.5, 1.0, 1.5, 2.1))
+        with patch.object(platform, "_uia", return_value=ui), \
+             patch.object(platform, "_appkit", return_value=appkit), \
+             patch.object(platform, "resolve_ax_window", return_value=(row, window)), \
+             patch.object(platform.time, "monotonic", side_effect=lambda: next(clock)), \
+             patch.object(backend, "_sleep"):
+            with self.assertRaisesRegex(RuntimeError, "did not gain keyboard focus"):
+                platform.activate("mac:7")
+        ui._set.assert_called_once_with(root, "AXFocusedWindow", window)
+
+    def test_repeated_maximize_restores_original_geometry_only_after_success(self):
+        rect = [100, 80, 500, 300]
+        original = list(rect)
+        maximized = [0, 24, 1440, 800]
+        def resolve(_):
+            return {"id": "mac:7", **dict(zip(("x", "y", "w", "h"), rect)),
+                    "fullscreen": False, "minimized": False}, object()
+        def geometry(ui, window, *requested):
+            rect[:] = requested
+            return dict(zip(("x", "y", "w", "h"), requested))
+        with patch.object(platform, "_uia"), \
+             patch.object(platform, "resolve_ax_window", side_effect=resolve), \
+             patch.object(backend, "get_session", return_value=SimpleNamespace(outputs=[backend.Output("Main", 0, 0, 1440, 900)])), \
+             patch.object(platform, "_visible_rect", return_value=maximized), \
+             patch.object(platform, "_ax_geometry", side_effect=geometry), \
+             patch.dict(platform._RESTORE, clear=True):
+            platform.set_state("mac:7", "maximize")
+            platform.set_state("mac:7", "maximize")
+            self.assertEqual(rect, maximized)
+            self.assertEqual(platform._RESTORE["mac:7"], original)
+            platform.set_state("mac:7", "restore")
+            self.assertEqual(rect, original)
+            self.assertNotIn("mac:7", platform._RESTORE)
+
+    def test_failed_maximize_or_restore_does_not_corrupt_restore_geometry(self):
+        row = {"id": "mac:7", "x": 0, "y": 24, "w": 1440, "h": 800,
+               "fullscreen": False, "minimized": False}
+        original = [100, 80, 500, 300]
+        with patch.object(platform, "_uia"), \
+             patch.object(platform, "resolve_ax_window", return_value=(row, object())), \
+             patch.object(backend, "get_session", return_value=SimpleNamespace(outputs=[backend.Output("Main", 0, 0, 1440, 900)])), \
+             patch.object(platform, "_visible_rect", return_value=[0, 24, 1440, 800]), \
+             patch.object(platform, "_ax_geometry", side_effect=RuntimeError("geometry refused")), \
+             patch.dict(platform._RESTORE, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "geometry refused"):
+                platform.set_state("mac:7", "maximize")
+            self.assertNotIn("mac:7", platform._RESTORE)
+            platform._RESTORE["mac:7"] = original
+            for action in ("maximize", "restore"):
+                with self.assertRaisesRegex(RuntimeError, "geometry refused"):
+                    platform.set_state("mac:7", action)
+                self.assertEqual(platform._RESTORE["mac:7"], original)
+
+    def _window_focus_fixture(self, *, listed_dialog=True, front_pid=42, focused="dialog"):
+        # Distinct wrappers for the same AX reference ensure comparison uses
+        # native element equality, not Python object identity or list indexes.
+        class Window:
+            def __init__(self, reference):
+                self.reference = reference
+            def __eq__(self, other):
+                return isinstance(other, Window) and self.reference == other.reference
+        document, dialog = Window("document"), Window("dialog")
+        windows = [document, dialog] if listed_dialog else [document]
+        roots = {42: object(), 99: object()}
+        timeouts = set()
+        def timeout(element, seconds):
+            self.assertEqual(seconds, 0.5)
+            timeouts.add(id(element))
+            return 0
+        ax = SimpleNamespace(AXUIElementCreateApplication=lambda pid: roots[pid],
+                             AXUIElementSetMessagingTimeout=timeout)
+        def get(element, attribute, default=None):
+            self.assertIn(id(element), timeouts)
+            if element is roots[42]:
+                return {"AXWindows": windows,
+                        "AXFocusedWindow": Window(focused) if focused else None}.get(attribute, default)
+            if isinstance(element, Window):
+                return {"AXTitle": "Budget.xlsx" if element.reference == "document" else "Paste Special",
+                        "AXMain": element.reference == "document"}.get(attribute, default)
+            return default
+        app = SimpleNamespace(activationPolicy=lambda: 0, processIdentifier=lambda: 42,
+                              localizedName=lambda: "Microsoft Excel", bundleIdentifier=lambda: "com.microsoft.Excel")
+        workspace = SimpleNamespace(runningApplications=lambda: [app],
+                                    frontmostApplication=lambda: SimpleNamespace(processIdentifier=lambda: front_pid))
+        appkit = SimpleNamespace(NSApplicationActivationPolicyRegular=0,
+                                 NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace))
+        ui = SimpleNamespace(_ax=lambda: ax, _get=get,
+                             _rect=lambda _: [0, 0, 500, 300])
+        return ui, appkit, windows
+
+    def test_foreground_uses_focused_dialog_while_document_remains_main(self):
+        ui, appkit, _windows = self._window_focus_fixture()
+        with patch.object(platform, "_uia", return_value=ui), \
+             patch.object(platform, "_appkit", return_value=appkit), \
+             patch.object(platform, "_cg_windows", return_value=[]), \
+             patch.dict(platform._AX_WINDOWS, clear=True):
+            rows = platform._host_windows()
+            document = next(row for row in rows if row["title"] == "Budget.xlsx")
+            dialog = next(row for row in rows if row["title"] == "Paste Special")
+            self.assertTrue(document["main"])
+            self.assertFalse(document["active"])
+            self.assertFalse(dialog["main"])
+            self.assertTrue(dialog["focused"])
+            self.assertEqual(len(rows), 2)  # equal focused reference must not duplicate the dialog
+            self.assertEqual(platform.resolve_ax_window("foreground")[0]["id"], dialog["id"])
+            self.assertEqual(platform.resolve_window("Microsoft Excel")["id"], dialog["id"])
+
+    def test_focused_dialog_missing_from_axwindows_is_available_to_foreground_tools(self):
+        ui, appkit, native_windows = self._window_focus_fixture(listed_dialog=False)
+        with patch.object(platform, "_uia", return_value=ui), \
+             patch.object(platform, "_appkit", return_value=appkit), \
+             patch.object(platform, "_cg_windows", return_value=[]), \
+             patch.dict(platform._AX_WINDOWS, clear=True):
+            row, element = platform.resolve_ax_window("foreground")
+            self.assertEqual(row["title"], "Paste Special")
+            self.assertEqual(element.reference, "dialog")
+            self.assertEqual((row["x"], row["y"], row["w"], row["h"]), (0, 0, 500, 300))
+            self.assertEqual(len(native_windows), 1)  # do not mutate the app's AXWindows array
+            self.assertEqual(platform.resolve_window(row["id"])["id"], row["id"])
+
+    def test_background_or_unfocused_main_document_is_not_reported_as_foreground(self):
+        for front_pid, focused in ((99, "document"), (42, None)):
+            with self.subTest(front_pid=front_pid, focused=focused):
+                ui, appkit, _windows = self._window_focus_fixture(front_pid=front_pid, focused=focused)
+                with patch.object(platform, "_uia", return_value=ui), \
+                     patch.object(platform, "_appkit", return_value=appkit), \
+                     patch.object(platform, "_cg_windows", return_value=[]), \
+                     patch.dict(platform._AX_WINDOWS, clear=True):
+                    self.assertTrue(any(row["main"] for row in platform._host_windows()))
+                    with self.assertRaisesRegex(RuntimeError, "No focused application window"):
+                        platform.resolve_window("foreground")
+
     def test_mission_control_walk_limits_native_calls_and_deduplicates_cycles(self):
         configured = {}
         calls = []

@@ -50,7 +50,7 @@ if (process.argv.includes('--self-test')) { process.stdout.write(JSON.stringify(
 const config = fs.readFileSync(path.join(process.env.FORGE_CU_CONFIG_DIR, 'config.yaml'), 'utf8');
 const value = (key) => new RegExp('^' + key + ': *(.+)$', 'm').exec(config)[1].trim();
 const record = (value) => fs.appendFileSync(${JSON.stringify(eventsFile)}, JSON.stringify(value) + '\\n');
-record({ type: 'started', cwd: process.cwd(), virtualEnv: process.env.VIRTUAL_ENV ?? null, parent: process.env.FORGE_PARENT_PID });
+record({ type: 'started', pid: process.pid, cwd: process.cwd(), virtualEnv: process.env.VIRTUAL_ENV ?? null, parent: process.env.FORGE_PARENT_PID });
 let permissions = ${JSON.stringify(initialPermissions)};
 let permissionStatus = 200;
 const server = http.createServer((req, res) => {
@@ -67,7 +67,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/forge-permissions') { res.statusCode = permissionStatus; return res.end(JSON.stringify(permissions)); }
   if (req.url === '/forge-permissions/accessibility' && req.method === 'POST') { permissions.accessibility = 'granted'; return res.end(JSON.stringify(permissions)); }
-  if (req.url === '/forge-input-release' && req.method === 'POST') return res.end('{}');
+  if (req.url === '/forge-input-release' && req.method === 'POST') { record({ type: 'input-released', pid: process.pid }); return res.end('{}'); }
   res.statusCode = 404; res.end('{}');
 });
 server.listen(Number(value('port')), '127.0.0.1');
@@ -121,6 +121,25 @@ describe.skipIf(process.platform === 'win32')('bundled Mac supervisor (portable 
     expect(await engine.status()).toMatchObject({ state: 'stopped', ownProcess: false, pid: null, permissions: null })
     expect(await fetch(`http://127.0.0.1:${cfg.port}/health`).then(() => true, () => false)).toBe(false)
   })
+
+  it('releases input in an authenticated older helper before replacing its process', async () => {
+    const fixture = await bundledFixture()
+    await fixture.engine.start()
+    const oldPid = (await fixture.engine.status()).pid
+    writeFileSync(join(fixture.resources, 'computer-use-macos', 'engine-manifest.json'), JSON.stringify({ fixture: 'upgraded' }))
+    const replacement = new ComputerUseEngine({ resourcesDir: fixture.resources, dataDir: fixture.data, platform: 'darwin', onLog: () => undefined, onStatus: () => undefined })
+    engines.push(replacement)
+    await replacement.start()
+    const status = await replacement.status()
+    expect(status).toMatchObject({ state: 'running', ownProcess: true, port: fixture.cfg.port })
+    expect(status.pid).not.toBe(oldPid)
+    const events = fixture.events()
+    const release = events.findIndex((event) => event.type === 'input-released' && event.pid === oldPid)
+    const restarted = events.findIndex((event) => event.type === 'started' && event.pid === status.pid)
+    expect(release).toBeGreaterThan(-1)
+    expect(restarted).toBeGreaterThan(release)
+    expect(events.some((event) => event.path === '/forge-input-release' && event.method === 'POST' && event.authorization === `Bearer ${fixture.cfg.bearer}`)).toBe(true)
+  }, 15_000)
 
   it('observes permission grant/revocation and clears stale status on malformed or unauthorized replies', async () => {
     const fixture = await bundledFixture()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import time
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -34,25 +35,58 @@ def _err(exc: Exception, hint: str | None = None) -> str:
 
 
 def _healed(tool: str, which: str, action) -> dict:
-    """Perform once, then report whether the screen visibly changed."""
+    """Keep shared verification/diagnostics, without replaying a Mac mutation."""
     _check_cancel()
-    before = selfheal._thumb(which)
-    result = action()
-    _check_cancel()
+    before = selfheal._thumb(which) if selfheal._enabled() else None
     changed = None
-    if before is not None:
-        for delay in (0.15, 0.25, 0.35):
-            time.sleep(delay)
-            _check_cancel()
-            after = selfheal._thumb(which)
-            if after is None:
-                break
-            changed = selfheal._delta(before, after) >= selfheal._DIFF_THRESHOLD
-            if changed:
-                break
+    try:
+        _check_cancel()
+        result = action()
+        _check_cancel()
+        if before is not None:
+            for delay in selfheal._SETTLE_STEPS:
+                bw._sleep(delay)
+                _check_cancel()
+                after = selfheal._thumb(which)
+                _check_cancel()
+                if after is None:
+                    changed = None
+                    break
+                changed = selfheal._delta(before, after) >= selfheal._DIFF_THRESHOLD
+                if changed:
+                    break
+    except Exception as exc:
+        selfheal._log({"ts": int(time.time() * 1000), "tool": tool, "which": which,
+                       "attempts": 1, "error": str(exc)})
+        raise
+
+    key = which or "active"
+    if changed is False:
+        selfheal._misses[key] = selfheal._misses.get(key, 0) + 1
+    elif changed is True:
+        selfheal._misses[key] = 0
+    selfheal._log({"ts": int(time.time() * 1000), "tool": tool, "which": which,
+                   "attempts": 1, "screen_changed": changed,
+                   "session": os.environ.get("JARVIS_AGENT_SESSION", "")})
     if isinstance(result, dict):
-        result = {**result, "screen_changed": changed,
-                  "self_heal": {"attempts": 1, "screen_changed": changed}}
+        heal = {"attempts": 1}
+        if changed is not None:
+            heal["screen_changed"] = changed
+        if changed is False:
+            if selfheal._misses.get(key, 0) >= selfheal._REPLAN_AFTER:
+                heal["hint"] = (
+                    f"{selfheal._misses[key]} consecutive actions produced NO visible "
+                    "screen change — STOP repeating yourself and RE-PLAN: take "
+                    "a screenshot, confirm the target window is focused and "
+                    "your coordinates are right, then try a different approach."
+                )
+            else:
+                heal["hint"] = (
+                    "the screen did not visibly change after this action — it "
+                    "may have missed. Verify with a screenshot before building "
+                    "on it."
+                )
+        result = {**result, "screen_changed": changed, "self_heal": heal}
     return result
 
 

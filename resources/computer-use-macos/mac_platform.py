@@ -143,7 +143,12 @@ def _host_windows():
         ax.AXUIElementSetMessagingTimeout(root, 0.5)
         candidates = [w for w in cg if int(w.get("kCGWindowOwnerPID", 0)) == pid]
         try:
-            windows = ui._get(root, "AXWindows", []) or []
+            focused_window = ui._get(root, "AXFocusedWindow", None)
+            windows = list(ui._get(root, "AXWindows", []) or [])
+            # Key dialogs/panels may be absent from AXWindows. The main
+            # document can retain AXMain while one of these owns keyboard focus.
+            if focused_window is not None and not any(win == focused_window for win in windows):
+                windows.append(focused_window)
         except RuntimeError:
             # One hung app must not prevent access to the rest of the desktop.
             continue
@@ -154,7 +159,8 @@ def _host_windows():
                 rect = ui._rect(win)
                 title = str(ui._get(win, "AXTitle", "") or "")
                 minimized = bool(ui._get(win, "AXMinimized", False))
-                focused = bool(ui._get(win, "AXMain", False)) and pid == front_pid
+                main = bool(ui._get(win, "AXMain", False))
+                focused = pid == front_pid and focused_window is not None and win == focused_window
                 fullscreen = bool(ui._get(win, "AXFullScreen", False))
             except RuntimeError:
                 continue  # window was closed while enumerating
@@ -184,7 +190,7 @@ def _host_windows():
                         "app": str(app.localizedName() or ""), "bundle_id": str(app.bundleIdentifier() or ""),
                         "x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3],
                         "rect": dict(zip(("x", "y", "w", "h"), rect)), "active": focused,
-                        "focused": focused, "minimized": minimized,
+                        "focused": focused, "main": main, "minimized": minimized,
                         "visible": bool(cgrow.get("kCGWindowIsOnscreen", not minimized)),
                         "fullscreen": fullscreen, "_ax": win})
     return out
@@ -264,14 +270,30 @@ def activate(window_id):
     if not app or not app.activateWithOptions_(appkit.NSApplicationActivateIgnoringOtherApps):
         raise RuntimeError("macOS refused to activate the application.")
     ui._action(win, "AXRaise")
-    ui._set(win, "AXMain", True)
+    ax = ui._ax()
+    root = ax.AXUIElementCreateApplication(row["pid"])
+    ax.AXUIElementSetMessagingTimeout(root, 0.5)
+
+    def has_focus():
+        current = appkit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        return bool(current and int(current.processIdentifier()) == row["pid"]
+                    and ui._get(root, "AXFocusedWindow", None) == win)
+
+    if not has_focus():
+        if ui._settable(root, "AXFocusedWindow"):
+            ui._set(root, "AXFocusedWindow", win)
+        elif ui._settable(win, "AXFocused"):
+            ui._set(win, "AXFocused", True)
+        elif ui._settable(win, "AXMain"):
+            # Some apps expose only AXMain as the focus request. It is never
+            # treated as proof: a modal dialog can keep the actual key focus.
+            ui._set(win, "AXMain", True)
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
-        current = appkit.NSWorkspace.sharedWorkspace().frontmostApplication()
-        if current and int(current.processIdentifier()) == row["pid"] and ui._get(win, "AXMain", False):
+        if has_focus():
             return {"activated": row["id"], "foreground": True}
-        time.sleep(0.05)
-    raise RuntimeError("The application did not bring the requested window to the front.")
+        _bw._sleep(0.05)
+    raise RuntimeError("The requested window did not gain keyboard focus. Check the application for a modal dialog.")
 
 
 def close(window_id):
@@ -332,11 +354,11 @@ def set_state(window_id, action, x=None, y=None, w=None, h=None):
         if not ui._get(win, "AXFullScreen", False):
             raise RuntimeError("The application did not enter fullscreen.")
     elif action == "maximize":
-        _RESTORE[row["id"]] = before
         output = next((o for o in _bw.get_session().outputs if o.contains(before[0] + before[2] / 2,
                                                                                     before[1] + before[3] / 2)),
                       _bw.get_session().outputs[0])
         result["rect"] = _ax_geometry(ui, win, *_visible_rect(output))
+        _RESTORE.setdefault(row["id"], before)
     elif action in ("restore", "move_resize"):
         if row["fullscreen"]:
             ui._set(win, "AXFullScreen", False)
@@ -344,10 +366,12 @@ def set_state(window_id, action, x=None, y=None, w=None, h=None):
         if row["minimized"]:
             ui._set(win, "AXMinimized", False)
         if action == "restore":
-            geom = _RESTORE.pop(row["id"], before)
+            geom = _RESTORE.get(row["id"], before)
         else:
             geom = [old if new is None else int(new) for old, new in zip(before, (x, y, w, h))]
         result["rect"] = _ax_geometry(ui, win, *geom)
+        if action == "restore":
+            _RESTORE.pop(row["id"], None)
     else:
         raise ValueError("action must be minimize/unminimize/maximize/fullscreen/restore/move_resize")
     return result

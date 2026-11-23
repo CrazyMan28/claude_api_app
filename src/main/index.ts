@@ -259,7 +259,8 @@ function createWindow(): void {
     show: false,
     backgroundColor: '#07080d',
     title: 'Forge',
-    titleBarStyle: process.platform === 'win32' ? 'hidden' : 'default',
+    titleBarStyle: process.platform === 'win32' || process.platform === 'darwin' ? 'hidden' : 'default',
+    ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 12, y: 13 } } : {}),
     titleBarOverlay: process.platform === 'win32' ? { color: '#07080d', symbolColor: '#c9d1e8', height: 40 } : false,
     autoHideMenuBar: true,
     webPreferences: {

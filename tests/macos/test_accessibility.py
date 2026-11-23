@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import platform
 import sys
 import time
@@ -78,6 +79,35 @@ class FakeAX:
 
     def AXUIElementSetMessagingTimeout(self, element, timeout):
         return 0
+
+
+class TimedAX(FakeAX):
+    """Model AX's per-reference timeout and record each IPC start/budget."""
+    _requests = {"AXUIElementCopyAttributeValue", "AXUIElementSetAttributeValue",
+                 "AXUIElementCopyActionNames", "AXUIElementPerformAction",
+                 "AXUIElementIsAttributeSettable", "AXUIElementGetPid"}
+
+    def __init__(self, clock, delay):
+        self.clock, self.delay = clock, delay
+        self.timeouts, self.requests = {}, []
+
+    def AXUIElementSetMessagingTimeout(self, element, timeout):
+        self.timeouts[element] = timeout
+        return 0
+
+    def __getattribute__(self, name):
+        original = super().__getattribute__(name)
+        if name not in TimedAX._requests:
+            return original
+        def request(element, *args):
+            timeout = self.timeouts.get(element, 6.0)
+            delay = self.delay(element, name, args)
+            self.requests.append((element, name, self.clock[0], timeout))
+            self.clock[0] += min(delay, timeout)
+            if delay > timeout:
+                return -25204 if name in ("AXUIElementSetAttributeValue", "AXUIElementPerformAction") else (-25204, None)
+            return original(element, *args)
+        return request
 
 
 class AccessibilityTests(unittest.TestCase):
@@ -248,6 +278,130 @@ class AccessibilityTests(unittest.TestCase):
         self.assertNotIn("toggle_state", result["toggled"])
 
 
+class AccessibilityDeadlineTests(unittest.TestCase):
+    # Use the same fake native server/permission/window fixture without claiming
+    # native IPC can be forcibly cancelled by Python. The real cap is passed to AX.
+    setUp = AccessibilityTests.setUp
+    tearDown = AccessibilityTests.tearDown
+
+    def test_slow_child_gets_its_own_native_timeout(self):
+        child = Element(title="Slow child")
+        self.root.attributes["AXChildren"] = [child]
+        clock = [0.0]
+        native = TimedAX(clock, lambda element, method, args:
+                         6.0 if element is child and method == "AXUIElementCopyAttributeValue" else 0.0)
+        with patch.object(uia, "_ax", return_value=native), \
+             patch.object(uia.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(uia.AccessibilityError, "did not answer"):
+                uia.tree()
+        self.assertEqual(clock[0], uia._AX_CALL_SECONDS)
+        self.assertEqual(native.timeouts[child], uia._AX_CALL_SECONDS)
+
+    def test_tree_and_find_stop_between_attributes_when_shared_deadline_expires(self):
+        child = Element(title="Target")
+        self.root.attributes["AXChildren"] = [child]
+        for query in (uia.tree, lambda: uia.find(name="Target")):
+            clock = [0.0]
+            native = TimedAX(clock, lambda element, *_: 0.2 if element is child else 0.0)
+            with self.subTest(query=query), patch.object(uia, "_ax", return_value=native), \
+                 patch.object(uia, "_WALK_SECONDS", 1.0), \
+                 patch.object(uia.time, "monotonic", side_effect=lambda: clock[0]):
+                with self.assertRaises(uia.AccessibilityTimeout):
+                    query()
+            self.assertLessEqual(clock[0], 1.0)
+            for _element, _method, started, timeout in native.requests:
+                self.assertLess(started, 1.0)
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, min(0.5, 1.0 - started) + 1e-9)
+        # A failed operation must not leave its thread-local deadline installed.
+        self.assertEqual(uia.tree()["count"], 2)
+
+    def test_focused_child_description_uses_the_same_deadline(self):
+        child = Element(title="Focused control")
+        system = Element("AXSystemWide", AXFocusedUIElement=child)
+        clock = [0.0]
+        native = TimedAX(clock, lambda element, *_: 0.2 if element is child else 0.0)
+        native.AXUIElementCreateSystemWide = lambda: system
+        with patch.object(uia, "_ax", return_value=native), \
+             patch.object(uia, "_WALK_SECONDS", 1.0), \
+             patch.object(uia.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(uia.AccessibilityTimeout):
+                uia.focused()
+        self.assertLessEqual(clock[0], 1.0)
+        self.assertIn(child, native.timeouts)
+
+    def test_cached_reference_validation_exhausts_budget_before_action(self):
+        element = Element(title="Save")
+        element.actions.append("AXPress")
+        key = uia._remember(None, element)
+        clock = [time.monotonic()]
+        start = clock[0]
+        native = TimedAX(clock, lambda *_: 0.25)
+        with patch.object(uia, "_ax", return_value=native), \
+             patch.object(uia, "_WALK_SECONDS", 1.0), \
+             patch.object(uia.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(uia.AccessibilityTimeout):
+                uia.click(eid=key)
+        self.assertEqual(clock[0] - start, 1.0)
+        self.assertEqual(element.calls, [])
+        self.assertNotIn("AXUIElementPerformAction", [method for _, method, _, _ in native.requests])
+
+    def test_action_by_name_does_not_reset_budget_in_nested_find_or_description(self):
+        self.root.attributes["AXTitle"] = "Save"
+        self.root.actions.append("AXPress")
+        clock = [0.0]
+        native = TimedAX(clock, lambda *_: 0.04)
+        with patch.object(uia, "_ax", return_value=native), \
+             patch.object(uia, "_WALK_SECONDS", 1.0), \
+             patch.object(uia.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(uia.AccessibilityTimeout):
+                uia.click(name="Save")
+        self.assertLessEqual(clock[0], 1.0)
+        self.assertEqual(self.root.calls, [])
+
+    def test_action_itself_is_bounded_and_late_success_is_not_reported(self):
+        element = Element(title="Save")
+        element.actions.append("AXPress")
+        key = uia._remember(None, element)
+        for ignores_timeout in (False, True):
+            clock = [time.monotonic()]
+            start = clock[0]
+            native = TimedAX(clock, lambda _, method, args:
+                             6.0 if method == "AXUIElementPerformAction" else 0.0)
+            if ignores_timeout:
+                def late_action(*_):
+                    clock[0] += 1.1
+                    return 0
+                native.AXUIElementPerformAction = late_action
+                native.delay = lambda *_: 0.0
+            with self.subTest(ignores_timeout=ignores_timeout), \
+                 patch.object(uia, "_ax", return_value=native), \
+                 patch.object(uia, "_WALK_SECONDS", 1.0), \
+                 patch.object(uia.time, "monotonic", side_effect=lambda: clock[0]):
+                with self.assertRaises(uia.AccessibilityTimeout if ignores_timeout else uia.AccessibilityError):
+                    uia.click(eid=key)
+            if not ignores_timeout:
+                self.assertEqual(clock[0] - start, 0.5)
+
+    def test_timed_out_reference_is_not_published_or_allowed_to_evict_valid_ids(self):
+        old = uia._remember(None, Element(title="Previous"))
+        clock = [time.monotonic()]
+        native = TimedAX(clock, lambda *_: 0.2)
+        with patch.object(uia, "_ax", return_value=native), \
+             patch.object(uia, "_CACHE_MAX", 1), patch.object(uia, "_WALK_SECONDS", 0.1), \
+             patch.object(uia.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(uia.AccessibilityTimeout):
+                uia._remember(None, Element(title="Slow new reference"))
+        self.assertEqual(list(uia._CACHE), [old])
+
+    def test_failed_timeout_setup_prevents_native_read(self):
+        with patch.object(self.fake, "AXUIElementSetMessagingTimeout", return_value=-25202), \
+             patch.object(self.fake, "AXUIElementCopyAttributeValue") as read:
+            with self.assertRaisesRegex(uia.AccessibilityError, "limiting response time"):
+                uia._get(Element(), "AXTitle")
+        read.assert_not_called()
+
+
 class OcrTests(unittest.TestCase):
     def test_normalized_vision_rect_flips_vertical_axis(self):
         rectangle = ocr.normalized_box(((0.1, 0.7), (0.2, 0.1)), 1000, 500)
@@ -356,6 +510,9 @@ class NativeFrameworkTests(unittest.TestCase):
         values = {"AXPosition": point, "AXSize": size}
         with patch.object(uia, "_get", side_effect=lambda _element, key, *_: values[key]):
             self.assertEqual(uia._rect(object()), [-1600, 20, 200, 100])
+        # Creating a reference to this process and getting its PID is local;
+        # it also validates the real per-reference timeout selector without TCC.
+        self.assertEqual(uia._pid(ax.AXUIElementCreateApplication(os.getpid())), os.getpid())
 
     def test_unicode_keyboard_marshalling_without_posting_event(self):
         import Quartz

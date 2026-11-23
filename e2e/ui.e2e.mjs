@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import electronPath from 'electron'
 import { startMockApi } from './mock-api.mjs'
+import { verifyMacBrowserShortcuts } from './browser-shortcuts.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
@@ -56,6 +57,27 @@ async function ensureSidePanel() {
 let { app, win } = await launch()
 const forgeAppName = await app.evaluate(({ app }) => app.getName())
 await win.waitForSelector('.modal', { timeout: 15000 })
+const fontFaces = await win.evaluate(async () => {
+  const descriptions = [300, 350, 400, 500, 600, 650, 700, 800].map((weight) => `${weight} 14px "Forge Sans"`)
+  descriptions.push('400 14px "Forge Mono"', 'italic 400 14px "Forge Mono"')
+  return Promise.all(descriptions.map(async (description) => {
+    const faces = await document.fonts.load(description, 'Forge ABC xyz 0123')
+    return { description, loaded: faces.length > 0 && faces.every((face) => face.status === 'loaded') }
+  }))
+})
+assert.ok(fontFaces.every((font) => font.loaded), `bundled fonts failed to load: ${JSON.stringify(fontFaces)}`)
+for (const license of ['Selawik-LICENSE.txt', 'CascadiaCode-OFL.txt']) {
+  assert.ok(existsSync(join(root, 'out/renderer/font-licenses', license)), `missing bundled font license: ${license}`)
+}
+if (process.platform === 'darwin') {
+  const header = await win.locator('.titlebar.mac').evaluate((element) => ({
+    height: element.getBoundingClientRect().height,
+    brandLeft: element.querySelector('.brand').getBoundingClientRect().left
+  }))
+  assert.equal(header.height, 40, 'Mac uses the same 40px application header')
+  assert.ok(header.brandLeft >= 88, 'brand clears the native traffic lights')
+}
+step('bundled fonts load without OS font dependencies; redistribution licenses are packaged')
 step('settings opens automatically when no API key is saved')
 await win.screenshot({ path: join(shots, '01-settings-first-run.png') })
 
@@ -376,6 +398,35 @@ await ensureSidePanel()
 await win.waitForTimeout(400)
 assert.ok(Math.abs((await panelW()) - after) <= 4, 'panel width remembered after a restart')
 step('side panel: drag to resize, width persists across restarts')
+
+if (process.platform === 'darwin') {
+  await verifyMacBrowserShortcuts(win, join(root, '.tmp/macos-engine/venv/bin/python'))
+  step('real Chromium executes Mac browser editing, clipboard and navigation shortcuts')
+  const invokeMenu = async (label) => app.evaluate(({ Menu }, wanted) => {
+    const item = Menu.getApplicationMenu()?.items.flatMap((menu) => menu.submenu?.items ?? []).find((entry) => entry.label === wanted)
+    if (!item) throw new Error(`Missing native menu action: ${wanted}`)
+    item.click(item)
+  }, label)
+  const sessionsBefore = await win.evaluate(async () => (await window.forge.listSessions()).length)
+  await invokeMenu('New Session')
+  await win.waitForFunction(async (count) => (await window.forge.listSessions()).length === count, sessionsBefore + 1)
+  await win.keyboard.press('Meta+n')
+  await win.waitForFunction(async (count) => (await window.forge.listSessions()).length === count, sessionsBefore + 2)
+  await win.waitForTimeout(300)
+  assert.equal(await win.evaluate(async () => (await window.forge.listSessions()).length), sessionsBefore + 2, 'menu and Command-N each create exactly one session')
+  await invokeMenu('Settings…')
+  await win.waitForSelector('.modal')
+  await win.keyboard.press('Escape')
+  await win.waitForSelector('.modal-backdrop', { state: 'detached' })
+  const wasVisible = await win.locator('.side-panel').count() > 0
+  await invokeMenu('Toggle Side Panel')
+  await win.waitForFunction((visible) => Boolean(document.querySelector('.side-panel')) === visible, !wasVisible)
+  await win.waitForTimeout(300)
+  assert.equal(await win.locator('.side-panel').count() > 0, !wasVisible, 'native menu toggles the panel exactly once')
+  await invokeMenu('Toggle Side Panel')
+  await win.waitForFunction((visible) => Boolean(document.querySelector('.side-panel')) === visible, wasVisible)
+  step('native Mac menu actions and Command-N preserve the shared UI behavior without duplicate actions')
+}
 
 await app.close()
 

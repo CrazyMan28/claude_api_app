@@ -20,12 +20,16 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 
 _CACHE_MAX = 4000
 _CACHE_TTL = 120.0
 _VALUE_MAX = 200
 _WALK_SECONDS = 8.0
+_AX_CALL_SECONDS = 0.5
+_BUDGET = threading.local()
 _CACHE_LOCK = threading.RLock()
 _MISSING = object()
 
@@ -52,6 +56,61 @@ _OPTIONAL_ATTRIBUTE_ERRORS = {-25205, -25208, -25212}  # unsupported / not imple
 
 class AccessibilityError(RuntimeError):
     pass
+
+
+class AccessibilityTimeout(AccessibilityError):
+    pass
+
+
+def _remaining(deadline=None) -> float:
+    _check_cancel()
+    if deadline is None:
+        deadline = getattr(_BUDGET, "deadline", None)
+    remaining = _WALK_SECONDS if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        raise AccessibilityTimeout(
+            "The accessibility operation exceeded its time limit. Let the application finish responding, "
+            "then refresh ui_tree/ui_find. An action already sent may have completed.")
+    return remaining
+
+
+@contextmanager
+def _budget():
+    """Nested searches, descriptions and actions share one operation deadline."""
+    previous = getattr(_BUDGET, "deadline", None)
+    _BUDGET.deadline = previous if previous is not None else time.monotonic() + _WALK_SECONDS
+    try:
+        _remaining()
+        yield
+        _remaining()
+    finally:
+        _BUDGET.deadline = previous
+
+
+def _bounded(function):
+    @wraps(function)
+    def call(*args, **kwargs):
+        with _budget():
+            return function(*args, **kwargs)
+    return call
+
+
+def _native(element, method: str, *args):
+    """AX timeout settings are per reference, including each returned child.
+
+    Reapply the shrinking budget before *every* request: a description may issue
+    many requests on the same element, and cached references outlive operations.
+    No timeout of zero is passed because AX interprets zero as its default.
+    """
+    timeout = min(_AX_CALL_SECONDS, _remaining())
+    ax = _ax()
+    code = ax.AXUIElementSetMessagingTimeout(element, timeout)
+    if code:
+        raise _error(code, "limiting response time")
+    _remaining()
+    result = getattr(ax, method)(element, *args)
+    _remaining()
+    return result
 
 
 def _ax():
@@ -86,8 +145,7 @@ def _error(code: int, operation: str) -> AccessibilityError:
 
 
 def _get(element, attribute: str, default=None):
-    _check_cancel()
-    code, value = _ax().AXUIElementCopyAttributeValue(element, attribute, None)
+    code, value = _native(element, "AXUIElementCopyAttributeValue", attribute, None)
     if code == 0:
         return default if value is None else value
     if code in _OPTIONAL_ATTRIBUTE_ERRORS:
@@ -96,15 +154,13 @@ def _get(element, attribute: str, default=None):
 
 
 def _set(element, attribute: str, value) -> None:
-    _check_cancel()
-    code = _ax().AXUIElementSetAttributeValue(element, attribute, value)
+    code = _native(element, "AXUIElementSetAttributeValue", attribute, value)
     if code:
         raise _error(code, f"setting {attribute}")
 
 
 def _action(element, action: str) -> None:
-    _check_cancel()
-    code = _ax().AXUIElementPerformAction(element, action)
+    code = _native(element, "AXUIElementPerformAction", action)
     if code:
         raise _error(code, f"performing {action}")
 
@@ -113,7 +169,7 @@ _perform = _action
 
 
 def _settable(element, attribute: str) -> bool:
-    code, value = _ax().AXUIElementIsAttributeSettable(element, attribute, None)
+    code, value = _native(element, "AXUIElementIsAttributeSettable", attribute, None)
     if code in _OPTIONAL_ATTRIBUTE_ERRORS:
         return False
     if code:
@@ -122,7 +178,7 @@ def _settable(element, attribute: str) -> bool:
 
 
 def _actions(element) -> list[str]:
-    code, values = _ax().AXUIElementCopyActionNames(element, None)
+    code, values = _native(element, "AXUIElementCopyActionNames", None)
     if code in _OPTIONAL_ATTRIBUTE_ERRORS or code == -25206:  # action unsupported
         return []
     if code:
@@ -131,7 +187,7 @@ def _actions(element) -> list[str]:
 
 
 def _pid(element) -> int:
-    code, value = _ax().AXUIElementGetPid(element, None)
+    code, value = _native(element, "AXUIElementGetPid", None)
     if code:
         raise _error(code, "reading process id")
     return int(value)
@@ -165,7 +221,6 @@ def _children(element) -> list:
 def _window_root(window: str | None = "foreground"):
     import mac_platform
     row, element = mac_platform.resolve_ax_window(window or "foreground")
-    _ax().AXUIElementSetMessagingTimeout(element, 1.0)
     return str(row["id"]), element
 
 
@@ -204,6 +259,7 @@ def _name(element) -> str:
     return ""
 
 
+@_bounded
 def _describe(element, eid: str, depth: int, with_patterns: bool = True) -> dict:
     role = str(_get(element, "AXRole", ""))
     node = {"eid": eid, "depth": depth, "name": _name(element),
@@ -258,14 +314,17 @@ class _Reference:
 _CACHE: OrderedDict[str, _Reference] = OrderedDict()
 
 
+@_bounded
 def _remember(eid: str | None, element) -> str:
     pid = _pid(element)
     key = eid or f"macax:{pid}:{uuid.uuid4().hex}"
+    # Finish native reads before publishing the reference or evicting entries.
+    reference = _Reference(element, pid, str(_get(element, "AXRole", "")),
+                           str(_get(element, "AXIdentifier", "")), _name(element), time.monotonic())
     with _CACHE_LOCK:
         while len(_CACHE) >= _CACHE_MAX:
             _CACHE.popitem(last=False)
-        _CACHE[key] = _Reference(element, pid, str(_get(element, "AXRole", "")),
-                                 str(_get(element, "AXIdentifier", "")), _name(element), time.monotonic())
+        _CACHE[key] = reference
     return key
 
 
@@ -281,9 +340,10 @@ def _walk(root, window_id: str, max_depth: int, max_nodes: int, visible_only: bo
     del window_id  # ids are per-element references, not child-index paths
     queue = deque([(root, 0)])
     seen = set()
-    deadline = time.monotonic() + _WALK_SECONDS
+    deadline = getattr(_BUDGET, "deadline", None) or time.monotonic() + _WALK_SECONDS
     count = 0
-    while queue and count < max_nodes and time.monotonic() < deadline:
+    while queue and count < max_nodes:
+        _remaining(deadline)
         element, depth = queue.popleft()
         try:
             hash(element)
@@ -304,6 +364,7 @@ def _walk(root, window_id: str, max_depth: int, max_nodes: int, visible_only: bo
                 queue.append((child, depth + 1))
 
 
+@_bounded
 def tree(window: str | None = "foreground", max_depth: int = 6, max_nodes: int = 300,
          visible_only: bool = True) -> dict:
     _require_accessibility()
@@ -324,6 +385,7 @@ def _matches(element, name, ctype, aid) -> bool:
     return not name or str(name).casefold() in _name(element).casefold()
 
 
+@_bounded
 def find(name: str | None = None, control_type: str | None = None,
          automation_id: str | None = None, window: str | None = "foreground",
          max_results: int = 20, max_depth: int = 25, visible_only: bool = True,
@@ -343,21 +405,21 @@ def find(name: str | None = None, control_type: str | None = None,
     return {"window": window_id, "count": len(hits), "elements": hits}
 
 
+@_bounded
 def focused() -> dict:
     _require_accessibility()
     system = _ax().AXUIElementCreateSystemWide()
-    _ax().AXUIElementSetMessagingTimeout(system, 1.0)
     element = _get(system, "AXFocusedUIElement")
     return {"element": _describe(element, _remember(None, element), 0) if element is not None else None}
 
 
+@_bounded
 def element_at(x: float, y: float, coord_space: str = "image") -> dict:
     _require_accessibility()
     import backend_macos as backend
     gx, gy = backend.map_to_desktop(x, y, coord_space, "active")
     system = _ax().AXUIElementCreateSystemWide()
-    _ax().AXUIElementSetMessagingTimeout(system, 1.0)
-    code, element = _ax().AXUIElementCopyElementAtPosition(system, float(gx), float(gy), None)
+    code, element = _native(system, "AXUIElementCopyElementAtPosition", float(gx), float(gy), None)
     if code == -25212:
         element = None
     elif code:
@@ -366,6 +428,7 @@ def element_at(x: float, y: float, coord_space: str = "image") -> dict:
             "desktop_pos": [gx, gy]}
 
 
+@_bounded
 def _resolve(eid: str | None, name: str | None, control_type: str | None,
              automation_id: str | None, window: str | None):
     _require_accessibility()
@@ -406,6 +469,7 @@ def _enabled(element) -> None:
         raise AccessibilityError("The control is disabled in the application.")
 
 
+@_bounded
 def click(eid=None, name=None, control_type=None, automation_id=None,
           window="foreground", method: str = "auto", button: str = "left",
           double: bool = False) -> dict:
@@ -425,6 +489,7 @@ def click(eid=None, name=None, control_type=None, automation_id=None,
     return {"clicked": desc, "via": "mouse", "desktop_pos": [cx, cy]}
 
 
+@_bounded
 def _wait_attribute(element, attribute: str, expected, timeout: float = 1.5) -> None:
     deadline = time.monotonic() + timeout
     while True:
@@ -437,6 +502,7 @@ def _wait_attribute(element, attribute: str, expected, timeout: float = 1.5) -> 
         time.sleep(0.05)
 
 
+@_bounded
 def set_value(text: str, eid=None, name=None, control_type=None, automation_id=None,
               window="foreground") -> dict:
     element, key = _resolve(eid, name, control_type, automation_id, window)
@@ -458,6 +524,7 @@ def set_value(text: str, eid=None, name=None, control_type=None, automation_id=N
     return {"set": _describe(element, key, 0, with_patterns=False), "via": "keyboard"}
 
 
+@_bounded
 def toggle(eid=None, name=None, control_type=None, automation_id=None,
            window="foreground") -> dict:
     element, key = _resolve(eid, name, control_type, automation_id, window)
@@ -485,6 +552,7 @@ def toggle(eid=None, name=None, control_type=None, automation_id=None,
     return {"toggled": _describe(element, key, 0)}
 
 
+@_bounded
 def expand(expand_: bool = True, eid=None, name=None, control_type=None,
            automation_id=None, window="foreground") -> dict:
     element, key = _resolve(eid, name, control_type, automation_id, window)
@@ -512,6 +580,7 @@ def expand(expand_: bool = True, eid=None, name=None, control_type=None,
     return {"expanded" if expand_ else "collapsed": _describe(element, key, 0, with_patterns=False)}
 
 
+@_bounded
 def select(eid=None, name=None, control_type=None, automation_id=None,
            window="foreground") -> dict:
     element, key = _resolve(eid, name, control_type, automation_id, window)

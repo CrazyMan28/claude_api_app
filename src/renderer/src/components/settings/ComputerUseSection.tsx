@@ -207,7 +207,8 @@ export function ComputerUseSection({ settings, onChange }: Props) {
       {isMac && <section className="field-group" data-testid="cu-mac-permissions">
         <h3><KeyRound size={13} /> macOS permissions</h3>
         <div className="key-card">
-          <p>Allow Forge&apos;s computer-use helper in System Settings → Privacy &amp; Security. macOS asks for each app separately. Your Forge approval mode still applies to every tool call.</p>
+          <p>Open System Settings → Privacy &amp; Security and allow the item macOS names: Forge or Forge Computer Use. macOS can attribute the helper&apos;s access to Forge and asks separately for each app it controls. Your Forge approval mode still applies to every tool call.</p>
+          {st?.permissions?.owner && <div className="help" data-testid="cu-permission-owner">Helper checking permissions: <code style={{ overflowWrap: 'anywhere' }}>{st.permissions.owner}</code></div>}
           {!live && <div className="muted">Start Computer use to check the helper&apos;s permissions.</div>}
           {st?.permissionError && <div className="test-result err">{st.permissionError}</div>}
           {permissionRows.map((p) => <div className="input-row wrap" key={p.kind} data-testid={`cu-permission-${p.kind}`}>
@@ -222,7 +223,7 @@ export function ComputerUseSection({ settings, onChange }: Props) {
             <button className="btn sm" disabled={!live || busy !== null} onClick={() => void run('permissions', () => api.permissions())}><RefreshCw size={12} /> Check again</button>
             <button className="btn sm" onClick={() => void run('helper', () => api.showPermissionHelper())}><FolderOpen size={12} /> Show helper in Finder</button>
           </div>
-          <div className="help">After changing Screen Recording access, restart Computer use. If macOS lists an older copy after an upgrade, remove that entry and add the helper from this Forge installation.</div>
+          <div className="help">After changing Screen Recording access, restart Computer use. If macOS lists an older copy after an upgrade, remove that entry and add the current Forge app or helper, matching the item macOS names.</div>
         </div>
       </section>}
 

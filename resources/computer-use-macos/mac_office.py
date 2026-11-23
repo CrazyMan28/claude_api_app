@@ -26,6 +26,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from functools import lru_cache
 
+import backend_macos as _bw
+
 APP_IDS = {"excel": "com.microsoft.Excel", "word": "com.microsoft.Word",
            "powerpoint": "com.microsoft.Powerpoint"}
 PROGIDS = APP_IDS  # compatibility with the Windows adapter's inventory
@@ -140,6 +142,7 @@ def _running(app: str) -> bool:
 
 def _execute(app: str, body: str, args: list, *, create: bool = False):
     """Execute trusted static source with typed parameters; serialize OSA calls."""
+    _bw._check_cancel()
     if not installed(app):
         raise RuntimeError(f"{APP_NAMES[app]} is not installed. Install the Mac desktop app to use native Office tools; browser spreadsheet tools work with web apps.")
     if not create and not _running(app):
@@ -154,6 +157,7 @@ def _execute(app: str, body: str, args: list, *, create: bool = False):
     foundation = _native("Foundation")
     cls = foundation.NSAppleEventDescriptor
     with _LOCK:
+        _bw._check_cancel()
         pool = foundation.NSAutoreleasePool.alloc().init()
         try:
             script = foundation.NSAppleScript.alloc().initWithSource_(source)
@@ -165,6 +169,9 @@ def _execute(app: str, body: str, args: list, *, create: bool = False):
             event.setParamDescriptor_forKeyword_(cls.descriptorWithString_("forgerun"), _fourcc("snam"))
             # The handler accepts ONE list parameter, not N positional parameters.
             event.setParamDescriptor_forKeyword_(_encode([args], cls), _fourcc("----"))
+            # Compilation and parameter encoding may finish after cancellation.
+            # Never begin a fresh document mutation once its caller has stopped.
+            _bw._check_cancel()
             result, error = script.executeAppleEvent_error_(event, None)
             if error:
                 raise _error(app, error)

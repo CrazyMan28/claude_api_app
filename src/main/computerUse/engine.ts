@@ -458,9 +458,11 @@ export class ComputerUseEngine {
     await this.permissions().catch(() => undefined)
   }
 
-  private async releaseMacInput(): Promise<void> {
-    if (this.platform !== 'darwin' || (!this.proc && !this.attached)) return
-    const cfg = await this.readConfig()
+  private async releaseMacInput(candidate?: EngineConfig): Promise<void> {
+    // A verified older helper is not attached to this supervisor yet, but it
+    // still needs the same input cleanup before replacement as an owned helper.
+    if (this.platform !== 'darwin' || (!candidate && !this.proc && !this.attached)) return
+    const cfg = candidate ?? await this.readConfig()
     if (!cfg.bearer) return
     const response = await (this.o.fetch ?? fetch)(`http://127.0.0.1:${cfg.port}/forge-input-release`, {
       method: 'POST', headers: { authorization: `Bearer ${cfg.bearer}` }, signal: AbortSignal.timeout(2000)
@@ -831,6 +833,12 @@ export class ComputerUseEngine {
         ? `Stopping the Forge engine from an older Forge build (pid ${owner.pid}).`
         : `Port ${port} is held by a Forge engine left over from an earlier run (pid ${owner.pid}); stopping it.`
     )
+    if (this.platform === 'darwin') {
+      const cfg = await this.readConfig()
+      // Only send our credential to the configured, recognized Forge helper.
+      // A stale token or a helper without this endpoint must not block recovery.
+      if (cfg.port === port) await this.releaseMacInput(cfg)
+    }
     await killTree(owner.pid)
     for (let i = 0; i < 20 && !(await portFree(port)); i++) await new Promise((r) => setTimeout(r, 250))
   }

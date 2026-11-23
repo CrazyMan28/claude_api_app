@@ -147,6 +147,40 @@ class DescriptorTests(unittest.TestCase):
         self.assertIn("Automation", str(office._error("excel", {"NSAppleScriptErrorNumber": -1743})))
         self.assertIn("may have started", str(office._error("word", {"NSAppleScriptErrorNumber": -1712})))
 
+    def test_cancellation_during_compile_never_sends_office_mutation(self):
+        cancelled = False
+        def check():
+            if cancelled:
+                raise InterruptedError("Office operation cancelled")
+        def compile_script(_):
+            nonlocal cancelled
+            cancelled = True
+            return True, None
+        script = Mock()
+        script.compileAndReturnError_.side_effect = compile_script
+        pool = Mock()
+        native = types.SimpleNamespace(
+            NSAppleScript=Mock(), NSAppleEventDescriptor=Descriptor,
+            NSAutoreleasePool=Mock())
+        native.NSAppleScript.alloc.return_value.initWithSource_.return_value = script
+        native.NSAutoreleasePool.alloc.return_value.init.return_value = pool
+        with patch.object(office, "installed", return_value=True), \
+                patch.object(office, "_running", return_value=True), \
+                patch.object(office, "_native", return_value=native), \
+                patch.object(office._bw, "_check_cancel", side_effect=check):
+            with self.assertRaisesRegex(InterruptedError, "cancelled"):
+                office._execute("word", "set content of active document to item 1 of params", ["replacement"])
+        script.executeAppleEvent_error_.assert_not_called()
+        pool.drain.assert_called_once()
+
+    def test_cancelled_office_operation_does_not_probe_or_compile(self):
+        with patch.object(office._bw, "_check_cancel", side_effect=InterruptedError("cancelled")), \
+                patch.object(office, "installed") as installed, patch.object(office, "_native") as native:
+            with self.assertRaises(InterruptedError):
+                office._execute("excel", "return true", [], create=True)
+        installed.assert_not_called()
+        native.assert_not_called()
+
     def test_missing_app_does_not_try_native_automation(self):
         with patch.object(office, "installed", return_value=False), patch.object(office, "_native") as native:
             with self.assertRaisesRegex(RuntimeError, "not installed"):

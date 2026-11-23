@@ -35,6 +35,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from sys import platform as _HOST_PLATFORM
 from urllib.parse import urldefrag
 
 # --------------------------------------------------------------------------- mapping
@@ -523,12 +524,142 @@ def parse_combo(combo: str) -> list[KeyDef]:
     return keys
 
 
+# macOS CDP key injection does not perform AppKit's key-binding lookup. Supply
+# Blink editing commands explicitly, as Chromium/Playwright do, while retaining
+# ordinary trusted keyboard events for canvas/remote-desktop clients.
+# Bindings follow Playwright 1.64.1 macEditingCommands (Microsoft, Apache-2.0):
+# https://github.com/microsoft/playwright/blob/main/packages/playwright-core/src/server/macEditingCommands.ts
+# Attribution and full license: ../PLAYWRIGHT-NOTICE.txt.
+# Playwright's Chromium adapter removes selector colons and filters insert* selectors;
+# text/key events already handle insertion, so commands must not insert twice.
+_MAC_EDITING_COMMANDS: dict[str, tuple[str, ...]] = {
+    'Backspace': ('deleteBackward',),
+    'Escape': ('cancelOperation',),
+    'ArrowUp': ('moveUp',),
+    'ArrowDown': ('moveDown',),
+    'ArrowLeft': ('moveLeft',),
+    'ArrowRight': ('moveRight',),
+    'F5': ('complete',),
+    'Delete': ('deleteForward',),
+    'Home': ('scrollToBeginningOfDocument',),
+    'End': ('scrollToEndOfDocument',),
+    'PageUp': ('scrollPageUp',),
+    'PageDown': ('scrollPageDown',),
+    'Shift+Backspace': ('deleteBackward',),
+    'Shift+Escape': ('cancelOperation',),
+    'Shift+ArrowUp': ('moveUpAndModifySelection',),
+    'Shift+ArrowDown': ('moveDownAndModifySelection',),
+    'Shift+ArrowLeft': ('moveLeftAndModifySelection',),
+    'Shift+ArrowRight': ('moveRightAndModifySelection',),
+    'Shift+F5': ('complete',),
+    'Shift+Delete': ('deleteForward',),
+    'Shift+Home': ('moveToBeginningOfDocumentAndModifySelection',),
+    'Shift+End': ('moveToEndOfDocumentAndModifySelection',),
+    'Shift+PageUp': ('pageUpAndModifySelection',),
+    'Shift+PageDown': ('pageDownAndModifySelection',),
+    'Shift+Numpad5': ('delete',),
+    'Control+Tab': ('selectNextKeyView',),
+    'Control+KeyA': ('moveToBeginningOfParagraph',),
+    'Control+KeyB': ('moveBackward',),
+    'Control+KeyD': ('deleteForward',),
+    'Control+KeyE': ('moveToEndOfParagraph',),
+    'Control+KeyF': ('moveForward',),
+    'Control+KeyH': ('deleteBackward',),
+    'Control+KeyK': ('deleteToEndOfParagraph',),
+    'Control+KeyL': ('centerSelectionInVisibleArea',),
+    'Control+KeyN': ('moveDown',),
+    'Control+KeyO': ('moveBackward',),
+    'Control+KeyP': ('moveUp',),
+    'Control+KeyT': ('transpose',),
+    'Control+KeyV': ('pageDown',),
+    'Control+KeyY': ('yank',),
+    'Control+Backspace': ('deleteBackwardByDecomposingPreviousCharacter',),
+    'Control+ArrowUp': ('scrollPageUp',),
+    'Control+ArrowDown': ('scrollPageDown',),
+    'Control+ArrowLeft': ('moveToLeftEndOfLine',),
+    'Control+ArrowRight': ('moveToRightEndOfLine',),
+    'Shift+Control+Tab': ('selectPreviousKeyView',),
+    'Shift+Control+KeyA': ('moveToBeginningOfParagraphAndModifySelection',),
+    'Shift+Control+KeyB': ('moveBackwardAndModifySelection',),
+    'Shift+Control+KeyE': ('moveToEndOfParagraphAndModifySelection',),
+    'Shift+Control+KeyF': ('moveForwardAndModifySelection',),
+    'Shift+Control+KeyN': ('moveDownAndModifySelection',),
+    'Shift+Control+KeyP': ('moveUpAndModifySelection',),
+    'Shift+Control+KeyV': ('pageDownAndModifySelection',),
+    'Shift+Control+Backspace': ('deleteBackwardByDecomposingPreviousCharacter',),
+    'Shift+Control+ArrowUp': ('scrollPageUp',),
+    'Shift+Control+ArrowDown': ('scrollPageDown',),
+    'Shift+Control+ArrowLeft': ('moveToLeftEndOfLineAndModifySelection',),
+    'Shift+Control+ArrowRight': ('moveToRightEndOfLineAndModifySelection',),
+    'Alt+Backspace': ('deleteWordBackward',),
+    'Alt+Escape': ('complete',),
+    'Alt+ArrowUp': ('moveBackward', 'moveToBeginningOfParagraph'),
+    'Alt+ArrowDown': ('moveForward', 'moveToEndOfParagraph'),
+    'Alt+ArrowLeft': ('moveWordLeft',),
+    'Alt+ArrowRight': ('moveWordRight',),
+    'Alt+Delete': ('deleteWordForward',),
+    'Alt+PageUp': ('pageUp',),
+    'Alt+PageDown': ('pageDown',),
+    'Shift+Alt+Backspace': ('deleteWordBackward',),
+    'Shift+Alt+Escape': ('complete',),
+    'Shift+Alt+ArrowUp': ('moveParagraphBackwardAndModifySelection',),
+    'Shift+Alt+ArrowDown': ('moveParagraphForwardAndModifySelection',),
+    'Shift+Alt+ArrowLeft': ('moveWordLeftAndModifySelection',),
+    'Shift+Alt+ArrowRight': ('moveWordRightAndModifySelection',),
+    'Shift+Alt+Delete': ('deleteWordForward',),
+    'Shift+Alt+PageUp': ('pageUp',),
+    'Shift+Alt+PageDown': ('pageDown',),
+    'Control+Alt+KeyB': ('moveWordBackward',),
+    'Control+Alt+KeyF': ('moveWordForward',),
+    'Control+Alt+Backspace': ('deleteWordBackward',),
+    'Shift+Control+Alt+KeyB': ('moveWordBackwardAndModifySelection',),
+    'Shift+Control+Alt+KeyF': ('moveWordForwardAndModifySelection',),
+    'Shift+Control+Alt+Backspace': ('deleteWordBackward',),
+    'Meta+NumpadSubtract': ('cancel',),
+    'Meta+Backspace': ('deleteToBeginningOfLine',),
+    'Meta+ArrowUp': ('moveToBeginningOfDocument',),
+    'Meta+ArrowDown': ('moveToEndOfDocument',),
+    'Meta+ArrowLeft': ('moveToLeftEndOfLine',),
+    'Meta+ArrowRight': ('moveToRightEndOfLine',),
+    'Shift+Meta+NumpadSubtract': ('cancel',),
+    'Shift+Meta+Backspace': ('deleteToBeginningOfLine',),
+    'Shift+Meta+ArrowUp': ('moveToBeginningOfDocumentAndModifySelection',),
+    'Shift+Meta+ArrowDown': ('moveToEndOfDocumentAndModifySelection',),
+    'Shift+Meta+ArrowLeft': ('moveToLeftEndOfLineAndModifySelection',),
+    'Shift+Meta+ArrowRight': ('moveToRightEndOfLineAndModifySelection',),
+    'Meta+KeyA': ('selectAll',),
+    'Meta+KeyC': ('copy',),
+    'Meta+KeyX': ('cut',),
+    'Meta+KeyV': ('paste',),
+    'Meta+KeyZ': ('undo',),
+    'Shift+Meta+KeyZ': ('redo',),
+}
+
+
+def _mac_editing_commands(code: str, modifiers: int) -> list[str]:
+    parts = [name for bit, name in (
+        (MOD_SHIFT, "Shift"), (MOD_CTRL, "Control"),
+        (MOD_ALT, "Alt"), (MOD_META, "Meta"),
+    ) if modifiers & bit]
+    return list(_MAC_EDITING_COMMANDS.get("+".join([*parts, code]), ()))
+
+
 def _key_event(kind: str, k: KeyDef, modifiers: int, text: Optional[str] = None,
                delay_ms: int = 0) -> dict:
     params: dict[str, Any] = {
         "type": kind, "modifiers": modifiers, "key": k.key, "code": k.code,
-        "windowsVirtualKeyCode": k.key_code, "nativeVirtualKeyCode": k.key_code,
+        "windowsVirtualKeyCode": k.key_code,
     }
+    if _HOST_PLATFORM == "darwin":
+        # A Windows VK is not a macOS hardware keycode (e.g. A is 65 vs 0).
+        # CDP derives native details from code/key when this optional field is
+        # absent; passing the Windows value misidentifies physical Mac keys.
+        if kind in ("rawKeyDown", "keyDown") and not k.is_modifier:
+            commands = _mac_editing_commands(k.code, modifiers)
+            if commands:
+                params["commands"] = commands
+    else:
+        params["nativeVirtualKeyCode"] = k.key_code
     if k.location:
         params["location"] = k.location
     if text:
