@@ -92,6 +92,19 @@ class HelperSigningTests(unittest.TestCase):
 
 
 class InstalledArchiveTests(unittest.TestCase):
+    def test_only_current_version_archives_are_verified_when_old_installers_are_retained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'package.json').write_text(json.dumps({'version': '1.0.68'}))
+            (root / 'dist').mkdir()
+            for version in ('1.0.66', '1.0.68'):
+                for suffix in ('.dmg', '.zip'):
+                    (root / 'dist' / f'Forge-{version}-mac-x64{suffix}').write_text('fixture')
+            with patch.object(artifacts, 'ROOT', root):
+                paths = artifacts.current_distributions()
+            self.assertEqual([path.name for path in paths], ['Forge-1.0.68-mac-x64.dmg', 'Forge-1.0.68-mac-x64.zip'])
+            self.assertTrue((root / 'dist/Forge-1.0.66-mac-x64.dmg').exists())
+
     def test_relocated_probe_executes_callback_without_injected_python_or_dyld_paths(self):
         report = {'ok': True, 'platform': 'darwin', 'tool_count': 96, 'native_callback': True}
         with patch.dict(os.environ, {'DYLD_LIBRARY_PATH': '/external', 'PYTHONHOME': '/external', 'PYTHONPATH': '/external'}):

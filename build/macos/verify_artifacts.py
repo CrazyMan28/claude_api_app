@@ -129,6 +129,14 @@ def verify_distribution(artifact: Path) -> None:
         print(f'Verified installed distribution: {artifact.name}')
 
 
+def current_distributions() -> list[Path]:
+    version = json.loads((ROOT / 'package.json').read_text())['version']
+    artifacts = [ROOT / 'dist' / f'Forge-{version}-mac-x64{suffix}' for suffix in ('.dmg', '.zip')]
+    if not all(path.is_file() for path in artifacts):
+        raise SystemExit(f'Both Intel DMG and ZIP release artifacts for version {version} are required.')
+    return artifacts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', type=Path)
@@ -144,9 +152,9 @@ def main() -> None:
     for bundle in bundles:
         verify_bundle(bundle)
         verify_manifest(bundle)
-    artifacts = sorted(p for p in (ROOT / 'dist').glob('Forge-*-mac-x64.*') if p.suffix in {'.dmg', '.zip'})
-    if {p.suffix for p in artifacts} != {'.dmg', '.zip'}:
-        raise SystemExit('Both Intel DMG and ZIP release artifacts are required.')
+    # Local builds intentionally retain previous installers. An older release's
+    # policy (including the v1.0.66 library-validation bug) must not block its fix.
+    artifacts = current_distributions()
     lines = []
     for path in artifacts:
         verify_distribution(path)
