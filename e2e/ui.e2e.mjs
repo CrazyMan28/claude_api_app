@@ -370,6 +370,26 @@ await win.waitForSelector('button:has-text("Generate pairing code")')
 await win.waitForSelector('button:has-text("Open chrome://extensions")')
 await win.waitForFunction(() => document.querySelector('[data-testid="cu-ext-path"]')?.value)
 assert.match(await win.inputValue('[data-testid="cu-ext-path"]'), /chrome-extension$/, 'extension folder shown')
+// Exercise the real clipboard without starting an engine or requesting desktop
+// permissions. These are the same log events delivered by the engine supervisor.
+const diagnosticLines = ['Starting the engine on 127.0.0.1:8796…', 'Python load failed: example signing diagnostic\nThe engine exited (code 255).']
+await app.evaluate(({ BrowserWindow }, lines) => {
+  const target = BrowserWindow.getAllWindows()[0]
+  for (const line of lines) target.webContents.send('cu:log', line)
+}, diagnosticLines)
+await win.click('[data-testid="cu-show-log"]')
+await win.waitForSelector('[data-testid="cu-log"]:has-text("example signing diagnostic")')
+const displayedLog = await win.textContent('[data-testid="cu-log"]')
+assert.ok(displayedLog.endsWith(diagnosticLines.join('\n')), 'complete multiline diagnostics are displayed')
+await win.click('[data-testid="cu-copy-log"]')
+await win.waitForSelector('[data-testid="cu-copy-log"]:has-text("Copied")')
+const clipboardLog = await app.evaluate(({ clipboard }) => clipboard.readText())
+// Windows' native text clipboard converts line endings to CRLF. Compare the
+// complete contents after that OS-defined conversion, preserving every line.
+assert.equal(process.platform === 'win32' ? clipboardLog.replace(/\r\n/g, '\n') : clipboardLog,
+  displayedLog, 'Copy log preserves the complete displayed log in the system clipboard')
+await win.click('[data-testid="cu-show-log"]')
+step('Computer use Copy log writes complete diagnostics to the real system clipboard')
 await win.screenshot({ path: join(shots, '16-settings-computer-use.png') })
 await win.keyboard.press('Escape')
 step('settings: the dialog keeps its size on every tab; Computer use tab with Chrome setup renders')

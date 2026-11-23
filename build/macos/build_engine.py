@@ -57,32 +57,39 @@ def main() -> None:
     run(py, "-m", "pip", "check")
     # Build-time wheels can load frameworks dynamically; PyInstaller's explicit
     # hidden-import list in the spec keeps the frozen runtime self-contained.
-    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "13.0", "PYTHONHASHSEED": "0"}
+    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "13.0", "PYTHONHASHSEED": "0",
+           "PYINSTALLER_STRICT_BUNDLE_CODESIGN_ERROR": "1", "PYINSTALLER_VERIFY_BUNDLE_SIGNATURE": "1"}
     run(py, "-m", "PyInstaller", "--clean", "--noconfirm", "--distpath", WORK / "dist",
         "--workpath", WORK / "freeze", ROOT / "build" / "macos" / "engine.spec", env=env)
     bundle = SOURCE / APP_NAME
     if bundle.exists():
         shutil.rmtree(bundle)
     shutil.copytree(WORK / "dist" / APP_NAME, bundle, symlinks=True)
+    # Normalize nested code before hashing it: vendor Python/framework Team IDs
+    # must not survive beside an ad-hoc hardened bootloader.
+    run(sys.executable, ROOT / "build/macos/sign_engine.py", bundle)
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", bundle)
     run(sys.executable, ROOT / "build" / "macos" / "verify_artifacts.py", "--bundle", bundle)
     probe_env = {**os.environ, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
-    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
-        probe_env.pop(key, None)
+    for key in list(probe_env):
+        if key in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"} or key.startswith("DYLD_"):
+            probe_env.pop(key, None)
     probe = subprocess.run([str(bundle / "Contents" / "MacOS" / "Forge Computer Use"), "--self-test"],
                            env=probe_env, capture_output=True, text=True, timeout=60)
     if probe.returncode:
         raise RuntimeError(f"Frozen helper self-test failed: {probe.stderr}")
     report = json.loads(probe.stdout)
-    if report.get("ok") is not True or report.get("platform") != "darwin" or report.get("tool_count", 0) < 96:
+    if report.get("ok") is not True or report.get("platform") != "darwin" or report.get("tool_count", 0) < 96 or report.get("native_callback") is not True:
         raise RuntimeError(f"Frozen helper reported an incomplete tool registry: {report}")
-    print(f"Frozen helper self-test passed ({report['tool_count']} tools, minimal PATH)")
+    print(f"Frozen helper self-test passed ({report['tool_count']} tools, native callback, minimal PATH)")
 
     files = {p.relative_to(bundle).as_posix(): digest(p)
              for p in sorted(bundle.rglob("*")) if p.is_file() and not p.is_symlink()}
     sources = {p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(SOURCE.glob("*.py"))}
     for filename in ("requirements-macos.txt", "requirements-macos.lock"):
         sources[f"resources/computer-use-macos/{filename}"] = digest(SOURCE / filename)
+    for filename in ("engine.spec", "helper.entitlements.plist", "sign_engine.py", "build_engine.py", "verify_artifacts.py"):
+        sources[f"build/macos/{filename}"] = digest(ROOT / "build/macos" / filename)
     for directory in (ROOT / "resources" / "computer-use" / "computer_use_mcp", ROOT / "resources" / "forge-engine"):
         for p in sorted(directory.rglob("*.py")):
             sources[p.relative_to(ROOT).as_posix()] = digest(p)

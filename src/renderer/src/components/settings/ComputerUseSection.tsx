@@ -22,19 +22,29 @@ const PERMISSION_LABEL: Record<MacPermissionState, string> = {
   granted: 'Allowed', denied: 'Not allowed', not_determined: 'Not requested', restricted: 'Restricted by macOS', not_required: 'Not required'
 }
 
-function CopyBtn({ text, label }: { text: string; label: string }) {
+function CopyBtn({ text, label, disabled = false, testId }: { text: string; label: string; disabled?: boolean; testId?: string }) {
   const [done, setDone] = useState(false)
+  const [copyError, setCopyError] = useState<string | null>(null)
+  const reset = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (reset.current) clearTimeout(reset.current) }, [])
   return (
     <button
       className="btn sm"
+      disabled={disabled}
+      data-testid={testId}
+      title={copyError ?? undefined}
+      aria-label={label}
       onClick={() => {
+        if (reset.current) clearTimeout(reset.current)
+        setDone(false)
+        setCopyError(null)
         void navigator.clipboard.writeText(text).then(() => {
           setDone(true)
-          setTimeout(() => setDone(false), 1500)
-        })
+          reset.current = setTimeout(() => setDone(false), 1500)
+        }).catch((error) => setCopyError(cleanErr(error)))
       }}
     >
-      {done ? <Check size={12} /> : <Copy size={12} />} {done ? 'Copied' : label}
+      {done ? <Check size={12} /> : copyError ? <TriangleAlert size={12} /> : <Copy size={12} />} {done ? 'Copied' : copyError ? 'Copy failed' : label}
     </button>
   )
 }
@@ -192,9 +202,10 @@ export function ComputerUseSection({ settings, onChange }: Props) {
           )}
           <div className="help">
             {isMac ? 'The Mac download includes the engine and Python. Enable the permissions below to use desktop control.' : <>The first start installs the engine into Forge&apos;s own Python environment ({st?.platform === 'win32' ? 'needs Python 3.12+ or uv' : 'needs uv or Python 3.12+; desktop control needs a Wayland session (KDE or Sway) with ydotool'}). It can take a few minutes.</>}{' '}
-            <button className="link" onClick={() => setShowLog(!showLog)}>
+            <button className="link" data-testid="cu-show-log" onClick={() => setShowLog(!showLog)}>
               {showLog ? 'Hide log' : 'Show log'}
-            </button>
+            </button>{' '}
+            <CopyBtn text={log.join('\n')} label="Copy log" disabled={log.length === 0} testId="cu-copy-log" />
           </div>
           {showLog && (
             <pre className="cu-log" ref={logRef} data-testid="cu-log">

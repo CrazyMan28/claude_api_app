@@ -47,6 +47,21 @@ class InstallSafetyTests(unittest.TestCase):
             self.install(running=lambda: True)
         self.assert_old()
 
+    def test_orphan_helper_is_detected_without_truncated_process_name_matching(self):
+        helper = '/Users/Friend/Applications/Forge.app/Contents/Resources/computer-use-macos/Forge Computer Use.app/Contents/MacOS/Forge Computer Use --serve'
+        replies = [subprocess.CompletedProcess([], 1, '', ''), subprocess.CompletedProcess([], 0, helper + '\n', '')]
+        with patch.object(installer.subprocess, 'run', side_effect=replies) as run:
+            self.assertTrue(installer.forge_running())
+        self.assertEqual(run.call_args_list[0].args[0], ['pgrep', '-x', 'Forge'])
+        self.assertEqual(run.call_args_list[1].args[0], ['ps', '-axww', '-o', 'command='])
+        self.assertEqual(run.call_args_list[1].kwargs['timeout'], 5)
+
+    def test_unrelated_commands_do_not_look_like_the_bundled_helper(self):
+        unrelated = '/Users/Friend/Forge projects/scripts/macos-install.sh\n/usr/bin/python3 other.py\n'
+        replies = [subprocess.CompletedProcess([], 1, '', ''), subprocess.CompletedProcess([], 0, unrelated, '')]
+        with patch.object(installer.subprocess, 'run', side_effect=replies):
+            self.assertFalse(installer.forge_running())
+
     def test_copy_failure_keeps_existing_app(self):
         def copy(src, dst):
             dst.mkdir()
@@ -137,6 +152,7 @@ class MockedLauncherTests(unittest.TestCase):
         self.log = self.state / 'calls'
         for name in ('scripts/macos-install.sh', 'build/macos/local_install.py',
                      'build/macos/build_engine.py', 'build/macos/verify_artifacts.py',
+                     'build/macos/sign_engine.py', 'build/macos/helper.entitlements.plist',
                      'resources/computer-use-macos/requirements-macos.txt',
                      'resources/computer-use-macos/requirements-macos.lock'):
             dst = self.root / name

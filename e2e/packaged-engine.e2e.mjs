@@ -61,6 +61,7 @@ async function selfTest() {
 const checked = await selfTest()
 assert.equal(checked.ok, true)
 assert.ok(checked.tool_count > 0)
+assert.equal(checked.native_callback, true, 'The signed frozen helper must execute a native PyObjC callback')
 
 // The contract is the existing Windows/common tool definitions, independently
 // checked against the actual Mac service's tools/list response.

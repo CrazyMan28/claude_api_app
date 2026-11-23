@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- The private Python framework and extension modules are ad-hoc signed and
+       therefore have no common Developer Team ID. This applies only to the
+       helper process; it does not change macOS security or privacy settings. -->
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <!-- PyObjC 11.1 uses system libffi on supported macOS versions. Intel libffi
+       allocates callback trampolines with executable mmap without MAP_JIT;
+       allow-jit alone does not permit those mappings. See docs/macos.md. -->
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+</dict>
+</plist>

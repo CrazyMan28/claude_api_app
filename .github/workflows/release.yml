@@ -19,7 +19,8 @@ env:
 # On a push to main the build jobs attach their binaries straight to the GitHub
 # Release (created by create-release, made "latest" by release once every job
 # passed), so publishing never touches the artifact-storage quota. Elsewhere the
-# binaries are uploaded as short-lived artifacts that never fail a green build.
+# binaries are uploaded as short-lived artifacts. The Mac download upload is
+# required so a successful Mac job also guarantees a downloadable package.
 # Screenshot uploads are diagnostics and never fail a job.
 
 concurrency:
@@ -244,6 +245,10 @@ jobs:
         run: node e2e/packaged-engine.e2e.mjs
       - name: Packaged background-job, close/reopen and shutdown tests
         run: node e2e/packaged-jobs.e2e.mjs
+      - name: Run the Mac doctor and verify a real user Applications installation
+        run: |
+          bash scripts/macos-install.sh --doctor
+          .tmp/macos-engine/venv/bin/python -IB build/macos/local_install.py install
       - name: Attach Intel downloads to the release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:

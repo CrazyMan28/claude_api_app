@@ -242,6 +242,21 @@ def create_app():
     return app
 
 
+def _native_callback_probe() -> bool:
+    """Exercise PyObjC's executable callbacks in the actual signed process."""
+    from Foundation import NSAutoreleasePool, NSBlockOperation
+    pool = NSAutoreleasePool.alloc().init()
+    called = []
+    try:
+        operation = NSBlockOperation.blockOperationWithBlock_(lambda: called.append(True))
+        operation.start()
+        if called != [True]:
+            raise RuntimeError("The bundled Python runtime could not execute a native Objective-C callback.")
+        return True
+    finally:
+        pool.drain()
+
+
 def self_test() -> dict:
     """Validate the frozen import closure and full tool registry, without a GUI."""
     with tempfile.TemporaryDirectory(prefix="forge-engine-check-") as directory:
@@ -255,7 +270,10 @@ def self_test() -> dict:
             forbidden = sorted(n for n in sys.modules if n.split(".")[0] in {"evdev", "dbus_fast", "pywayland", "win32api", "win32com"})
             if forbidden:
                 raise RuntimeError(f"Platform-only dependencies imported by Mac engine: {forbidden}")
-            return {"ok": True, "platform": sys.platform, "tool_count": len(names), "tools": names}
+            report = {"ok": True, "platform": sys.platform, "tool_count": len(names), "tools": names}
+            if sys.platform == "darwin":
+                report["native_callback"] = _native_callback_probe()
+            return report
         finally:
             for key, value in previous.items():
                 if value is None:

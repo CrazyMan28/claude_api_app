@@ -36,7 +36,10 @@ a = Analysis(
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='Forge Computer Use',
           debug=False, bootloader_ignore_signals=False, strip=False, upx=False,
-          console=False, target_arch='x86_64', codesign_identity='-', entitlements_file=None)
+          # PyInstaller enables hardened runtime for any explicit identity,
+          # including '-'. Its ad-hoc Python modules need this helper-only policy.
+          console=False, target_arch='x86_64', codesign_identity='-',
+          entitlements_file=str(root / 'build/macos/helper.entitlements.plist'))
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='Forge Computer Use')
 app = BUNDLE(
     coll, name='Forge Computer Use.app', bundle_identifier='com.crazyman28.forge.computeruse',

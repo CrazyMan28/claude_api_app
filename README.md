@@ -33,7 +33,7 @@ Mac shortcuts use **Command**. Closing the window keeps agents, jobs, and phone 
 
 You can build the DMG locally without waiting for a GitHub download. Use an **Intel Mac with macOS 13+**; Apple Silicon and Rosetta builds are not supported by this installer.
 
-Open this repository in GitHub, select the `codex/macos-full-support` branch while [PR #18](../../pull/18) is under review, then choose **Code → Download ZIP** and extract it. The repository is private, so a friend needs repository access first. In Terminal, change into the extracted folder and run:
+Open this repository in GitHub, select `main`, then choose **Code → Download ZIP** and extract it. The repository is private, so a friend needs repository access first. In Terminal, change into the extracted folder and run:
 
 ```bash
 bash scripts/macos-install.sh --fix
