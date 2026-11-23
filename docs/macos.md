@@ -82,16 +82,16 @@ settings or the tool result rather than reported as a successful action.
 
 Use a real Intel Mac running macOS 13 or newer, including the 2019 Intel models.
 Apple Silicon and Rosetta build sessions are not supported. Your friend needs access
-to this private repository to obtain the source. Until the changes merge, select
-`codex/macos-full-support` in GitHub and download/extract **Code → Download ZIP**, or:
+to this private repository to obtain the source. Select `main` in GitHub and
+download/extract **Code → Download ZIP**, or:
 
 ```bash
-git clone --branch codex/macos-full-support https://github.com/CrazyMan28/claude_api_app.git
+git clone --branch main https://github.com/CrazyMan28/claude_api_app.git
 cd claude_api_app
 bash scripts/macos-install.sh --fix
 ```
 
-After merging, use `main`. A source ZIP works without Git metadata. The script always
+A source ZIP works without Git metadata. The script always
 uses its own repository directory, so it also works when invoked by an absolute path.
 Double-click **Build Forge for Mac.command** for the same build/install flow; its
 Terminal window waits for Return to keep errors readable.
