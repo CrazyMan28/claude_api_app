@@ -78,6 +78,82 @@ settings or the tool result rather than reported as a successful action.
 
 ## Build and test
 
+### Build and install on a friend's Intel Mac
+
+Use a real Intel Mac running macOS 13 or newer, including the 2019 Intel models.
+Apple Silicon and Rosetta build sessions are not supported. Your friend needs access
+to this private repository to obtain the source. Until the changes merge, select
+`codex/macos-full-support` in GitHub and download/extract **Code → Download ZIP**, or:
+
+```bash
+git clone --branch codex/macos-full-support https://github.com/CrazyMan28/claude_api_app.git
+cd claude_api_app
+bash scripts/macos-install.sh --fix
+```
+
+After merging, use `main`. A source ZIP works without Git metadata. The script always
+uses its own repository directory, so it also works when invoked by an absolute path.
+Double-click **Build Forge for Mac.command** for the same build/install flow; its
+Terminal window waits for Return to keep errors readable.
+
+The installer checks the Intel hardware and macOS version, Node 22+ with npm, Python
+**3.12**, and Xcode Command Line Tools. It selects Python 3.12 privately even if your
+usual `python3` is newer. With `--fix`, it can start Apple's Command Line Tools installer
+and install missing Node/Python packages through an **existing** Homebrew installation.
+Finish Apple's installer and rerun the command if prompted. It does not run a remote
+Homebrew installer or hidden `sudo`, or change global PATH/shell configuration.
+
+For manual prerequisite setup:
+
+```bash
+xcode-select --install
+brew install node@22 python@3.12
+```
+
+If Homebrew is absent, follow [Homebrew's setup instructions](https://brew.sh/) yourself,
+or use the official [Node installer](https://nodejs.org/) and
+[Python 3.12 macOS installer](https://www.python.org/downloads/macos/). For other build
+commands, this optional PATH setting affects only the current Terminal session:
+
+```bash
+export PATH="/usr/local/opt/node@22/bin:/usr/local/opt/python@3.12/libexec/bin:$PATH"
+```
+
+The script runs `npm ci`, typechecking, JavaScript tests, the full Intel app/DMG/ZIP
+build, and the native Python tests. It verifies binary architecture, minimum OS,
+signatures, engine file hashes, and download checksums before installing. The first
+build needs internet access and can take several minutes.
+
+Quit Forge using **Forge → Quit Forge** before installation; the installer refuses to
+replace a running app rather than stopping active jobs. It stages and verifies the new
+app in `~/Applications`, keeps an existing app as `Forge-previous-<id>.app`, and restores
+it if replacement verification fails. Sessions, settings, and Keychain credentials are
+untouched. Remove the previous app manually only after confirming the new one works.
+The app is ad-hoc signed: if macOS blocks it, use **Privacy & Security → Open Anyway**.
+Grant computer-use permissions through the normal macOS prompts described above.
+
+```bash
+bash scripts/macos-install.sh --doctor             # diagnose without changing files
+bash scripts/macos-install.sh --doctor --fix       # repair prerequisites/dependencies only
+bash scripts/macos-install.sh --build-only --fix   # build DMG/ZIP; do not install
+```
+
+The doctor checks repository/lock files, installed direct Node dependencies, the
+existing Python build environment, and any existing helper/app/checksum files. Repair
+reinstalls repository Node dependencies from the lock and removes a corrupt generated
+Python build environment so the next build can recreate it. It reports corrupt or
+ambiguous app outputs for a normal `--fix` rebuild; it does not install an app in doctor
+mode. Normal builds discard only the old generated `dist/mac*/Forge.app` candidates,
+keeping other platform outputs and existing installers. Symlinked generated/output
+or installation paths are rejected before replacement or cleanup.
+
+These repairs cannot override network policies, free disk space, approve Gatekeeper
+or privacy permissions, or fix a damaged macOS installation. The script does not alter
+TCC databases, remove quarantine, erase app data, or automatically kill Forge processes.
+Set `FORGE_BUILD_NO_PAUSE=1` to suppress the Finder launcher's final pause when unattended.
+
+### Develop and run the test suites
+
 Use an Intel Mac with Python 3.12, Node 22, and Xcode Command Line Tools for development:
 
 ```bash

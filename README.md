@@ -29,6 +29,27 @@ The download includes Forge's Mac computer-use engine and its Python runtime; Py
 
 Mac shortcuts use **Command**. Closing the window keeps agents, jobs, and phone connections running; use the Dock to reopen it or **Forge → Quit Forge** to stop everything. Replacement upgrades retain your data and Keychain-encrypted credentials.
 
+#### Build and install on your own Mac
+
+You can build the DMG locally without waiting for a GitHub download. Use an **Intel Mac with macOS 13+**; Apple Silicon and Rosetta builds are not supported by this installer.
+
+Open this repository in GitHub, select the `codex/macos-full-support` branch while [PR #18](../../pull/18) is under review, then choose **Code → Download ZIP** and extract it. The repository is private, so a friend needs repository access first. In Terminal, change into the extracted folder and run:
+
+```bash
+bash scripts/macos-install.sh --fix
+```
+
+The installer checks the build tools, repairs supported setup problems, builds and verifies the bundled engine and DMG/ZIP, and installs Forge into your user Applications folder. It preserves your sessions, settings, and Keychain credentials. Quit any running Forge instance before replacing it.
+
+Use the doctor to diagnose a failed setup or repair it before building:
+
+```bash
+bash scripts/macos-install.sh --doctor
+bash scripts/macos-install.sh --doctor --fix
+```
+
+To produce the DMG/ZIP without installing, use `bash scripts/macos-install.sh --build-only --fix`. A first-time build needs Node, Python 3.12, and Xcode Command Line Tools; the script explains any setup steps it cannot complete automatically. The finished app bundles Python and does not need these build tools to run. Gatekeeper, Accessibility, Screen Recording, and Automation approvals remain normal macOS prompts.
+
 See [Mac setup and development](docs/macos.md) and the [feature parity and acceptance checklist](docs/macos-parity.md). Native permissions, Office behavior, and display accuracy must be checked on the target Mac before declaring the port fully validated. iOS is not included.
 
 ### Linux
@@ -46,7 +67,7 @@ For multi-step tasks, Claude writes a plan with the `todo_write` tool and ticks 
 
 ## Computer use (desktop + Chrome)
 
-Forge bundles Cindro's computer-use engine as a built-in MCP server, so Claude can see your screen, control the mouse and keyboard, and drive Chrome. Turn it on in **Settings → Computer use**. The first start installs the engine (needs `uv` or Python 3.12+). The same page walks you through loading the Chrome extension and pairing it with a one-time code. It runs fully separate from a Cindro install (its own port 8796, token, settings and "Forge Computer Use" extension), so both can be on the same machine. Details: [docs/computer-use.md](docs/computer-use.md).
+Forge bundles Cindro's computer-use engine as a built-in MCP server, so Claude can see your screen, control the mouse and keyboard, and drive Chrome. Turn it on in **Settings → Computer use**. Windows and Linux install the engine on first start using `uv` or Python 3.12+; the Mac download already includes its native engine and Python runtime. The same page walks you through loading the Chrome extension and pairing it with a one-time code. It runs fully separate from a Cindro install (its own port 8796, token, settings and "Forge Computer Use" extension), so both can be on the same machine. Details: [docs/computer-use.md](docs/computer-use.md).
 
 ## Forge for Android
 
