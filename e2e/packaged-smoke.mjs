@@ -21,7 +21,8 @@ win.on('pageerror', (e) => {
   process.exitCode = 1
 })
 await win.waitForSelector('.modal', { timeout: 30000 })
-await win.waitForSelector('text=Anthropic API key')
+await win.waitForSelector('[aria-label="API provider"]')
+if (await win.locator('[aria-label="API provider"] option').count() !== 2) throw new Error('Both API providers must be available')
 const encryption = await win.evaluate(() => window.forge.getSettings().then((s) => s.encryptionAvailable))
 if (!encryption && process.platform !== 'linux') throw new Error('safeStorage encryption is not available in the packaged app')
 await win.keyboard.press('Escape')
