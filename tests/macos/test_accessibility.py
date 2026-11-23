@@ -371,7 +371,10 @@ class NativeFrameworkTests(unittest.TestCase):
     def test_screencapturekit_native_block_metadata_and_configuration(self):
         import ScreenCaptureKit as sc
         from PyObjCTools.TestSupport import TestCase
-        checks = TestCase()
+        class MetadataChecks(TestCase):
+            def runTest(self):
+                pass  # The binding assertions below run inside this test.
+        checks = MetadataChecks()
         checks.assertArgIsBlock(
             sc.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_,
             2, b"v@@")
