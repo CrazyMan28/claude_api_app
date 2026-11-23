@@ -74,3 +74,38 @@ deb:
     - libatspi2.0-0
     - libuuid1
     - libsecret-1-0
+
+# Built on Intel macOS; bundles Python and the native engine so the installer needs
+# no system Python, uv, Homebrew or Apple signing credentials.
+mac:
+  category: public.app-category.developer-tools
+  minimumSystemVersion: '13.0'
+  icon: build/icon.png
+  identity: '-'
+  hardenedRuntime: false
+  notarize: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch: [x64]
+    - target: zip
+      arch: [x64]
+  artifactName: Forge-${version}-mac-${arch}.${ext}
+  extendInfo:
+    NSAppleEventsUsageDescription: Forge controls applications you approve to carry out your tasks.
+    NSScreenCaptureUsageDescription: Forge captures your screen when you enable computer use.
+  extraResources:
+    - from: resources/computer-use-macos
+      to: computer-use-macos
+      filter: ["*.py", "requirements-macos.*", "engine-manifest.json"]
+    # Copy the frozen bundle byte-for-byte (including any Python data files).
+    - from: resources/computer-use-macos/Forge Computer Use.app
+      to: computer-use-macos/Forge Computer Use.app
+      filter: ["**/*"]
+  # PyInstaller signs its nested helper before packaging; preserve those signatures
+  # so the generated integrity manifest remains valid.
+  signIgnore:
+    - 'computer-use-macos/Forge Computer Use\.app($|/)'
+dmg:
+  sign: false
+  artifactName: Forge-${version}-mac-${arch}.${ext}

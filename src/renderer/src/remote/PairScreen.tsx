@@ -59,7 +59,7 @@ export function PairScreen({ deviceName, initialLink, notice, onPaired }: Props)
               Install <strong>Tailscale</strong> on your PC and this phone and sign in to the same account.
             </li>
             <li>
-              On the PC open Forge → <strong>Settings → Phone</strong>, turn it on and press <strong>Pair a phone</strong>.
+              On your computer open Forge → <strong>Settings → Phone</strong>, turn it on and press <strong>Pair a phone</strong>.
             </li>
             <li>Scan the QR code.</li>
           </ol>

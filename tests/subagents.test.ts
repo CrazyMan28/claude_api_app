@@ -60,6 +60,9 @@ function router(main: Step[], subs: Record<string, Step[]>): RoutedStreamer {
 }
 
 function makeAgent(streamer: RoutedStreamer, extra: Partial<ConstructorParameters<typeof Agent>[0]> = {}): Agent {
+  // A previous test's async cleanup must not append to the next test's event log.
+  const agentEvents = events
+  const agentProfilesUsed = profilesUsed
   return new Agent({
     settings,
     sessions,
@@ -68,10 +71,10 @@ function makeAgent(streamer: RoutedStreamer, extra: Partial<ConstructorParameter
     worktreeRoot: tempDir('forge-wt-'),
     platform: 'linux',
     streamer: (pid) => {
-      profilesUsed.push(pid)
+      agentProfilesUsed.push(pid)
       return streamer
     },
-    emit: (_id, ev) => events.push(ev),
+    emit: (_id, ev) => agentEvents.push(ev),
     ...extra
   })
 }
@@ -408,6 +411,8 @@ describe('cancellation, errors and retry', () => {
     agent.stop(s.id)
     gA.open()
     await waitFor(async () => (await store.listForSession(s.id)).find((r) => r.description === 'C')!.status === 'cancelled')
+    // The cached terminal status precedes final persistence and live-run cleanup.
+    await waitFor(() => !agent.isBusy(s.id))
     expect(agent.isBusy(s.id)).toBe(false)
   })
 

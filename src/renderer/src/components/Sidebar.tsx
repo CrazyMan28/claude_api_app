@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { ChevronDown, KeyRound, Loader2, MessageSquare, Monitor, Pencil, Plus, Search, Settings2, Trash2 } from 'lucide-react'
 import type { PublicSettings, SessionSummary } from '@shared/types'
-import { dayGroup, fmtCost, relTime } from '../lib'
+import { dayGroup, fmtCost, relTime, shortcutLabel } from '../lib'
 
 interface Props {
   sessions: SessionSummary[]
@@ -48,7 +48,7 @@ export function Sidebar({ sessions, currentId, runningIds, settings, onSelect, o
     <aside className="sidebar">
       <div className="sidebar-top">
         <div className="new-row">
-          <button className="btn-new" onClick={() => onNew()} title={`New session (Ctrl+N)${defaultName ? ` · ${defaultName}` : ''}`}>
+          <button className="btn-new" onClick={() => onNew()} title={`New session (${shortcutLabel('N', window.forge.platform)})${defaultName ? ` · ${defaultName}` : ''}`}>
             <Plus size={16} /> New session
           </button>
           {profiles.length > 1 && (
@@ -164,7 +164,7 @@ export function Sidebar({ sessions, currentId, runningIds, settings, onSelect, o
             <span className="truncate">{settings?.hasApiKey ? `${defaultName ?? 'API key'} · ${settings.keyHint}` : 'No API key'}</span>
           </div>
         )}
-        <button className="icon-btn" onClick={onSettings} title="Settings (Ctrl+,)">
+        <button className="icon-btn" onClick={onSettings} title={`Settings (${shortcutLabel(',', window.forge.platform)})`}>
           <Settings2 size={16} />
         </button>
       </div>

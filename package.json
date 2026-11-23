@@ -2,7 +2,7 @@
   "name": "claude-api-app",
   "productName": "Forge",
   "version": "1.0.0",
-  "description": "Windows and Linux desktop coding agent powered directly by the Anthropic Messages API",
+  "description": "Windows, Linux and macOS desktop coding agent powered directly by the Anthropic Messages API",
   "main": "./out/main/index.js",
   "author": "CrazyMan28",
   "desktopName": "forge.desktop",
@@ -23,7 +23,10 @@
     "build:mobile": "vite build -c vite.mobile.config.mts",
     "android:sync": "npm run build:mobile && cap sync android",
     "android:apk": "npm run android:sync && cd mobile/android && ./gradlew assembleRelease",
-    "test:e2e:mobile": "electron-vite build && vite build -c vite.mobile.config.mts && node e2e/mobile.e2e.mjs"
+    "test:e2e:mobile": "electron-vite build && vite build -c vite.mobile.config.mts && node e2e/mobile.e2e.mjs",
+    "build:engine:mac": "python3 build/macos/build_engine.py",
+    "dist:mac": "npm run build:engine:mac && electron-vite build && electron-builder --mac --x64 --publish never && python3 build/macos/verify_artifacts.py",
+    "test:mac:engine": "python3 -m unittest discover -s tests/macos -p \"test_*.py\""
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.135.0",

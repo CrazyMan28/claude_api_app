@@ -8,6 +8,7 @@ synced from Cindro, and changes in Cindro do not flow into Forge (or the other w
 |---|---|
 | `computer-use/` | The FastMCP engine (`computer-use-mcp`) |
 | `computer-use-windows/` | The Win32 shim that runs the same engine on Windows |
+| `computer-use-macos/` | Native Quartz/Accessibility/Vision/Apple Events backend and standalone Mac helper, sharing Forge's portable browser tools |
 | `chrome-extension/` | The MV3 Chrome/Edge extension (Forge renames it "Forge Computer Use" when it copies it) |
 | `forge-engine/` | `forge_launch.py`, which starts the engine with Forge's own config and state folders |
 

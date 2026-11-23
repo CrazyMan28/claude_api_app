@@ -1,6 +1,15 @@
 import type { ApiBlock, ApiMessage, MessageUsageRecord, SubagentStatus, SubagentSummary, TodoItem } from '@shared/types'
 import type { TokenUsage } from '@shared/models'
 
+/** Native primary shortcut modifier: Command on macOS, Control elsewhere. */
+export function primaryModifier(event: { ctrlKey: boolean; metaKey: boolean }, platform: string): boolean {
+  return platform === 'darwin' ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+}
+
+export function shortcutLabel(key: string, platform: string): string {
+  return `${platform === 'darwin' ? 'Cmd' : 'Ctrl'}+${key}`
+}
+
 /**
  * Apply a messages_appended event to a local copy of a history. `startIndex` is where the new
  * messages begin in the full history: messages a freshly fetched snapshot already contains are

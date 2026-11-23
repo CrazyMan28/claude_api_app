@@ -1,6 +1,6 @@
 # Forge
 
-A desktop coding agent for Windows 11 and Linux, with an Android companion app, that runs Claude through the **official Anthropic Messages API** with your own API key. It does not use the Claude Code executable or a Claude subscription login.
+A desktop coding agent for Windows 11, Linux, and Intel Macs, with an Android companion app, that runs Claude through the **official Anthropic Messages API** with your own API key. It does not use the Claude Code executable or a Claude subscription login.
 
 ![Forge conversation](docs/conversation.png)
 
@@ -21,6 +21,37 @@ Install the new version over the old one; Forge keeps all your data. Your saved 
 
 Your sessions, history, project folders, usage, settings and paired phones are preserved, and `api-key.bin` is left untouched. Details: [docs/profiles.md](docs/profiles.md).
 
+### macOS (Intel, macOS 13 or later)
+
+Download `Forge-<version>-mac-x64.dmg` from [Releases](../../releases/latest), drag **Forge** into **Applications**, and open it there. The ZIP contains the same app. These builds have no Apple Developer ID or notarization: after the first blocked launch, use **System Settings → Privacy & Security → Open Anyway**.
+
+The download includes Forge's Mac computer-use engine and its Python runtime; Python and Homebrew are not prerequisites. In **Settings → Computer use**, enable the engine, grant **Screen Recording** and **Accessibility**, and request **Automation** access for the apps you want to control. Native Office tools require the corresponding Microsoft Excel, Word, or PowerPoint app. Project commands and local MCP servers still need their own tools (Git, Node, etc.).
+
+Mac shortcuts use **Command**. Closing the window keeps agents, jobs, and phone connections running; use the Dock to reopen it or **Forge → Quit Forge** to stop everything. Replacement upgrades retain your data and Keychain-encrypted credentials.
+
+#### Build and install on your own Mac
+
+You can build the DMG locally without waiting for a GitHub download. Use an **Intel Mac with macOS 13+**; Apple Silicon and Rosetta builds are not supported by this installer.
+
+Open this repository in GitHub, select the `codex/macos-full-support` branch while [PR #18](../../pull/18) is under review, then choose **Code → Download ZIP** and extract it. The repository is private, so a friend needs repository access first. In Terminal, change into the extracted folder and run:
+
+```bash
+bash scripts/macos-install.sh --fix
+```
+
+The installer checks the build tools, repairs supported setup problems, builds and verifies the bundled engine and DMG/ZIP, and installs Forge into your user Applications folder. It preserves your sessions, settings, and Keychain credentials. Quit any running Forge instance before replacing it.
+
+Use the doctor to diagnose a failed setup or repair it before building:
+
+```bash
+bash scripts/macos-install.sh --doctor
+bash scripts/macos-install.sh --doctor --fix
+```
+
+To produce the DMG/ZIP without installing, use `bash scripts/macos-install.sh --build-only --fix`. A first-time build needs Node, Python 3.12, and Xcode Command Line Tools; the script explains any setup steps it cannot complete automatically. The finished app bundles Python and does not need these build tools to run. Gatekeeper, Accessibility, Screen Recording, and Automation approvals remain normal macOS prompts.
+
+See [Mac setup and development](docs/macos.md) and the [feature parity and acceptance checklist](docs/macos-parity.md). Native permissions, Office behavior, and display accuracy must be checked on the target Mac before declaring the port fully validated. iOS is not included.
+
 ### Linux
 
 Same app, same UI and features as on Windows. Download one of these from [Releases](../../releases/latest):
@@ -36,7 +67,7 @@ For multi-step tasks, Claude writes a plan with the `todo_write` tool and ticks 
 
 ## Computer use (desktop + Chrome)
 
-Forge bundles Cindro's computer-use engine as a built-in MCP server, so Claude can see your screen, control the mouse and keyboard, and drive Chrome. Turn it on in **Settings → Computer use**. The first start installs the engine (needs `uv` or Python 3.12+). The same page walks you through loading the Chrome extension and pairing it with a one-time code. It runs fully separate from a Cindro install (its own port 8796, token, settings and "Forge Computer Use" extension), so both can be on the same machine. Details: [docs/computer-use.md](docs/computer-use.md).
+Forge bundles Cindro's computer-use engine as a built-in MCP server, so Claude can see your screen, control the mouse and keyboard, and drive Chrome. Turn it on in **Settings → Computer use**. Windows and Linux install the engine on first start using `uv` or Python 3.12+; the Mac download already includes its native engine and Python runtime. The same page walks you through loading the Chrome extension and pairing it with a one-time code. It runs fully separate from a Cindro install (its own port 8796, token, settings and "Forge Computer Use" extension), so both can be on the same machine. Details: [docs/computer-use.md](docs/computer-use.md).
 
 ## Forge for Android
 
@@ -137,7 +168,7 @@ Add these repository secrets (Settings → Secrets and variables → Actions): `
   - Forge never shows a credit balance, because it cannot read one. Check yours at the Console's Billing page.
 - **Git and diffs.** The Changes panel shows the diffs Claude made this session. The Git panel shows status, a per-file `git diff` and recent commits.
 - **Security.**
-  - API keys, MCP tokens and headers are encrypted through Electron `safeStorage`: Windows DPAPI on Windows, the desktop keyring on Linux. They are never written in plaintext, sent to the renderer or the model, or logged, and they are redacted from command and tool output.
+  - API keys, MCP tokens and headers are encrypted through Electron `safeStorage`: Windows DPAPI on Windows, the desktop keyring on Linux, and Keychain on macOS. They are never written in plaintext, sent to the renderer or the model, or logged, and they are redacted from command and tool output.
   - The renderer runs sandboxed with context isolation, no Node access and a strict Content Security Policy.
   - Requests always go to `https://api.anthropic.com`. `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` from the environment are ignored.
 - **Cost-aware requests.** Prompts are cached, which makes repeated context much cheaper. Tool input is streamed eagerly, so long file writes appear as they're generated. Refusal fallback (`fallbacks: "default"`) is optional and on by default.
@@ -148,10 +179,10 @@ Add these repository secrets (Settings → Secrets and variables → Actions): `
 
 ## Platform notes and limitations
 
-- **Windows and Linux** have the same features.
-  - Commands run in PowerShell on Windows and bash on Linux.
-  - Process trees are stopped with `taskkill /T` on Windows and process groups on Linux.
-  - Keys use DPAPI on Windows and the desktop keyring on Linux. Without a keyring, Forge refuses to store keys rather than store them in plaintext.
+- **Windows, Linux, and macOS** share the coding agent, MCP, plugins, jobs, sessions, and Android remote host. macOS adds native desktop, accessibility, OCR, clipboard, and Office adapters; see the Mac acceptance checklist above.
+  - Commands run in PowerShell on Windows and bash on Linux/macOS.
+  - Process trees are stopped with `taskkill /T` on Windows and process groups on Linux/macOS.
+  - Keys use DPAPI on Windows and the desktop keyring on Linux, and Keychain on macOS. Without OS encryption, Forge refuses to store keys rather than store them in plaintext.
 - **Android** is a remote control. Nothing runs on the phone. Background notifications need Tailscale connectivity to the PC, and battery optimisation can delay them; the app says when.
 - **Plugins:** Forge runs the documented plugin formats listed in [docs/plugins.md](docs/plugins.md). Claude Code-only parts are listed as unsupported for each plugin instead of being silently ignored. These include output styles, status lines, non-command hooks, the `Notification`/`PreCompact`/`SessionEnd` events, and inline `` !`…` `` shell in commands.
 - **Costs** are estimates from published prices. Forge cannot read your Anthropic credit balance.
@@ -167,6 +198,8 @@ npm test             # unit tests (agent loop, subagents, worktrees, jobs, MCP/O
 npm run test:e2e     # drives the real app against a local mock of the Messages API (use xvfb-run on Linux)
 npm run test:gateway # optional: checks a real MCP gateway you configure via FORGE_TEST_GATEWAY_* (see docs/mcp.md)
 npm run dist:win     # build the NSIS installer and portable EXE (on Windows)
+npm run build:engine:mac # freeze the bundled engine on Intel macOS (Python 3.12 for development only)
+npm run dist:mac     # build the Intel DMG/ZIP on macOS
 npm run dist:linux   # build the AppImage and .deb (on Linux)
 npm run test:e2e:mobile  # pairs the phone web app (in Chromium at a phone size) with the real desktop app
 npm run android:apk  # build the Android APK (needs JDK 21 and the Android SDK; ANDROID_HOME set)
@@ -190,7 +223,8 @@ CI (`.github/workflows/release.yml`) does the following on every push:
 - Runs the tests on Linux and on Windows, including the phone-to-PC end-to-end test.
 - Builds both Windows executables, smoke-tests the packaged `Forge.exe` and uploads the executables as artifacts.
 - Builds the Linux AppImage and .deb, smoke-tests the packaged app and uploads them as artifacts.
+- Builds the Intel Mac DMG and ZIP, verifies the bundled native runtime, and smoke-tests the packaged app with real Keychain storage.
 - Builds the Android APK (`Forge-Android-<version>.apk`) and uploads it as an artifact.
-- On `main`, also publishes a GitHub Release `v1.0.<run>` with the installer, the portable EXE, the AppImage, the .deb and the APK.
+- On `main`, also publishes a GitHub Release `v1.0.<run>` with the installer, the portable EXE, the AppImage, the .deb, the Mac DMG/ZIP and the APK.
 
 To trigger a fresh release build, merge a pull request into `main`; the workflow runs on pushes to that branch.

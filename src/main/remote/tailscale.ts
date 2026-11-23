@@ -1,6 +1,8 @@
-import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
+import { homedir, networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { posix } from 'node:path'
+import { withoutProviderSecrets } from '../platform/environment'
 
 /** Tailscale hands out IPv4 addresses from the CGNAT range 100.64.0.0/10. */
 function inCgnat(ip: string): boolean {
@@ -31,8 +33,15 @@ export function findTailscaleAddress(ifaces: NodeJS.Dict<NetworkInterfaceInfo[]>
   return v6?.address ?? null
 }
 
-function tailscaleCli(): string {
-  if (process.platform === 'win32') {
+export function tailscaleCli(platform = process.platform, home = homedir(), exists: (path: string) => boolean = existsSync): string {
+  if (platform === 'darwin') {
+    for (const p of [
+      '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+      posix.join(home, 'Applications/Tailscale.app/Contents/MacOS/Tailscale'),
+      '/opt/homebrew/bin/tailscale', '/usr/local/bin/tailscale'
+    ]) if (exists(p)) return p
+  }
+  if (platform === 'win32') {
     const p = 'C:\\Program Files\\Tailscale\\tailscale.exe'
     if (existsSync(p)) return p
   }
@@ -42,7 +51,7 @@ function tailscaleCli(): string {
 /** MagicDNS name of this machine (e.g. my-pc.tailnet-1234.ts.net), or null when the CLI is unavailable. */
 export function tailscaleDnsName(): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(tailscaleCli(), ['status', '--self', '--peers=false', '--json'], { timeout: 4000, windowsHide: true }, (err, stdout) => {
+    execFile(tailscaleCli(), ['status', '--self', '--peers=false', '--json'], { timeout: 4000, windowsHide: true, env: withoutProviderSecrets(process.env) }, (err, stdout) => {
       if (err) return resolve(null)
       try {
         const name = (JSON.parse(stdout) as { Self?: { DNSName?: string } }).Self?.DNSName

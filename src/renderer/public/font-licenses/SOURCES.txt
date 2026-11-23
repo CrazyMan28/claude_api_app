@@ -1,0 +1,24 @@
+Bundled fonts
+
+Selawik 1.01: Microsoft Segoe-compatible open-source typeface.
+Source: https://github.com/microsoft/Selawik/releases/tag/1.01
+License: Selawik-LICENSE.txt (SIL Open Font License 1.1)
+
+Cascadia Code (regular and italic variable fonts):
+Source: https://github.com/google/fonts/tree/06bfe0d62a98375cb09c942fa18e68bd32cff057/ofl/cascadiacode
+License: CascadiaCode-OFL.txt (SIL Open Font License 1.1)
+
+Files are unmodified upstream fonts. Forge uses CSS family aliases only.
+Bundled fonts keep the same typography across Windows, Linux, Mac and Android
+without requiring or redistributing proprietary operating-system fonts.
+
+SHA-256:
+33559b4beb60523b824e25a416b5de2779a9bc7c7ce32ce128490b42acbf4681  CascadiaCode-Italic.ttf
+82c05d6c53dfa0c9025985c19e371810020b74ed2c61d51d370f2a8ab2506d52  CascadiaCode-OFL.txt
+30f2e14a5c389b346b1fce110c4ddcf0dc5ce8265faf5eca2ab7323f49dba590  CascadiaCode.ttf
+77b7c2506d4efb22e09c8ccf10159f4956eab3ef7c007fef95de136bcf45300c  Selawik-LICENSE.txt
+0f11afe1e85c8fd5d35d33e0142bd140e460a48cf3b42317d0c34e40c2b7118b  selawk.woff2
+e8e9896309b2b003e2eefca4c51f82d2d3fb693a440cb969dd0650f0d5070012  selawkb.woff2
+0ed6f426d9e1bcd65c40c13f1f9a900279d36db104c3927a4cde03f1dd4bf687  selawkl.woff2
+83767c05ef6b99e054a20e85ed538223c3d3147fd3bea8c372ca9c46764d8c5b  selawksb.woff2
+3ddb97e4892003dfd87daf5ec9cb49f1a182289b706c813b3c50dfc18c51c07e  selawksl.woff2

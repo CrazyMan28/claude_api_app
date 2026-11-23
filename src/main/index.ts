@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, session as electronSession, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, session as electronSession, shell } from 'electron'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { z } from 'zod'
@@ -20,6 +20,9 @@ import { RemoteController } from './remote/controller'
 import { answersSchema, remoteMethods, type Handlers } from './remote/methods'
 import { ComputerUseEngine } from './computerUse/engine'
 import { ChromePairing, findLoadedExtension, openExtensionsPage } from './computerUse/chrome'
+import { MAC_PERMISSION_KINDS } from '@shared/types'
+import { permissionSettingsUrl } from './computerUse/permissions'
+import { initializePlatformEnvironment } from './platform/environment'
 
 // Smoke-test hooks (used by CI/e2e only): isolated data dir.
 if (process.env.FORGE_USER_DATA) app.setPath('userData', process.env.FORGE_USER_DATA)
@@ -104,7 +107,7 @@ function makeClient(apiKey: string): Anthropic {
 }
 
 function emit(sessionId: string, ev: AgentEvent): void {
-  mainWindow?.webContents.send('agent:event', sessionId, ev)
+  sendToWindow('agent:event', sessionId, ev)
   remote?.broadcast({ type: 'agent', sessionId, ev })
   if (ev.type === 'question_resolved') remote?.notify({ kind: 'question_resolved', sessionId, refId: ev.question.id, title: 'Forge', body: 'Question answered' })
   if (ev.type === 'approval') onApproval(sessionId, ev.request)
@@ -136,7 +139,7 @@ function onApproval(sessionId: string, req: ApprovalRequest): void {
 
 /** Tell every client (this window and paired phones) to reload the session list. */
 function sessionsChanged(): void {
-  mainWindow?.webContents.send('sessions:changed')
+  sendToWindow('sessions:changed')
   remote?.broadcast({ type: 'sessions' })
 }
 
@@ -175,7 +178,7 @@ async function applyComputerUse(): Promise<void> {
 }
 
 function configChanged(what: 'mcp' | 'plugins' | 'settings'): void {
-  mainWindow?.webContents.send('config:changed', what)
+  sendToWindow('config:changed', what)
   remote?.broadcast({ type: 'config', what })
 }
 
@@ -201,7 +204,53 @@ async function knownProjects(): Promise<string[]> {
 // Automated UI tests only: serve "remote access" on loopback instead of the Tailscale interface.
 const remoteLoopbackForTests = !app.isPackaged && process.env.FORGE_E2E_REMOTE_LOOPBACK === '1'
 
+function sendToWindow(channel: string, ...args: unknown[]): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(channel, ...args)
+}
+
+const pendingMenuActions: ('new-session' | 'settings' | 'toggle-panel')[] = []
+let menuReady = false
+ipcMain.on('app:menuReady', (event) => {
+  if (mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) {
+    menuReady = true
+    for (const action of pendingMenuActions.splice(0)) sendToWindow('app:menu', action)
+  }
+})
+
+function menuAction(action: 'new-session' | 'settings' | 'toggle-panel'): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    pendingMenuActions.push(action)
+    createWindow()
+  } else {
+    mainWindow.show()
+    mainWindow.focus()
+    if (menuReady) sendToWindow('app:menu', action)
+    else pendingMenuActions.push(action)
+  }
+}
+
+function installMacMenu(): void {
+  if (process.platform !== 'darwin') return
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { label: 'Forge', submenu: [
+      { role: 'about' }, { type: 'separator' },
+      { label: 'Settings…', accelerator: 'Command+,', click: () => menuAction('settings') },
+      { type: 'separator' }, { role: 'services' }, { type: 'separator' },
+      { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }
+    ] },
+    { label: 'File', submenu: [{ label: 'New Session', accelerator: 'Command+N', click: () => menuAction('new-session') }, { role: 'close' }] },
+    { role: 'editMenu' },
+    { label: 'View', submenu: [
+      { label: 'Toggle Side Panel', accelerator: 'Command+B', click: () => menuAction('toggle-panel') },
+      { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
+      { type: 'separator' }, { role: 'togglefullscreen' }
+    ] },
+    { role: 'windowMenu' }
+  ]))
+}
+
 function createWindow(): void {
+  menuReady = false
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 920,
@@ -210,7 +259,8 @@ function createWindow(): void {
     show: false,
     backgroundColor: '#07080d',
     title: 'Forge',
-    titleBarStyle: process.platform === 'win32' ? 'hidden' : 'default',
+    titleBarStyle: process.platform === 'win32' || process.platform === 'darwin' ? 'hidden' : 'default',
+    ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 12, y: 13 } } : {}),
     titleBarOverlay: process.platform === 'win32' ? { color: '#07080d', symbolColor: '#c9d1e8', height: 40 } : false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -223,6 +273,16 @@ function createWindow(): void {
     }
   })
   mainWindow.on('ready-to-show', () => mainWindow?.show())
+  const created = mainWindow
+  created.on('close', (event) => {
+    if (process.platform === 'darwin' && !quitting) {
+      // Keep in-flight streamed blocks and approvals in the renderer while the
+      // agent runs in the background; the Dock restores this same window.
+      event.preventDefault()
+      created.hide()
+    }
+  })
+  created.on('closed', () => { if (mainWindow === created) mainWindow = null })
   // No navigation away from the app and no new windows; external links go to the browser.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https:\/\//.test(url)) void shell.openExternal(url)
@@ -467,6 +527,15 @@ function buildHandlers(): Handlers {
     await syncComputerUseServer()
     return cuEngine.status()
   })
+  handle('cu:permissions', none, () => cuEngine.permissions())
+  handle('cu:requestPermission', z.tuple([z.enum(MAC_PERMISSION_KINDS)]), (kind) => cuEngine.permissions(kind))
+  handle('cu:openPermissionSettings', z.tuple([z.enum(MAC_PERMISSION_KINDS)]), async (kind) => {
+    if (process.platform !== 'darwin') return
+    await shell.openExternal(permissionSettingsUrl(kind))
+  })
+  handle('cu:showPermissionHelper', none, () => {
+    if (process.platform === 'darwin') shell.showItemInFolder(cuEngine.macHelperApp)
+  })
   handle('cu:chromeInfo', none, async () => {
     const info = await cuEngine.chromeInfo()
     return { ...info, loadedIn: await findLoadedExtension(info.extensionPath).catch(() => []) }
@@ -561,6 +630,8 @@ function registerIpc(h: Handlers): void {
 }
 
 app.whenReady().then(async () => {
+  await initializePlatformEnvironment()
+  installMacMenu()
   settings = new SettingsStore(dataDir(), cipher())
   sessions = new SessionStore(dataDir())
   ledger = new Ledger(dataDir())
@@ -581,16 +652,16 @@ app.whenReady().then(async () => {
       const l = redactSecrets(line, liveSecrets()).slice(0, 2000)
       cuLog.push(l)
       if (cuLog.length > 500) cuLog.splice(0, cuLog.length - 500)
-      mainWindow?.webContents.send('cu:log', l)
+      sendToWindow('cu:log', l)
     },
     onStatus: (st) => {
-      mainWindow?.webContents.send('cu:status', st)
+      sendToWindow('cu:status', st)
       void syncComputerUseServer().catch(() => undefined)
     }
   })
   cuPairing = new ChromePairing(
     () => cuEngine.readConfig(),
-    () => mainWindow?.webContents.send('cu:paired')
+    () => sendToWindow('cu:paired')
   )
   plugins = new PluginManager(dataDir(), { settings, mcpStore, onChange: () => configChanged('plugins') })
   await plugins.load()
@@ -651,15 +722,32 @@ app.whenReady().then(async () => {
   else if (mcpStore.builtinComputerUse()) void syncComputerUseServer().catch(() => undefined)
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    else if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus() }
   })
 })
 
-app.on('before-quit', () => {
+let quitting = false
+let quitReady = false
+app.on('before-quit', (event) => {
+  if (quitReady) return
+  event.preventDefault()
+  if (quitting) return
+  quitting = true
   agent?.shutdown()
   cuPairing?.stop()
-  cuEngine?.dispose()
-  void mcp?.disposeAll()
-  void remote?.dispose()
+  // Let the native helper release held keys/buttons before forcefully stopping it.
+  // Bound shutdown even when a server or a native automation call is unresponsive.
+  const deadline = setTimeout(() => {
+    cuEngine?.dispose()
+    quitReady = true
+    app.quit()
+  }, 5000)
+  void Promise.allSettled([cuEngine?.stop(), mcp?.disposeAll(), remote?.dispose()]).finally(() => {
+    clearTimeout(deadline)
+    cuEngine?.dispose()
+    quitReady = true
+    app.quit()
+  })
 })
 
 app.on('window-all-closed', () => {

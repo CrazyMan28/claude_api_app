@@ -1,4 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { withoutProviderSecrets } from '../platform/environment'
 
 export interface ExecResult {
   exitCode: number | null
@@ -14,14 +15,9 @@ const CLOSE_GRACE_MS = 2_000
 /** after a kill, how long before the supervisor gives up waiting for the OS and settles anyway */
 const KILL_WATCHDOG_MS = 5_000
 
-/** Environment variables never handed to processes the agent (or a plugin hook) starts. */
-const SECRET_ENV = /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)$/i
-
 /** process.env without Anthropic credentials, plus non-interactive defaults for git and pagers. */
 export function commandEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries(process.env)) if (!SECRET_ENV.test(k)) env[k] = v
-  return { ...env, GIT_PAGER: 'cat', PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', ...extra }
+  return withoutProviderSecrets({ ...process.env, GIT_PAGER: 'cat', PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', ...extra })
 }
 
 /**

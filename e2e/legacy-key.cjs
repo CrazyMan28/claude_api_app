@@ -5,7 +5,8 @@ const { app, safeStorage } = require('electron')
 const { writeFileSync, mkdirSync } = require('node:fs')
 const { join } = require('node:path')
 
-const [dir, key] = process.argv.slice(-2)
+const [dir, key, name] = process.argv.slice(2)
+if (name) app.setName(name)
 // safeStorage keys live in the userData folder ("Local State"), exactly as for Forge itself
 app.setPath('userData', dir)
 app.whenReady().then(() => {

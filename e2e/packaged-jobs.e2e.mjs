@@ -7,6 +7,7 @@
 // encrypted API key, the sessions and the job APIs load (no API request is made with that key).
 // Run it under an OS-level timeout (scripts/run-bounded.ps1): it starts real processes.
 import { _electron as electron } from 'playwright-core'
+import { packagedExecutable, electronTestArgs } from './platform.mjs'
 import http from 'node:http'
 import { mkdtempSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -20,7 +21,7 @@ const arg = (name) => {
   const i = process.argv.indexOf(name)
   return i > 0 ? process.argv[i + 1] : undefined
 }
-const exe = arg('--exe') ?? (isWin ? join(here, '..', 'dist', 'win-unpacked', 'Forge.exe') : join(here, '..', 'dist', 'linux-unpacked', 'forge'))
+const exe = arg('--exe') ?? packagedExecutable()
 const compatDir = arg('--compat')
 const shots = join(here, 'screenshots')
 mkdirSync(shots, { recursive: true })
@@ -113,7 +114,7 @@ function startMock() {
 
 const mock = await startMock()
 const baseEnv = { ...process.env, FORGE_API_BASE_URL: `http://127.0.0.1:${mock.port}` }
-const args = isWin ? [] : ['--no-sandbox', '--password-store=basic']
+const args = electronTestArgs()
 
 const launched = []
 async function launch(userData, extraEnv = {}) {
@@ -154,8 +155,9 @@ try {
   const userData = mkdtempSync(join(tmpdir(), 'forge-pkg-jobs-'))
   const project = mkdtempSync(join(tmpdir(), 'forge-pkg-proj-'))
   writeFileSync(join(project, 'README.md'), '# test project\n')
-  const { app, win } = await launch(userData)
+  let { app, win } = await launch(userData)
   await win.waitForLoadState('domcontentloaded')
+  if (process.platform === 'darwin') assert.equal(await win.evaluate(() => window.forge.getSettings().then((s) => s.encryptionAvailable)), true, 'packaged Mac uses real Keychain encryption')
   await win.evaluate((k) => window.forge.setApiKey(k), KEY)
   await win.evaluate(() => window.forge.updateSettings({ approvalMode: 'auto' }))
   const sid = await win.evaluate((dir) => window.forge.createSession({ projectDir: dir }).then((s) => s.id), project)
@@ -181,6 +183,20 @@ try {
   assert.ok(isAlive(hang.pid), 'the process keeps running in the background')
   await until(async () => (await win.evaluate((j) => window.forge.jobOutput(j), hangId)).text.includes('hang-started'), 15_000, 'live output')
   step('job is still running in the background, live output is readable')
+
+  if (process.platform === 'darwin') {
+    const oldWindow = win
+    const eventsBefore = await win.evaluate(() => window.__ev)
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), false, 'the close button hides the Mac window')
+    assert.ok(isAlive(hang.pid), 'closing the window keeps the background command running')
+    await app.evaluate(({ app }) => app.emit('activate'))
+    await until(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), 5000, 'Dock activation to show Forge')
+    assert.equal(win, oldWindow, 'Dock reopening retains the renderer and active subscriptions')
+    assert.deepEqual(await win.evaluate(() => window.__ev), eventsBefore, 'reopening preserves in-flight renderer state')
+    assert.equal((await win.evaluate((id) => window.forge.listJobs(id), sid)).find((j) => j.id === hangId).status, 'running')
+    step('Mac close/reopen preserves the live renderer and running job')
+  }
 
   // the UI shows it in the Jobs tab
   await win.click('[data-testid="jobs-tab"]').catch(() => undefined)
@@ -219,6 +235,7 @@ try {
   const again = await launch(userData)
   await again.win.waitForLoadState('domcontentloaded')
   const after = await again.win.evaluate((id) => window.forge.listJobs(id), sid)
+  assert.equal(await again.win.evaluate(() => window.forge.getSettings().then((s) => s.hasApiKey)), true, 'encrypted profile remains readable after restart')
   assert.ok(after.length >= 3 && after.every((j) => j.status !== 'running'), 'no job claims to be running after a restart')
   step(`after restart: ${after.length} jobs, none falsely "running" (${[...new Set(after.map((j) => j.status))].join(', ')})`)
   await again.app.close()

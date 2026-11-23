@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import electronPath from 'electron'
 import { startMockApi } from './mock-api.mjs'
+import { verifyMacBrowserShortcuts } from './browser-shortcuts.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
@@ -23,14 +24,14 @@ const mock = await startMockApi()
 async function launch(dataDir = userData) {
   const app = await electron.launch({
     executablePath: electronPath,
-    args: [join(root, 'out/main/index.js'), '--password-store=basic', '--no-sandbox'],
+    args: [join(root, 'out/main/index.js'), ...(process.platform === 'linux' ? ['--password-store=basic', '--no-sandbox'] : [])],
     env: {
       ...process.env,
       FORGE_USER_DATA: dataDir,
       FORGE_API_BASE_URL: `http://127.0.0.1:${mock.port}`,
       FORGE_E2E_PROJECT_DIR: project,
-      // Linux CI has no keyring; on Windows the real DPAPI-backed safeStorage is exercised.
-      ...(process.platform === 'win32' ? {} : { FORGE_E2E_TEST_KEYSTORE: '1' })
+      // Linux CI has no keyring; Windows DPAPI and macOS Keychain are exercised for real.
+      ...(process.platform === 'linux' ? { FORGE_E2E_TEST_KEYSTORE: '1' } : {})
     }
   })
   const win = await app.firstWindow()
@@ -49,12 +50,34 @@ const step = (s) => console.log(`✓ ${s}`)
 async function ensureSidePanel() {
   if (await win.locator('.side-panel').count()) return
   console.log('  (side panel was closed at startup; opening it)')
-  await win.click('button[title="Toggle side panel (Ctrl+B)"]')
+  await win.click('button[title^="Toggle side panel ("]')
   await win.waitForSelector('.side-panel')
 }
 
 let { app, win } = await launch()
+const forgeAppName = await app.evaluate(({ app }) => app.getName())
 await win.waitForSelector('.modal', { timeout: 15000 })
+const fontFaces = await win.evaluate(async () => {
+  const descriptions = [300, 350, 400, 500, 600, 650, 700, 800].map((weight) => `${weight} 14px "Forge Sans"`)
+  descriptions.push('400 14px "Forge Mono"', 'italic 400 14px "Forge Mono"')
+  return Promise.all(descriptions.map(async (description) => {
+    const faces = await document.fonts.load(description, 'Forge ABC xyz 0123')
+    return { description, loaded: faces.length > 0 && faces.every((face) => face.status === 'loaded') }
+  }))
+})
+assert.ok(fontFaces.every((font) => font.loaded), `bundled fonts failed to load: ${JSON.stringify(fontFaces)}`)
+for (const license of ['Selawik-LICENSE.txt', 'CascadiaCode-OFL.txt']) {
+  assert.ok(existsSync(join(root, 'out/renderer/font-licenses', license)), `missing bundled font license: ${license}`)
+}
+if (process.platform === 'darwin') {
+  const header = await win.locator('.titlebar.mac').evaluate((element) => ({
+    height: element.getBoundingClientRect().height,
+    brandLeft: element.querySelector('.brand').getBoundingClientRect().left
+  }))
+  assert.equal(header.height, 40, 'Mac uses the same 40px application header')
+  assert.ok(header.brandLeft >= 88, 'brand clears the native traffic lights')
+}
+step('bundled fonts load without OS font dependencies; redistribution licenses are packaged')
 step('settings opens automatically when no API key is saved')
 await win.screenshot({ path: join(shots, '01-settings-first-run.png') })
 
@@ -291,7 +314,7 @@ await win.waitForSelector('text=Nested delegation finished.')
 step('nested subagents: breadcrumbs navigate between levels; per-agent usage by model and nested rollup')
 
 // ---- a second API profile; switch the idle session to it and see usage attributed per profile
-await win.click('button[title="Settings (Ctrl+,)"]')
+await win.click('button[title^="Settings ("]')
 await win.click('.settings-tab[data-tab="profiles"]')
 await win.click('button:has-text("Add profile")')
 await win.fill('.profile-name-input', 'Work')
@@ -312,7 +335,7 @@ await win.screenshot({ path: join(shots, '12e-usage-by-profile.png') })
 step('second API profile added; idle session switched to it; usage split by profile')
 
 // ---- settings sections
-await win.click('button[title="Settings (Ctrl+,)"]')
+await win.click('button[title^="Settings ("]')
 await win.click('.settings-tab[data-tab="profiles"]')
 await win.waitForSelector('[data-testid="profile-card"]:has-text("Personal")')
 await win.click('.settings-tab[data-tab="subagents"]')
@@ -331,7 +354,7 @@ await win.keyboard.press('Escape')
 step('settings: API profiles, subagents, MCP (K2 preset) and plugins sections render')
 
 // ---- the settings dialog keeps one size on every tab
-await win.click('button[title="Settings (Ctrl+,)"]')
+await win.click('button[title^="Settings ("]')
 let modalBox = null
 for (const t of ['general', 'profiles', 'subagents', 'commands', 'mcp', 'computer', 'plugins', 'phone']) {
   await win.click(`.settings-tab[data-tab="${t}"]`)
@@ -376,14 +399,43 @@ await win.waitForTimeout(400)
 assert.ok(Math.abs((await panelW()) - after) <= 4, 'panel width remembered after a restart')
 step('side panel: drag to resize, width persists across restarts')
 
+if (process.platform === 'darwin') {
+  await verifyMacBrowserShortcuts(win, join(root, '.tmp/macos-engine/venv/bin/python'))
+  step('real Chromium executes Mac browser editing, clipboard and navigation shortcuts')
+  const invokeMenu = async (label) => app.evaluate(({ Menu }, wanted) => {
+    const item = Menu.getApplicationMenu()?.items.flatMap((menu) => menu.submenu?.items ?? []).find((entry) => entry.label === wanted)
+    if (!item) throw new Error(`Missing native menu action: ${wanted}`)
+    item.click(item)
+  }, label)
+  const sessionsBefore = await win.evaluate(async () => (await window.forge.listSessions()).length)
+  await invokeMenu('New Session')
+  await win.waitForFunction(async (count) => (await window.forge.listSessions()).length === count, sessionsBefore + 1)
+  await win.keyboard.press('Meta+n')
+  await win.waitForFunction(async (count) => (await window.forge.listSessions()).length === count, sessionsBefore + 2)
+  await win.waitForTimeout(300)
+  assert.equal(await win.evaluate(async () => (await window.forge.listSessions()).length), sessionsBefore + 2, 'menu and Command-N each create exactly one session')
+  await invokeMenu('Settings…')
+  await win.waitForSelector('.modal')
+  await win.keyboard.press('Escape')
+  await win.waitForSelector('.modal-backdrop', { state: 'detached' })
+  const wasVisible = await win.locator('.side-panel').count() > 0
+  await invokeMenu('Toggle Side Panel')
+  await win.waitForFunction((visible) => Boolean(document.querySelector('.side-panel')) === visible, !wasVisible)
+  await win.waitForTimeout(300)
+  assert.equal(await win.locator('.side-panel').count() > 0, !wasVisible, 'native menu toggles the panel exactly once')
+  await invokeMenu('Toggle Side Panel')
+  await win.waitForFunction((visible) => Boolean(document.querySelector('.side-panel')) === visible, wasVisible)
+  step('native Mac menu actions and Command-N preserve the shared UI behavior without duplicate actions')
+}
+
 await app.close()
 
 // ---- upgrading an older Forge: single legacy key, old settings, sessions and usage
 const legacyData = mkdtempSync(join(tmpdir(), 'forge-e2e-legacy-'))
 const legacyKey = 'sk-ant-api03-e2e-test-key-0000000000'
-if (process.platform === 'win32') {
-  // real DPAPI, written by Electron's safeStorage like Forge 1.0.x did
-  const r = spawnSync(electronPath, [join(here, 'legacy-key.cjs'), legacyData, legacyKey], { stdio: 'inherit' })
+if (process.platform !== 'linux') {
+  // Real DPAPI/Keychain, written by Electron safeStorage like Forge 1.0.x did
+  const r = spawnSync(electronPath, [join(here, 'legacy-key.cjs'), legacyData, legacyKey, forgeAppName], { stdio: 'inherit' })
   assert.equal(r.status, 0, 'legacy key helper failed')
 } else {
   writeFileSync(join(legacyData, 'api-key.bin'), `forge-test:${Buffer.from(legacyKey).toString('base64')}`)
@@ -411,7 +463,7 @@ step('upgrade: legacy key imported without re-entry, named via the one-time prom
 await win.fill('.composer textarea', 'Delegate a review after the upgrade')
 await win.keyboard.press('Enter')
 await win.waitForSelector('text=The subagent says hello.py looks correct.', { timeout: 20000 })
-await win.click('button[title="Settings (Ctrl+,)"]')
+await win.click('button[title^="Settings ("]')
 await win.click('.settings-tab[data-tab="subagents"]')
 assert.equal(await win.inputValue('[data-testid="subagent-settings"] select >> nth=0'), 'claude-haiku-5-5', 'old subagent model carried over')
 await win.keyboard.press('Escape')

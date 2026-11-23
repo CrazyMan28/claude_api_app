@@ -16,7 +16,7 @@ import { Welcome } from './components/Welcome'
 import { ProjectPicker } from './components/ProjectPicker'
 import { SubagentBanner } from './components/SubagentBanner'
 import { MigrationPrompt } from './components/MigrationPrompt'
-import { addUsageRecord, basename, cleanErr, fmtCost, isActive, mergeAppended } from './lib'
+import { addUsageRecord, basename, cleanErr, fmtCost, isActive, mergeAppended, primaryModifier, shortcutLabel } from './lib'
 
 interface Notice {
   id: number
@@ -25,6 +25,7 @@ interface Notice {
 }
 
 const MAIN = 'main'
+const LAST_SESSION_KEY = 'forge.desktop.last-session'
 
 export function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null)
@@ -111,6 +112,7 @@ export function App() {
   const openSession = useCallback(
     async (id: string) => {
       const s = await window.forge.getSession(id)
+      currentIdRef.current = s?.id ?? null
       setCurrent(s)
       liveRef.current = {}
       setLives({})
@@ -180,11 +182,22 @@ export function App() {
       setSettings(st)
       const list = await window.forge.listSessions()
       setSessions(list)
-      if (list[0]) await openSession(list[0].id)
+      let saved: string | null = null
+      if (!mobile) {
+        try { saved = localStorage.getItem(LAST_SESSION_KEY) } catch { /* storage may be unavailable */ }
+      }
+      const selected = list.find((s) => s.id === saved) ?? list[0]
+      if (selected) await openSession(selected.id)
       await syncRunState()
       if (!st.hasApiKey && !mobile) setShowSettings(true)
     })()
   }, [openSession, syncRunState, mobile])
+
+  useEffect(() => {
+    if (current?.id && !mobile) {
+      try { localStorage.setItem(LAST_SESSION_KEY, current.id) } catch { /* session data remains in the main process */ }
+    }
+  }, [current?.id, mobile])
 
   // the session list changed on another device
   useEffect(() => {
@@ -411,21 +424,30 @@ export function App() {
   // keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.ctrlKey && e.key.toLowerCase() === 'n') {
+      if (!primaryModifier(e, window.forge.platform) || e.altKey || e.shiftKey || e.repeat) return
+      if (e.key.toLowerCase() === 'n') {
         e.preventDefault()
         void newSession()
       }
-      if (e.ctrlKey && e.key === ',') {
+      if (e.key === ',') {
         e.preventDefault()
         setShowSettings(true)
       }
-      if (e.ctrlKey && e.key.toLowerCase() === 'b') {
+      if (e.key.toLowerCase() === 'b') {
         e.preventDefault()
         setShowPanel((p) => !p)
       }
     }
+    const offMenu = window.forge.onMenuAction?.((action) => {
+      if (action === 'new-session') void newSession()
+      else if (action === 'settings') setShowSettings(true)
+      else if (action === 'toggle-panel') setShowPanel((p) => !p)
+    })
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    return () => {
+      offMenu?.()
+      window.removeEventListener('keydown', onKey)
+    }
   })
 
   const newSession = async (profileId?: string): Promise<void> => {
@@ -502,11 +524,12 @@ export function App() {
     ? 'You are viewing a subagent. Return to the main agent to send messages.'
     : !settings?.hasApiKey
       ? mobile
-        ? 'Add your Anthropic API key in Forge on your PC to start'
+        ? 'Add your Anthropic API key in Forge on your computer to start'
         : 'Add your Anthropic API key in Settings to start'
       : null
   const modelInfo = current ? findModel(current.model) : undefined
   const isWin = window.forge.platform === 'win32'
+  const isMac = window.forge.platform === 'darwin' && !mobile
   const agentsById = useMemo(() => Object.fromEntries(subagents.map((a) => [a.id, a])), [subagents])
   const jobsById = useMemo(() => Object.fromEntries(jobs.map((j) => [j.id, j])), [jobs])
   const openJobs = useCallback(() => {
@@ -536,7 +559,7 @@ export function App() {
       <div className="aurora" />
       <div className="grid-overlay" />
       <div className={`app ${mobile ? 'mobile' : ''} ${drawer ? 'drawer-open' : ''}`}>
-        <header className={`titlebar ${isWin ? 'win' : ''}`}>
+        <header className={`titlebar ${isWin ? 'win' : isMac ? 'mac' : ''}`}>
           {mobile && (
             <button className="icon-btn" onClick={() => setDrawer(!drawer)} title="Sessions" aria-label="Sessions">
               {drawer ? <X size={18} /> : <Menu size={18} />}
@@ -555,7 +578,7 @@ export function App() {
           <span className="muted no-drag approval-mode" title="Approval mode (change in Settings)">
             <ShieldCheck size={13} style={{ verticalAlign: -2 }} /> {settings?.approvalMode === 'auto' ? 'auto-approve' : settings?.approvalMode === 'auto-edits' ? 'auto edits' : settings?.approvalMode === 'read-only' ? 'read-only' : 'ask first'}
           </span>
-          <button className={`icon-btn ${showPanel ? 'active' : ''}`} onClick={() => setShowPanel(!showPanel)} title="Toggle side panel (Ctrl+B)">
+          <button className={`icon-btn ${showPanel ? 'active' : ''}`} onClick={() => setShowPanel(!showPanel)} title={`Toggle side panel (${shortcutLabel('B', window.forge.platform)})`}>
             {showPanel ? <PanelRightClose size={16} /> : <PanelRight size={16} />}
           </button>
         </header>

@@ -4,7 +4,7 @@ import { ArrowUpRight, Bot, Check, ShieldAlert, ShieldCheck, X } from 'lucide-re
 import type { ApprovalDecision, ApprovalRequest } from '@shared/types'
 import { DiffView } from './DiffView'
 import { parseMcpName, toolDisplay } from './toolInfo'
-import { str } from '../lib'
+import { primaryModifier, str } from '../lib'
 
 function action(r: ApprovalRequest): string {
   if (r.tool === 'run_command') return 'run a command'
@@ -24,9 +24,13 @@ export function ApprovalCard({ request, onDecide, onOpenAgent, queued = 0 }: { r
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const target = e.target as HTMLElement | null
-      if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return
-      if (e.key === 'y' || (e.key === 'Enter' && e.ctrlKey)) onDecide('approve')
-      if (e.key === 'n') onDecide('deny')
+      if (target?.closest('textarea, input, [contenteditable="true"]') || e.repeat) return
+      const plain = !e.ctrlKey && !e.metaKey && !e.altKey
+      if ((plain && e.key.toLowerCase() === 'y') || (e.key === 'Enter' && primaryModifier(e, window.forge.platform) && !e.altKey)) {
+        e.preventDefault()
+        onDecide('approve')
+      }
+      if (plain && e.key.toLowerCase() === 'n') onDecide('deny')
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
