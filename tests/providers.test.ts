@@ -53,12 +53,14 @@ describe('OpenAI provider adapter', () => {
     const sess = await store.create({ model: p.model, effort: 'medium', projectDir: null }); sess.messages = [first, answer]; await store.save(sess)
     const restored = (await new SessionStore(dir).get(sess.id))!
     expect(responseInput(params(restored.messages), 'a')).toEqual([{ role: 'user', content: 'Hello' }, ...nativeItems])
-    expect(JSON.stringify(responseInput(params(restored.messages), 'b'))).not.toContain('opaque')
-    expect(JSON.stringify(responseInput(params(restored.messages), 'a', 'replaced-key'))).not.toContain('opaque')
+    expect(JSON.stringify(responseInput(params(restored.messages), 'b'))).not.toMatch(/opaque|"phase"/)
+    expect(JSON.stringify(responseInput(params(restored.messages), 'a', 'replaced-key'))).not.toMatch(/opaque|"phase"/)
+    expect(JSON.stringify(responseInput({ ...params(restored.messages), model: 'gpt-6.2-astra' }, 'a'))).not.toMatch(/opaque|"phase"/)
+    expect(JSON.stringify(responseInput({ ...params(restored.messages), tools: [] }, 'a'))).not.toMatch(/opaque|"phase"/)
     const switched = [...restored.messages, { role: 'assistant', provider: 'anthropic', content: 'Claude replied' } as ApiMessage]
-    expect(JSON.stringify(responseInput(params(switched), 'a'))).not.toContain('opaque')
+    expect(JSON.stringify(responseInput(params(switched), 'a'))).not.toMatch(/opaque|"phase"/)
     restored.messages[0]!.content = 'Changed'
-    expect(JSON.stringify(responseInput(params(restored.messages), 'a'))).not.toContain('opaque')
+    expect(JSON.stringify(responseInput(params(restored.messages), 'a'))).not.toMatch(/opaque|"phase"/)
   })
   it('streams text and tool arguments, restores MCP names, and records all native output', async () => {
     const name = 'mcp/server.tool'

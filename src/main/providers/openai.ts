@@ -36,8 +36,9 @@ export function responseInput(params: Params, profileId: string | null, credenti
       input.push(...n.items)
       return
     }
+    // Phase is native continuation metadata too; invalidated turns replay only portable content.
     for (const b of portableBlocks(m)) {
-      if (b.type === 'text') input.push({ role: m.role, content: String(b.text ?? ''), ...(m.role === 'assistant' && b.phase ? { phase: b.phase } : {}) })
+      if (b.type === 'text') input.push({ role: m.role, content: String(b.text ?? '') })
       if (b.type === 'image') input.push({ role: 'user', content: resultContent([b]) })
       if (b.type === 'tool_use') input.push({ type: 'function_call', call_id: String(b.id), name: functionName(String(b.name)), arguments: JSON.stringify(b.input ?? {}) })
       if (b.type === 'tool_result') input.push({ type: 'function_call_output', call_id: String(b.tool_use_id), output: resultContent(b.content) })
