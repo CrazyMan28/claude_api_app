@@ -152,6 +152,7 @@ class MockedLauncherTests(unittest.TestCase):
         self.log = self.state / 'calls'
         for name in ('scripts/macos-install.sh', 'build/macos/local_install.py',
                      'build/macos/build_engine.py', 'build/macos/verify_artifacts.py',
+                     'build/macos/sign_engine.py', 'build/macos/helper.entitlements.plist',
                      'resources/computer-use-macos/requirements-macos.txt',
                      'resources/computer-use-macos/requirements-macos.lock'):
             dst = self.root / name

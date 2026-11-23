@@ -17,8 +17,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 MAC = ROOT / "resources" / "computer-use-macos"
@@ -112,6 +113,33 @@ class PermissionTests(unittest.TestCase):
         with patch.object(mac_permissions, "_screen", return_value=False):
             with self.assertRaisesRegex(PermissionError, "Settings.*Screen Recording"):
                 mac_permissions.require_screen()
+
+
+class NativeCallbackProbeTests(unittest.TestCase):
+    def fixture(self, executes):
+        pool = Mock()
+        operation = Mock()
+        native = SimpleNamespace(NSAutoreleasePool=Mock(), NSBlockOperation=Mock())
+        native.NSAutoreleasePool.alloc.return_value.init.return_value = pool
+        def make_operation(callback):
+            if executes:
+                operation.start.side_effect = callback
+            return operation
+        native.NSBlockOperation.blockOperationWithBlock_.side_effect = make_operation
+        return native, pool
+
+    def test_native_probe_requires_the_callback_to_execute(self):
+        native, pool = self.fixture(True)
+        with patch.dict(sys.modules, {"Foundation": native}):
+            self.assertTrue(server_macos._native_callback_probe())
+        pool.drain.assert_called_once()
+
+    def test_native_probe_failure_is_not_reported_as_success(self):
+        native, pool = self.fixture(False)
+        with patch.dict(sys.modules, {"Foundation": native}):
+            with self.assertRaisesRegex(RuntimeError, "native Objective-C callback"):
+                server_macos._native_callback_probe()
+        pool.drain.assert_called_once()
 
 
 class ParentTests(unittest.TestCase):

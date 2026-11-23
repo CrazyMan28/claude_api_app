@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -63,6 +64,9 @@ def verify_bundle(bundle: Path) -> None:
     if not checked:
         raise RuntimeError(f'{bundle}: no native executables found')
     subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)], check=True)
+    helper = bundle if info.get('CFBundleIdentifier') == 'com.crazyman28.forge.computeruse' else bundle / 'Contents/Resources/computer-use-macos/Forge Computer Use.app'
+    if helper.is_dir():
+        subprocess.run([sys.executable, str(ROOT / 'build/macos/sign_engine.py'), str(helper), '--verify'], check=True)
     print(f'Verified Intel architecture, deployment target and signatures: {checked} Mach-O files in {bundle.name}')
 
 
@@ -79,6 +83,50 @@ def verify_manifest(bundle: Path) -> None:
         if actual != expected:
             raise RuntimeError(f'Bundled engine integrity mismatch: {name}')
     print(f'Verified bundled engine manifest ({len(manifest["files"])} files)')
+
+
+def probe_installed_helper(bundle: Path) -> None:
+    """Exercise dyld, Python and a native callback in the relocated frozen process."""
+    helper = bundle / 'Contents/Resources/computer-use-macos/Forge Computer Use.app/Contents/MacOS/Forge Computer Use'
+    env = {key: value for key, value in os.environ.items()
+           if key not in {'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV'} and not key.startswith('DYLD_')}
+    env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
+    result = subprocess.run([str(helper), '--self-test'], env=env, capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        raise RuntimeError(f'Relocated helper could not load its private Python/runtime ({result.returncode}): {result.stderr}')
+    report = json.loads(result.stdout)
+    if report.get('ok') is not True or report.get('platform') != 'darwin' or report.get('tool_count', 0) < 96 or report.get('native_callback') is not True:
+        raise RuntimeError(f'Relocated helper self-test failed: {report}')
+    print(f'Relocated archive helper executed successfully: {report["tool_count"]} tools and native callback')
+
+
+def verify_distribution(artifact: Path) -> None:
+    # Test the actual distribution, copied into a fresh Applications-like path,
+    # rather than relying on the pre-archive app left in the build workspace.
+    # No quarantine/TCC/Gatekeeper settings are changed by this check.
+    with tempfile.TemporaryDirectory(prefix='Forge installed archive ') as directory:
+        temporary = Path(directory)
+        applications = temporary / 'Applications'
+        applications.mkdir()
+        app = applications / 'Forge.app'
+        if artifact.suffix == '.dmg':
+            mount = temporary / 'Mounted disk'
+            mount.mkdir()
+            subprocess.run(['/usr/bin/hdiutil', 'attach', '-readonly', '-nobrowse', '-mountpoint', str(mount), str(artifact)],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                subprocess.run(['/usr/bin/ditto', str(mount / 'Forge.app'), str(app)], check=True)
+            finally:
+                subprocess.run(['/usr/bin/hdiutil', 'detach', str(mount)], check=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        elif artifact.suffix == '.zip':
+            subprocess.run(['/usr/bin/ditto', '-x', '-k', str(artifact), str(applications)], check=True)
+        else:
+            raise ValueError(f'Unsupported Mac distribution: {artifact}')
+        verify_bundle(app)
+        verify_manifest(app)
+        probe_installed_helper(app)
+        print(f'Verified installed distribution: {artifact.name}')
 
 
 def main() -> None:
@@ -101,6 +149,7 @@ def main() -> None:
         raise SystemExit('Both Intel DMG and ZIP release artifacts are required.')
     lines = []
     for path in artifacts:
+        verify_distribution(path)
         with path.open('rb') as handle:
             lines.append(f'{hashlib.file_digest(handle, "sha256").hexdigest()}  {path.name}\n')
     (ROOT / 'dist' / 'Forge-mac-x64-SHA256SUMS.txt').write_text(''.join(lines))

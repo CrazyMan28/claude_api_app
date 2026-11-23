@@ -53,6 +53,7 @@ def sha256(path: Path) -> str:
 def check_sources(root: Path) -> None:
     required = ('package.json', 'package-lock.json', 'electron-builder.yml',
                 'build/macos/build_engine.py', 'build/macos/verify_artifacts.py',
+                'build/macos/sign_engine.py', 'build/macos/helper.entitlements.plist',
                 'resources/computer-use-macos/server_macos.py',
                 'resources/computer-use-macos/requirements-macos.txt',
                 'resources/computer-use-macos/requirements-macos.lock',

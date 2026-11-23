@@ -76,6 +76,14 @@ if macOS shows one, add the current app/helper, and retry. A missing Office appl
 denied permission, occupied engine port, or disconnected extension is reported in
 settings or the tool result rather than reported as a successful action.
 
+Use **Settings → Computer use → Copy log** to copy the complete engine log to the
+clipboard when reporting a startup failure. An error containing **different Team IDs**
+or **Failed to load Python shared library** indicates a broken bundled-runtime build.
+Install a build containing the helper-signing fix, or rebuild from updated source;
+installing system Python or granting desktop permissions cannot repair that bundle.
+The doctor now checks the helper's library-loading entitlement and signatures, and
+release verification starts the actual helper after extracting both the DMG and ZIP.
+
 ## Build and test
 
 ### Build and install on a friend's Intel Mac
