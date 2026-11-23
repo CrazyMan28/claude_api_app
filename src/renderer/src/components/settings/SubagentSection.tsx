@@ -1,3 +1,7 @@
+import { useEffect, useState } from 'react'
+import { sameProviderSettings } from '@shared/delegation'
+import { modelProvider, modelEfforts, type Provider } from '@shared/models'
+import { CrossProviderSection } from './CrossProviderSection'
 import { Bot } from 'lucide-react'
 import type { PublicSettings, SubagentSettings } from '@shared/types'
 import { EFFORTS, MODELS, findModel, type Effort } from '@shared/models'
@@ -14,11 +18,25 @@ const num = (v: string, min: number): number => {
 }
 
 /** Settings → Subagents: which models/efforts the main agent may delegate to, and the limits. */
-export function SubagentSection({ settings, availableModels, update }: Props) {
-  const s = settings.subagents
+export function SubagentSection({ settings, availableModels, update: updateAll }: Props) {
+  const [provider, setProvider] = useState<Provider>('anthropic')
+  const s = { ...settings.subagents, ...sameProviderSettings(settings.subagents, provider) }
+  const update = (patch: Partial<SubagentSettings>): Promise<void> => {
+    if (provider === 'openai' && ('allowedModels' in patch || 'defaultModel' in patch || 'defaultEffort' in patch)) return updateAll({ openai: { ...sameProviderSettings(settings.subagents, provider), ...patch } })
+    return updateAll(patch)
+  }
+  const profile = settings.profiles.find(p => p.id === settings.defaultProfileId && (p.provider ?? 'anthropic') === provider) ?? settings.profiles.find(p => (p.provider ?? 'anthropic') === provider)
+  const [providerAvailable, setProviderAvailable] = useState<string[] | null>(null)
+  useEffect(() => {
+    let active = true
+    setProviderAvailable(null)
+    if (profile) void window.forge.profileModels(profile.id).then(ids => { if (active) setProviderAvailable(ids) }).catch(() => {})
+    return () => { active = false }
+  }, [profile?.id])
+  availableModels = providerAvailable
   const known = new Set(MODELS.map((m) => m.id))
-  const extra = (availableModels ?? []).filter((id) => !known.has(id) && id.startsWith('claude-'))
-  const all = [...MODELS.map((m) => m.id), ...extra, ...s.allowedModels.filter((m) => !known.has(m) && !extra.includes(m))]
+  const extra = (availableModels ?? []).filter((id) => !known.has(id) && modelProvider(id) === provider && /^(claude-|gpt-(5|6))/.test(id))
+  const all = [...MODELS.filter(m => modelProvider(m.id) === provider).map((m) => m.id), ...extra, ...s.allowedModels.filter((m) => !known.has(m) && !extra.includes(m))]
   const toggleModel = (id: string): void => {
     const next = s.allowedModels.includes(id) ? s.allowedModels.filter((m) => m !== id) : [...s.allowedModels, id]
     void update({ allowedModels: next })
@@ -33,8 +51,9 @@ export function SubagentSection({ settings, availableModels, update }: Props) {
         <Bot size={13} /> Subagents
       </h3>
       <div className="muted" style={{ fontSize: 12.5 }}>
-        Claude chooses a model for each delegation, but only from this list (enforced by Forge, not just the prompt). Subagents get the same tools and approval rules as the main agent, use the session's API profile, and count toward every spending limit.
+        The agent chooses a model for each delegation, but only from this list (enforced by Forge, not just the prompt). Subagents get the same tools and approval rules as the main agent, use the session's API profile, and count toward every spending limit.
       </div>
+      <div className="field"><label>Same-provider subagents</label><select className="input" aria-label="Subagent provider" value={provider} onChange={e => setProvider(e.target.value as Provider)}><option value="anthropic">Claude</option><option value="openai">Codex (OpenAI)</option></select></div>
       <div className="field">
         <label>Allowed models</label>
         <div className="check-grid">
@@ -51,18 +70,18 @@ export function SubagentSection({ settings, availableModels, update }: Props) {
             )
           })}
         </div>
-        <div className="help">{s.allowedModels.length ? 'Ask for one by name ("have an Opus subagent review this") or let Claude pick.' : 'No models allowed: delegation is turned off.'}</div>
+        <div className="help">{s.allowedModels.length ? 'Ask for one by name ("have an Opus subagent review this") or let the agent pick.' : 'No models allowed: delegation is turned off.'}</div>
       </div>
       <div className="field">
         <label>Default model</label>
-        <select className="input" value={s.defaultModel} disabled={!s.allowedModels.length} onChange={(e) => void update({ defaultModel: e.target.value })}>
+        <select className="input" aria-label="Same-provider default model" value={s.defaultModel} disabled={!s.allowedModels.length} onChange={(e) => void update({ defaultModel: e.target.value })}>
           {s.allowedModels.map((id) => (
             <option key={id} value={id}>
               {findModel(id)?.label ?? id}
             </option>
           ))}
         </select>
-        <div className="help">Used when Claude does not choose a model.</div>
+        <div className="help">Used when the agent does not choose a model.</div>
       </div>
       <div className="field">
         <label>Allowed thinking effort</label>
@@ -78,7 +97,7 @@ export function SubagentSection({ settings, availableModels, update }: Props) {
       <div className="field">
         <label>Default effort</label>
         <select className="input" value={s.defaultEffort} onChange={(e) => void update({ defaultEffort: e.target.value as Effort })}>
-          {s.allowedEfforts.map((e) => (
+          {s.allowedEfforts.filter(e => modelEfforts(s.defaultModel).includes(e)).map((e) => (
             <option key={e} value={e}>
               {e}
             </option>
@@ -111,8 +130,10 @@ export function SubagentSection({ settings, availableModels, update }: Props) {
       <div className="field">
         <label>Deliver background results automatically</label>
         <button className={`toggle ${s.autoContinue ? 'on' : ''}`} onClick={() => void update({ autoContinue: !s.autoContinue })} aria-label="toggle auto continue" />
-        <div className="help">When a background subagent finishes while Claude is idle, hand its report to Claude right away (otherwise it is delivered with your next message).</div>
+        <div className="help">When a background subagent finishes while the agent is idle, hand its report to the agent right away (otherwise it is delivered with your next message).</div>
       </div>
+      <CrossProviderSection source="anthropic" settings={settings} update={updateAll} />
+      <CrossProviderSection source="openai" settings={settings} update={updateAll} />
     </section>
   )
 }

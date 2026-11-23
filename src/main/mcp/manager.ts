@@ -476,13 +476,23 @@ export class McpManager implements McpToolProvider {
 
   private formatResult(res: { content?: unknown[]; structuredContent?: unknown; isError?: boolean; toolResult?: unknown }): ToolOutput {
     const parts: string[] = []
+    const images: import('@shared/types').ApiBlock[] = []
+    let imageBytes = 0
     for (const c of res.content ?? []) {
       const item = c as Record<string, unknown>
       switch (item.type) {
         case 'text':
           parts.push(String(item.text ?? ''))
           break
-        case 'image':
+        case 'image': {
+          const data = String(item.data ?? '')
+          const mime = String(item.mimeType ?? '')
+          if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(mime) && /^[A-Za-z0-9+/]*={0,2}$/.test(data) && data.length > 0 && data.length <= 6_000_000 && imageBytes + data.length <= 8_000_000 && images.length < 4) {
+            images.push({ type: 'image', source: { type: 'base64', media_type: mime, data } })
+            imageBytes += data.length
+          } else parts.push('[Image omitted: unsupported format or tool result exceeds image limit.]')
+          break
+        }
         case 'audio':
           parts.push(`[${item.type} (${String(item.mimeType ?? 'unknown type')}, ${Math.round(String(item.data ?? '').length * 0.75)} bytes) omitted]`)
           break
@@ -501,6 +511,6 @@ export class McpManager implements McpToolProvider {
     if (!parts.length && res.structuredContent !== undefined) parts.push(JSON.stringify(res.structuredContent, null, 2))
     if (!parts.length && res.toolResult !== undefined) parts.push(JSON.stringify(res.toolResult, null, 2))
     const text = truncateMiddle(this.redact(parts.join('\n\n') || '(no output)'), MAX_OUTPUT)
-    return { content: text, isError: !!res.isError }
+    return { content: text, isError: !!res.isError, ...(images.length ? { images } : {}) }
   }
 }

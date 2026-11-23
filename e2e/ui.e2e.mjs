@@ -100,6 +100,7 @@ await win.waitForSelector(`.chip:has-text("${basename(project)}")`)
 step('project folder selected')
 
 await win.fill('.composer textarea', 'Create a hello world Python script')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('.approval', { timeout: 15000 })
 step('approval requested for write_file with a diff preview')
@@ -133,6 +134,7 @@ step('request shape verified (adaptive thinking, effort, fallbacks, eager tool s
 
 // Stop mid-stream, then Continue (which then runs a command after approval)
 await win.fill('.composer textarea', 'Explain something slowly')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('.md.cursor', { timeout: 15000 })
 await win.waitForTimeout(500)
@@ -189,6 +191,7 @@ step('session created and deleted')
 // ---- subagents: delegate, click the subagent to switch the central chat, come back
 await win.waitForSelector('.session-item.active:has-text("Hello script")')
 await win.fill('.composer textarea', 'Delegate a review of hello.py')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('text=The subagent says hello.py looks correct.', { timeout: 20000 })
 const subReq = mock.requests.find((r) => r.params.stream && (r.params.system ?? []).some((b) => b.text.includes('You are a subagent')))
@@ -236,6 +239,7 @@ await win.waitForSelector('[data-testid="subagent-banner"]', { state: 'detached'
 
 // ---- ask_user_question
 await win.fill('.composer textarea', 'Ask me something about the script')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('[data-testid="question-card"]', { timeout: 15000 })
 assert.match(await win.textContent('[data-testid="question-card"]'), /Which language should the script use\?/)
@@ -251,6 +255,7 @@ step('question card validates, submits once and resumes the run')
 
 // ---- todos: written only by Claude, shown in the chat, the composer pill and the Todos tab
 await win.fill('.composer textarea', 'Plan the refactor of hello.py')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('text=Halfway through the plan.', { timeout: 15000 })
 await win.waitForSelector('[data-testid="todo-pill"]:has-text("Extracting greet()")')
@@ -262,6 +267,7 @@ await win.waitForSelector('[data-testid="todos-panel"] .todo-item.in_progress:ha
 assert.equal(await win.locator('[data-testid="todos-panel"] input, [data-testid="todos-panel"] button').count(), 0, 'the todo list is read-only for the user')
 await win.screenshot({ path: join(shots, '12a-todos.png') })
 await win.fill('.composer textarea', 'Finish the plan')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('text=Plan complete.', { timeout: 15000 })
 await win.waitForSelector('[data-testid="todo-pill"]', { state: 'detached' })
@@ -270,6 +276,7 @@ step('todos: Claude plans and ticks items off; pill, chat card and read-only Tod
 
 // ---- background command job: same approval as foreground, live status in the chat, Jobs tab, auto-continue
 await win.fill('.composer textarea', 'Start a background build')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('.approval:has-text("in the background")', { timeout: 15000 })
 assert.ok(await win.locator('select[aria-label="API profile"]').isDisabled(), 'the API profile cannot be switched while the session runs')
@@ -292,6 +299,7 @@ step('the finished job notified the idle agent (auto-continue); the Jobs tab sho
 
 // ---- nested subagents: breadcrumbs and navigation between levels
 await win.fill('.composer textarea', 'Nested delegation demo')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('text=Nested delegation finished.', { timeout: 30000 })
 await win.click('.tab:has-text("Subagents")')
@@ -326,6 +334,7 @@ const workId = await win.locator('select[aria-label="API profile"] option', { ha
 await win.selectOption('select[aria-label="API profile"]', workId)
 await win.waitForFunction((id) => document.querySelector('select[aria-label="API profile"]')?.value === id, workId)
 await win.fill('.composer textarea', 'Profile check')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('text=Profile check done.', { timeout: 15000 })
 await win.click('.tab:has-text("Usage")')
@@ -481,11 +490,12 @@ assert.ok(readFileSync(join(legacyData, 'api-key.bin')).equals(legacyBytes), 'th
 step('upgrade: legacy key imported without re-entry, named via the one-time prompt; old sessions kept')
 // the imported key works without being entered again
 await win.fill('.composer textarea', 'Delegate a review after the upgrade')
+await win.waitForSelector('.send-btn:not(.stop):enabled')
 await win.keyboard.press('Enter')
 await win.waitForSelector('text=The subagent says hello.py looks correct.', { timeout: 20000 })
 await win.click('button[title^="Settings ("]')
 await win.click('.settings-tab[data-tab="subagents"]')
-assert.equal(await win.inputValue('[data-testid="subagent-settings"] select >> nth=0'), 'claude-haiku-5-5', 'old subagent model carried over')
+assert.equal(await win.inputValue('[aria-label="Same-provider default model"]'), 'claude-haiku-5-5', 'old subagent model carried over')
 await win.keyboard.press('Escape')
 await app.close()
 ;({ app, win } = await launch(legacyData))

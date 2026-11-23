@@ -22,7 +22,7 @@ export function Welcome({ hasKey, hasProject, onOpenSettings, onPickProject, onS
       <motion.div className="welcome-inner" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5, ease: 'easeOut' }}>
         <div className="orb" />
         <h1>What are we building?</h1>
-        <p>Forge runs Claude as a coding agent on your machine: it reads your project, edits files, runs commands and tests, and works with git, billed straight to your Anthropic API key.</p>
+        <p>Forge runs Claude or Codex (OpenAI) as a coding agent on your machine: it reads your project, edits files, runs commands and tests, and works with git, billed straight to your selected API key.</p>
         {(!hasKey || !hasProject) && (
           <div className="setup-steps">
             {!hasKey && (

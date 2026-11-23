@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { motion } from 'framer-motion'
 import { Bell, Bot, KeyRound, LogOut, Monitor, MousePointer2, Package, Plug, Settings2, Smartphone, SquareTerminal, Wifi, WifiOff, X } from 'lucide-react'
 import type { ApprovalMode, JobSettings, MobileBridge, PublicSettings, Settings, SubagentSettings } from '@shared/types'
-import { EFFORTS, MODELS, findModel, type Effort } from '@shared/models'
+import { EFFORTS, MODELS, findModel, modelProvider, modelEfforts, type Provider, type Effort } from '@shared/models'
 import { RemoteSection } from './RemoteSection'
 import { ProfilesSection } from './settings/ProfilesSection'
 import { SubagentSection } from './settings/SubagentSection'
@@ -22,7 +22,7 @@ interface Props {
   initialTab?: SettingsTab
   onClose(): void
   onChange(s: PublicSettings): void
-  onModels(ids: string[]): void
+  onModels(ids: string[], profileId: string): void
 }
 
 const APPROVAL_LABELS: Record<ApprovalMode, string> = {
@@ -32,12 +32,12 @@ const APPROVAL_LABELS: Record<ApprovalMode, string> = {
   'read-only': 'Read-only (block edits and commands)'
 }
 
-export function ModelOptions({ available }: { available: string[] | null }) {
+export function ModelOptions({ available, provider = 'anthropic' }: { available: string[] | null; provider?: Provider | 'all' }) {
   const known = new Set(MODELS.map((m) => m.id))
-  const extra = (available ?? []).filter((id) => !known.has(id) && id.startsWith('claude-'))
+  const extra = (available ?? []).filter((id) => !known.has(id) && (provider === 'all' || modelProvider(id) === provider) && /^(claude-|gpt-(5|6))/.test(id))
   return (
     <>
-      {MODELS.map((m) => (
+      {MODELS.filter(m => provider === 'all' || modelProvider(m.id) === provider).map((m) => (
         <option key={m.id} value={m.id}>
           {m.label}
           {available && !available.includes(m.id) ? ' (not listed for your org)' : ''} · ${m.input}/${m.output} per MTok
@@ -127,13 +127,13 @@ export function SettingsModal({ settings, availableModels, projectDir, initialTa
                     <div className="field">
                       <label>Model</label>
                       <select className="input" value={settings.defaultModel} onChange={(e) => void update({ defaultModel: e.target.value })}>
-                        <ModelOptions available={availableModels} />
+                        <ModelOptions available={null} provider="all" />
                       </select>
                     </div>
                     <div className="field">
                       <label>Thinking effort</label>
                       <select className="input" value={settings.defaultEffort} onChange={(e) => void update({ defaultEffort: e.target.value as Effort })}>
-                        {EFFORTS.map((e) => (
+                        {modelEfforts(settings.defaultModel).map((e) => (
                           <option key={e} value={e}>
                             {e}
                           </option>

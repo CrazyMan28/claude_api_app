@@ -4,6 +4,7 @@ import { ZERO_USAGE, addUsage, type TokenUsage } from '@shared/models'
 import type { SessionUsage, UsageBucket, UsageSummary } from '@shared/types'
 
 export interface LedgerEntry {
+  provider?: import('@shared/models').Provider
   ts: number
   sessionId: string
   model: string

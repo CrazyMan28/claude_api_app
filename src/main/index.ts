@@ -3,7 +3,10 @@ import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { z } from 'zod'
 import Anthropic from '@anthropic-ai/sdk'
-import { EFFORTS } from '@shared/models'
+import OpenAI from 'openai'
+import { openaiStreamer } from './providers/openai'
+import { selectModel } from './providers/selection'
+import { EFFORTS, OPENAI_DEFAULT_MODEL, modelProvider, type Provider } from '@shared/models'
 import type { AgentEvent, ApiKeyTestResult, ApprovalDecision, ApprovalRequest, McpServerInput, PendingQuestion, Session, Settings } from '@shared/types'
 import { SettingsStore, type SecretCipher } from './store/settings'
 import { SessionStore } from './store/sessions'
@@ -78,9 +81,11 @@ function modelsForProfile(pid: string | null): Promise<string[] | null> {
   if (!key) return Promise.resolve(cached ?? null)
   const p = (async () => {
     try {
-      const client = new Anthropic({ apiKey: key, authToken: null, baseURL: process.env.FORGE_API_BASE_URL || 'https://api.anthropic.com', maxRetries: 1, timeout: 10_000 })
+      const provider = settings.profiles.provider(id)
+      const client = provider === 'openai' ? makeOpenAIClient(key).withOptions({ timeout: 10_000, maxRetries: 1 }) : makeClient(key).withOptions({ timeout: 10_000, maxRetries: 1 })
       const ids: string[] = []
-      for await (const m of client.models.list({ limit: 100 })) ids.push(m.id)
+      for await (const m of client.models.list()) ids.push(m.id)
+      if (settings.getApiKey(id) !== key) return null
       profileModels.set(id, ids)
       profileModelsFetchedAt.set(id, Date.now())
       return ids
@@ -92,6 +97,10 @@ function modelsForProfile(pid: string | null): Promise<string[] | null> {
   })()
   profileModelsInflight.set(id, p)
   return p
+}
+
+function makeOpenAIClient(apiKey: string): OpenAI {
+  return new OpenAI({ apiKey, baseURL: process.env.FORGE_OPENAI_API_BASE_URL || 'https://api.openai.com/v1', organization: null, project: null, maxRetries: 2, timeout: 15 * 60 * 1000 })
 }
 
 function makeClient(apiKey: string): Anthropic {
@@ -299,11 +308,25 @@ async function newSession(projectDir?: string | null, profileId?: string | null)
   const s = settings.get()
   const dir = projectDir === undefined ? s.lastProjectDir : projectDir
   if (profileId && !settings.profiles.exists(profileId)) throw new Error('That API profile does not exist.')
-  return sessions.create({ projectDir: dir ?? null, model: s.defaultModel, effort: s.defaultEffort, profileId: profileId ?? settings.profiles.defaultId() })
+  const pid = profileId ?? settings.profiles.defaultId()
+  const selection = selectModel(settings.profiles.provider(pid), s.defaultModel, s.defaultEffort)
+  return sessions.create({ projectDir: dir ?? null, ...selection, profileId: pid })
 }
 
 async function testKey(key: string | null, profileId: string | null): Promise<ApiKeyTestResult> {
   if (!key) return { ok: false, message: 'No API key saved for this profile.' }
+  if (settings.profiles.provider(profileId) === 'openai') {
+    try {
+      const client = makeOpenAIClient(key)
+      const ids: string[] = []
+      for await (const model of client.models.list()) ids.push(model.id)
+      const model = ids.includes(OPENAI_DEFAULT_MODEL) ? OPENAI_DEFAULT_MODEL : ids.find(id => id.startsWith('gpt-6') && id.includes('sol'))
+      if (!model) return { ok: false, message: 'The key can list models, but no supported OpenAI coding model is available to this project.', models: ids }
+      await client.responses.create({ model, input: 'Reply with OK.', max_output_tokens: 64, reasoning: { effort: 'low' }, store: false })
+      if (profileId) { profileModels.set(profileId, ids); profileModelsFetchedAt.set(profileId, Date.now()) }
+      return { ok: true, message: `OpenAI key works. ${ids.length} models listed for this project.`, models: ids }
+    } catch (err) { return { ok: false, message: describeApiError(err) } }
+  }
   const client = makeClient(key)
   try {
     const ids: string[] = []
@@ -374,26 +397,29 @@ function buildHandlers(): Handlers {
   handle('apikey:set', z.tuple([str(500)]), (key) => settings.setApiKey(key))
   handle('apikey:clear', none, () => settings.clearApiKey())
   handle('apikey:test', none, () => testKey(settings.getApiKey(null), settings.profiles.defaultId()))
-  handle('profiles:add', z.tuple([str(100), str(500)]), async (name, key) => {
-    await settings.profiles.add(name, key)
+  handle('profiles:add', z.tuple([str(100), str(500), z.enum(['anthropic', 'openai']).optional()]), async (name, key, provider) => {
+    await settings.profiles.add(name, key, provider)
     return settings.publicView()
   })
+  handle('profiles:models', z.tuple([uuid]), pid => modelsForProfile(pid))
   handle('profiles:rename', z.tuple([uuid, str(100)]), async (pid, name) => {
     await settings.profiles.rename(pid, name)
     return settings.publicView()
   })
   handle('profiles:replaceKey', z.tuple([uuid, str(500)]), async (pid, key) => {
-    const busy = (await sessions.list()).filter((s) => (s.profileId ?? settings.profiles.defaultId()) === pid && agent.isBusy(s.id))
+    const busy = (await sessions.list()).filter((s) => agent.isBusy(s.id) && ((s.profileId ?? settings.profiles.defaultId()) === pid || agent.subagents.usesProfile(pid)))
     if (busy.length) throw new Error('A session using this profile is running. Stop it before replacing the key.')
     await settings.profiles.replaceKey(pid, key)
     profileModels.delete(pid)
+    profileModelsFetchedAt.delete(pid)
     return settings.publicView()
   })
   handle('profiles:delete', z.tuple([uuid]), async (pid) => {
-    const busy = (await sessions.list()).filter((s) => (s.profileId ?? settings.profiles.defaultId()) === pid && agent.isBusy(s.id))
+    const busy = (await sessions.list()).filter((s) => agent.isBusy(s.id) && ((s.profileId ?? settings.profiles.defaultId()) === pid || agent.subagents.usesProfile(pid)))
     if (busy.length) throw new Error('A session using this profile is running. Stop it first.')
     await settings.profiles.delete(pid)
     profileModels.delete(pid)
+    profileModelsFetchedAt.delete(pid)
     return settings.publicView()
   })
   handle('profiles:setDefault', z.tuple([uuid]), async (pid) => {
@@ -421,14 +447,13 @@ function buildHandlers(): Handlers {
       const s = await sessions.get(sid)
       if (!s) return null
       if (agent.isRunning(sid)) throw new Error('Stop the agent before changing session settings.')
-      if (patch.profileId !== undefined) {
-        // never switch credentials under a running request, a subagent included
-        if (agent.isBusy(sid)) throw new Error('This session or one of its subagents is still running. Stop it before switching the API profile.')
-        if (patch.profileId !== null && !settings.profiles.exists(patch.profileId)) throw new Error('That API profile does not exist.')
-        s.profileId = patch.profileId
-      }
-      if (typeof patch.model === 'string' && patch.model.trim()) s.model = patch.model.trim()
-      if (patch.effort && EFFORTS.includes(patch.effort as never)) s.effort = patch.effort as Session['effort']
+      if ((patch.profileId !== undefined || patch.model !== undefined || patch.effort !== undefined) && agent.isBusy(sid)) throw new Error('This session or one of its subagents is still running. Stop it before switching providers or models.')
+      const pid = patch.profileId === undefined ? s.profileId ?? settings.profiles.defaultId() : patch.profileId ?? settings.profiles.defaultId()
+      if (pid && !settings.profiles.exists(pid)) throw new Error('That API profile does not exist.')
+      const selection = selectModel(settings.profiles.provider(pid), patch.model?.trim() || s.model, (patch.effort ?? s.effort) as Session['effort'], patch.model !== undefined, patch.effort !== undefined)
+      s.profileId = pid
+      s.model = selection.model
+      s.effort = selection.effort
       if (patch.projectDir === null || typeof patch.projectDir === 'string') {
         s.projectDir = patch.projectDir
         await settings.update({ lastProjectDir: patch.projectDir })
@@ -681,7 +706,7 @@ app.whenReady().then(async () => {
     onQuestion,
     streamer: (profileId) => {
       const key = settings.getApiKey(profileId)
-      return key ? sdkStreamer(makeClient(key)) : null
+      return key ? (settings.profiles.provider(profileId) === 'openai' ? openaiStreamer(makeOpenAIClient(key), profileId ?? settings.profiles.defaultId(), settings.profiles.revision(profileId)) : sdkStreamer(makeClient(key), profileId ?? settings.profiles.defaultId())) : null
     }
   })
   await agent.init()

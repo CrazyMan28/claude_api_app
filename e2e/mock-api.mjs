@@ -113,6 +113,12 @@ export function startMockApi() {
         return
       }
 
+      if (lastUserText.includes('Delegate to Codex')) {
+        if (!hasResultFor(last, 'toolu_codex')) streamMessage(res, [{ type: 'tool_use', id: 'toolu_codex', name: 'task', input: { description: 'Codex review', prompt: 'Review hello.py', provider: 'openai', mode: 'wait' } }], 'tool_use')
+        else streamMessage(res, [{ type: 'text', text: 'Codex delegation complete.' }], 'end_turn')
+        return
+      }
+
       // --- delegation: the main agent hands a review to a Sonnet subagent and waits
       if (lastUserText.includes('Delegate a review')) {
         if (!hasResultFor(last, 'toolu_task')) {

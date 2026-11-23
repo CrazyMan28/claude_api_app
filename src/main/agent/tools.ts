@@ -18,6 +18,7 @@ import { formatTodos, normalizeTodos, todoWriteSchema } from './todos'
 export type ToolKind = 'read' | 'edit' | 'exec' | 'agent' | 'mcp' | 'question' | 'job' | 'todo'
 
 export interface ToolOutput {
+  images?: import('@shared/types').ApiBlock[]
   content: string
   isError?: boolean
   meta?: Partial<ToolMeta>
@@ -42,6 +43,7 @@ export interface AgentIdentity {
 }
 
 export interface SpawnArgs {
+  provider?: import('@shared/models').Provider
   description: string
   prompt: string
   model?: string
@@ -589,6 +591,7 @@ const taskTool = defineTool({
       effort: z.enum(EFFORTS as [string, ...string[]]).optional().describe('Thinking effort'),
       mode: z.enum(['wait', 'background']).optional().describe('wait (default) or background'),
       strategy: z.enum(['shared', 'worktree', 'serialized']).optional().describe('Working-directory strategy (default shared)'),
+      provider: z.enum(['anthropic', 'openai']).optional().describe('Choose a provider explicitly; when model is omitted use its configured delegation default. Cross-provider routes must be enabled in Settings.'),
       agent_type: z.string().max(120).optional().describe('Run as a custom agent definition from an installed plugin')
     })
     .strict(),
@@ -602,6 +605,7 @@ const taskTool = defineTool({
         effort: input.effort,
         mode: input.mode ?? 'wait',
         strategy: input.strategy ?? 'shared',
+        provider: input.provider,
         agentType: input.agent_type
       },
       ctx.signal

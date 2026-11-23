@@ -1,3 +1,4 @@
+import type { Provider } from '@shared/models'
 import { join } from 'node:path'
 import { promises as fs } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -12,6 +13,8 @@ export interface SecretCipher {
 }
 
 interface StoredProfile {
+  credentialRevision?: string
+  provider?: Provider
   id: string
   name: string
   keyHint: string
@@ -185,6 +188,7 @@ export class ProfileStore {
 
   list(): ApiProfileView[] {
     return this.file.profiles.map((p) => ({
+      provider: p.provider ?? 'anthropic',
       id: p.id,
       name: p.name,
       keyHint: this.keys.has(p.id) ? p.keyHint : null,
@@ -192,6 +196,15 @@ export class ProfileStore {
       imported: p.imported,
       unreadable: this.unreadable.has(p.id)
     }))
+  }
+
+  revision(id?: string | null): string {
+    const p = this.file.profiles.find(p => p.id === (id ?? this.file.defaultProfileId))
+    return p?.credentialRevision ?? String(p?.createdAt ?? 0)
+  }
+
+  provider(id?: string | null): Provider {
+    return this.file.profiles.find(p => p.id === (id ?? this.file.defaultProfileId))?.provider ?? 'anthropic'
   }
 
   defaultId(): string | null {
@@ -228,10 +241,10 @@ export class ProfileStore {
     }
   }
 
-  private validateKey(key: string): string {
+  private validateKey(key: string, provider: Provider = 'anthropic'): string {
     const trimmed = String(key ?? '').trim()
     if (!trimmed) throw new Error('API key is empty')
-    if (!KEY_RE.test(trimmed)) throw new Error('That does not look like an Anthropic API key (expected it to start with "sk-ant-").')
+    if (!(provider === 'anthropic' ? KEY_RE.test(trimmed) : /^sk-[A-Za-z0-9_-]{10,}$/.test(trimmed) && !trimmed.startsWith('sk-ant-'))) throw new Error(`That does not look like a ${provider === 'anthropic' ? 'Claude (sk-ant-…)' : 'OpenAI (sk-…)'} API key.`)
     if (!this.cipher.isAvailable()) throw new Error('Secure storage is not available on this system, so the key cannot be stored safely.')
     return trimmed
   }
@@ -245,13 +258,14 @@ export class ProfileStore {
     return clean
   }
 
-  async add(name: string, key: string): Promise<string> {
-    const k = this.validateKey(key)
+  async add(name: string, key: string, provider: Provider = 'anthropic'): Promise<string> {
+    if (provider !== 'anthropic' && provider !== 'openai') throw new Error('Unknown API provider.')
+    const k = this.validateKey(key, provider)
     const n = this.validateName(name)
     const id = randomUUID()
     await writeFileAtomic(this.keyPath(id), this.cipher.encrypt(k))
     this.keys.set(id, k)
-    this.file.profiles.push({ id, name: n, keyHint: keyHint(k), createdAt: Date.now(), imported: false })
+    this.file.profiles.push({ provider, id, name: n, keyHint: keyHint(k), createdAt: Date.now(), imported: false })
     this.file.defaultProfileId ??= id
     await this.save()
     return id
@@ -268,11 +282,12 @@ export class ProfileStore {
   async replaceKey(id: string, key: string): Promise<void> {
     const p = this.file.profiles.find((x) => x.id === id)
     if (!p) throw new Error('Profile not found.')
-    const k = this.validateKey(key)
+    const k = this.validateKey(key, p.provider ?? 'anthropic')
     await writeFileAtomic(this.keyPath(id), this.cipher.encrypt(k))
     this.keys.set(id, k)
     this.unreadable.delete(id)
     p.keyHint = keyHint(k)
+    p.credentialRevision = randomUUID()
     await this.save()
   }
 

@@ -1,5 +1,6 @@
+import { defaultRoute } from '@shared/delegation'
 import { join } from 'node:path'
-import { DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, type Effort } from '@shared/models'
+import { DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, modelProvider, modelEfforts, OPENAI_DEFAULT_MODEL, type Effort } from '@shared/models'
 import type { ApprovalMode, JobSettings, PublicSettings, Settings, SubagentSettings } from '@shared/types'
 import { readJson, writeFileAtomic } from './fsutil'
 import { ProfileStore, type SecretCipher } from './profiles'
@@ -7,6 +8,8 @@ import { ProfileStore, type SecretCipher } from './profiles'
 export type { SecretCipher } from './profiles'
 
 export const DEFAULT_SUBAGENTS: SubagentSettings = {
+  openai: { allowedModels: [OPENAI_DEFAULT_MODEL, 'gpt-6.2-astra'], defaultModel: OPENAI_DEFAULT_MODEL, defaultEffort: 'medium' },
+  crossProvider: { anthropic: defaultRoute('anthropic'), openai: defaultRoute('openai') },
   allowedModels: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
   allowedEfforts: [...EFFORTS],
   defaultModel: 'claude-sonnet-5-5',
@@ -78,6 +81,29 @@ function sanitizeSubagents(patch: unknown, base: SubagentSettings): SubagentSett
   // The default must itself be allowed; an empty allowlist simply disables delegation.
   if (out.allowedModels.length && !out.allowedModels.includes(out.defaultModel)) out.defaultModel = out.allowedModels[0]!
   if (!out.allowedEfforts.includes(out.defaultEffort)) out.defaultEffort = out.allowedEfforts[0]!
+  const cleanModels = (value: unknown, provider: 'anthropic' | 'openai', fallback: string[]): string[] =>
+    Array.isArray(value) ? [...new Set(value.filter((m): m is string => typeof m === 'string' && MODEL_ID.test(m) && modelProvider(m) === provider))].slice(0, 30) : [...fallback]
+  const own = { ...(base.openai ?? DEFAULT_SUBAGENTS.openai!), ...(p.openai ?? {}) }
+  own.allowedModels = cleanModels(p.openai?.allowedModels, 'openai', base.openai?.allowedModels ?? [OPENAI_DEFAULT_MODEL])
+  if (!own.allowedModels.includes(own.defaultModel)) own.defaultModel = own.allowedModels[0] ?? OPENAI_DEFAULT_MODEL
+  if (!out.allowedEfforts.includes(own.defaultEffort) || !modelEfforts(own.defaultModel).includes(own.defaultEffort)) own.defaultEffort = out.allowedEfforts.find(e => modelEfforts(own.defaultModel).includes(e)) ?? 'medium'
+  out.openai = own
+  out.crossProvider = { anthropic: defaultRoute('anthropic'), openai: defaultRoute('openai') }
+  for (const source of ['anthropic', 'openai'] as const) {
+    const prev = base.crossProvider?.[source] ?? defaultRoute(source)
+    const patch = p.crossProvider?.[source]
+    const route = { ...prev }
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.enabled === 'boolean') route.enabled = patch.enabled
+      if (patch.profileId === null || typeof patch.profileId === 'string' && /^[0-9a-f-]{36}$/.test(patch.profileId)) route.profileId = patch.profileId
+      route.allowedModels = cleanModels(patch.allowedModels, source === 'anthropic' ? 'openai' : 'anthropic', prev.allowedModels)
+      if (typeof patch.defaultModel === 'string') route.defaultModel = patch.defaultModel
+      if (EFFORTS.includes(patch.defaultEffort)) route.defaultEffort = patch.defaultEffort
+    }
+    if (!route.allowedModels.includes(route.defaultModel)) route.defaultModel = route.allowedModels[0] ?? defaultRoute(source).defaultModel
+    if (!out.allowedEfforts.includes(route.defaultEffort) || !modelEfforts(route.defaultModel).includes(route.defaultEffort)) route.defaultEffort = out.allowedEfforts.find(e => modelEfforts(route.defaultModel).includes(e)) ?? 'medium'
+    out.crossProvider[source] = route
+  }
   return out
 }
 

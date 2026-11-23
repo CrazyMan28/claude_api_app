@@ -1,6 +1,6 @@
 # Forge
 
-A desktop coding agent for Windows 11, Linux, and Intel Macs, with an Android companion app, that runs Claude through the **official Anthropic Messages API** with your own API key. It does not use the Claude Code executable or a Claude subscription login.
+A desktop coding agent for Windows 11, Linux, and Intel Macs, with an Android companion app, that runs Claude or Codex (OpenAI) through the **official Anthropic Messages and OpenAI Responses APIs** with your own API keys. It does not use subscription logins or require a CLI. See [provider setup and mixed-provider subagents](docs/providers.md).
 
 ![Forge conversation](docs/conversation.png)
 
@@ -12,7 +12,7 @@ Anthropic's monthly API credits for Max and Team plans cover "The Claude API (Me
 
 1. Download `Forge-Setup-<version>.exe` (installer) or `Forge-Portable-<version>.exe` (no install) from [Releases](../../releases/latest).
 2. The build is not code-signed, so SmartScreen may warn you. Click **More info → Run anyway**.
-3. On first launch, paste your API key (`sk-ant-…`) and press **Save & test**. The test sends one tiny Claude Haiku 5.5 request to confirm the key can actually bill.
+3. On first launch, choose **Claude** or **Codex (OpenAI)**, paste the matching API key and press **Save & test**. The test sends one small paid request to confirm API access.
 4. Choose a project folder and start asking.
 
 ### Upgrading from an earlier Forge
@@ -150,6 +150,7 @@ Add these repository secrets (Settings → Secrets and variables → Actions): `
 - **Plugin marketplaces.** Add Claude Code-style marketplaces (GitHub or a local folder), browse, install, update, enable and scope plugins.
   - Supported components: skills (loaded on demand), slash commands, custom agents (as subagent types), hooks (after your approval, and only able to block) and MCP server declarations.
   - See [docs/plugins.md](docs/plugins.md).
+- **Claude and Codex.** Select a provider per API profile and switch a conversation while idle. Both providers share Forge tools, skills, approvals and computer use. Optional, independently configured delegation routes let either provider call the other’s subagents. [Setup and compatibility](docs/providers.md).
 - **Named API profiles.** Store several encrypted keys (Voidcraft, Business, Personal…), pick the profile per session, and switch it while the session is idle. Usage is tracked per profile. See [docs/profiles.md](docs/profiles.md).
 - **Questions.** Claude can ask you a card of single-choice, multiple-choice or free-text questions (`ask_user_question`, main agent only) and resumes with your answers. You can answer on the PC or the phone, and the phone gets a system notification.
 - **Models.** Claude Opus 5.5 is the default. Fable 5.1, Sonnet 5.5, Haiku 5.5, Opus 5, Fable 5, Sonnet 5, Opus 4.8 and Opus 4.7 are also available. Effort can be low, medium, high, xhigh or max, with adaptive thinking and summarized thinking shown live.
@@ -170,7 +171,7 @@ Add these repository secrets (Settings → Secrets and variables → Actions): `
 - **Security.**
   - API keys, MCP tokens and headers are encrypted through Electron `safeStorage`: Windows DPAPI on Windows, the desktop keyring on Linux, and Keychain on macOS. They are never written in plaintext, sent to the renderer or the model, or logged, and they are redacted from command and tool output.
   - The renderer runs sandboxed with context isolation, no Node access and a strict Content Security Policy.
-  - Requests always go to `https://api.anthropic.com`. `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` from the environment are ignored.
+  - Claude requests go to `https://api.anthropic.com`; OpenAI requests go to `https://api.openai.com/v1`. Explicit `FORGE_*_API_BASE_URL` overrides exist for local mock testing. `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` from the environment are ignored.
 - **Cost-aware requests.** Prompts are cached, which makes repeated context much cheaper. Tool input is streamed eagerly, so long file writes appear as they're generated. Refusal fallback (`fallbacks: "default"`) is optional and on by default.
 
 | Approvals | Usage |
@@ -205,7 +206,7 @@ npm run test:e2e:mobile  # pairs the phone web app (in Chromium at a phone size)
 npm run android:apk  # build the Android APK (needs JDK 21 and the Android SDK; ANDROID_HOME set)
 ```
 
-Stack: Electron 44, React 19, TypeScript, Vite (electron-vite), and the official `@anthropic-ai/sdk`.
+Stack: Electron 44, React 19, TypeScript, Vite (electron-vite), and the official `@anthropic-ai/sdk` and `openai` SDKs.
 
 - `src/main/agent/agent.ts`: the agent loop.
 - `src/main/agent/tools.ts`: the tools.

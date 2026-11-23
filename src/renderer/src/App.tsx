@@ -1,8 +1,9 @@
+import { providerLabel, modelEfforts } from '@shared/models'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ChevronDown, CircleDollarSign, FolderOpen, KeyRound, Menu, PanelRight, PanelRightClose, ShieldCheck, WifiOff, X } from 'lucide-react'
 import type { AgentEvent, ApprovalDecision, ApprovalRequest, JobSummary, PendingQuestion, PublicSettings, Session, SessionSummary, SlashCommandInfo, SubagentRecord, SubagentSummary } from '@shared/types'
-import { EFFORTS, findModel, type Effort } from '@shared/models'
+import { findModel, type Effort } from '@shared/models'
 import { Sidebar } from './components/Sidebar'
 import { Chat, type LiveState } from './components/Chat'
 import { Composer } from './components/Composer'
@@ -28,6 +29,7 @@ const MAIN = 'main'
 const LAST_SESSION_KEY = 'forge.desktop.last-session'
 
 export function App() {
+  const [initializing, setInitializing] = useState(true)
   const [settings, setSettings] = useState<PublicSettings | null>(null)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [current, setCurrent] = useState<Session | null>(null)
@@ -45,7 +47,16 @@ export function App() {
   const [panelWidth, setPanelWidth] = useState<number | null>(null)
   const [winWidth, setWinWidth] = useState(() => window.innerWidth)
   const [resizing, setResizing] = useState(false)
-  const [availableModels, setAvailableModels] = useState<string[] | null>(null)
+  const [modelsByProfile, setModelsByProfile] = useState<Record<string, string[] | null>>({})
+  const activeProfileId = current?.profileId ?? settings?.defaultProfileId ?? null
+  const availableModels = activeProfileId ? modelsByProfile[activeProfileId] ?? null : null
+  useEffect(() => {
+    if (!activeProfileId) return
+    let active = true
+    void window.forge.profileModels(activeProfileId).then(ids => { if (active) setModelsByProfile(old => ({ ...old, [activeProfileId]: ids })) }).catch(() => {})
+    return () => { active = false }
+  }, [activeProfileId, settings])
+
   const [refreshKey, setRefreshKey] = useState(0)
   const [subagents, setSubagents] = useState<SubagentSummary[]>([])
   const [jobs, setJobs] = useState<JobSummary[]>([])
@@ -190,8 +201,8 @@ export function App() {
       if (selected) await openSession(selected.id)
       await syncRunState()
       if (!st.hasApiKey && !mobile) setShowSettings(true)
-    })()
-  }, [openSession, syncRunState, mobile])
+    })().catch(e => pushNotice('error', cleanErr(e))).finally(() => setInitializing(false))
+  }, [openSession, syncRunState, mobile, pushNotice])
 
   useEffect(() => {
     if (current?.id && !mobile) {
@@ -468,6 +479,7 @@ export function App() {
   }
 
   const ensureSession = async (): Promise<Session> => {
+    if (initializing) throw new Error('Your conversation is still loading. Try again in a moment.')
     if (current) return current
     const s = await window.forge.createSession()
     setCurrent(s)
@@ -512,7 +524,7 @@ export function App() {
 
   const running = !!current && runningIds.has(current.id)
   const subActive = subagents.some(isActive)
-  const busy = running || subActive
+  const busy = initializing || running || subActive
   const sessionApprovals = approvals.filter((a) => a.sessionId === current?.id)
   const waitingToolIds = new Set(sessionApprovals.filter((a) => (a.agentId ?? null) === viewId).map((a) => a.toolUseId))
   const sessionQuestion = questions.find((q) => q.sessionId === current?.id && q.status === 'pending')
@@ -520,12 +532,12 @@ export function App() {
   const sessionCost = (current?.usage ?? []).reduce((s, u) => s + (u.cost ?? 0), 0) + legacySub + (current?.subagentCost ?? 0)
   const hasMessages = (current?.messages.length ?? 0) > 0
   const canContinue = !!current && hasMessages && !!current.lastStop && current.lastStop !== 'completed'
-  const disabledReason = viewId
+  const disabledReason = initializing ? 'Loading your conversation…' : viewId
     ? 'You are viewing a subagent. Return to the main agent to send messages.'
     : !settings?.hasApiKey
       ? mobile
-        ? 'Add your Anthropic API key in Forge on your computer to start'
-        : 'Add your Anthropic API key in Settings to start'
+        ? 'Add your API key in Forge on your computer to start'
+        : 'Add your API key in Settings to start'
       : null
   const modelInfo = current ? findModel(current.model) : undefined
   const isWin = window.forge.platform === 'win32'
@@ -623,7 +635,7 @@ export function App() {
             <span className="session-title" title={current?.title}>
               {current?.title ?? 'New session'}
             </span>
-            <button className="chip" onClick={() => void pickProject()} title={current?.projectDir ?? 'Choose the folder Claude may read and modify'} disabled={running || !!viewId}>
+            <button className="chip" onClick={() => void pickProject()} title={current?.projectDir ?? 'Choose the folder the agent may read and modify'} disabled={busy || !!viewId}>
               <FolderOpen size={13} />
               <span className="truncate">{current?.projectDir ? basename(current.projectDir) : 'Choose project folder'}</span>
             </button>
@@ -632,8 +644,8 @@ export function App() {
                 <KeyRound size={12} />
                 <select value={current?.profileId ?? settings?.defaultProfileId ?? ''} disabled={busy || !!viewId} onChange={(e) => void patchSession({ profileId: e.target.value })} aria-label="API profile">
                   {profiles.map((p) => (
-                    <option key={p.id} value={p.id} disabled={!p.keyHint}>
-                      {p.name}
+                    <option key={p.id} value={p.id} disabled={p.unreadable}>
+                      {p.name} · {providerLabel(p.provider ?? 'anthropic')}
                     </option>
                   ))}
                 </select>
@@ -641,14 +653,14 @@ export function App() {
               </label>
             )}
             <label className="select" title="Model">
-              <select value={current?.model ?? settings?.defaultModel ?? ''} disabled={running || !!viewId} onChange={(e) => void patchSession({ model: e.target.value })}>
-                <ModelOptions available={availableModels} />
+              <select value={current?.model ?? settings?.defaultModel ?? ''} disabled={busy || !!viewId} onChange={(e) => void patchSession({ model: e.target.value })}>
+                <ModelOptions available={availableModels} provider={profiles.find(p => p.id === activeProfileId)?.provider ?? 'anthropic'} />
               </select>
               <ChevronDown size={12} />
             </label>
             <div className="segmented" title="Thinking effort">
-              {EFFORTS.map((e) => (
-                <button key={e} className={(current?.effort ?? settings?.defaultEffort) === e ? 'on' : ''} disabled={running || !!viewId} onClick={() => void patchSession({ effort: e as Effort })}>
+              {modelEfforts(current?.model ?? settings?.defaultModel ?? '').map((e) => (
+                <button key={e} className={(current?.effort ?? settings?.defaultEffort) === e ? 'on' : ''} disabled={busy || !!viewId} onClick={() => void patchSession({ effort: e as Effort })}>
                   {e}
                 </button>
               ))}
@@ -832,7 +844,7 @@ export function App() {
             initialTab={settingsTab}
             onClose={() => setShowSettings(false)}
             onChange={setSettings}
-            onModels={setAvailableModels}
+            onModels={(ids, pid) => setModelsByProfile(old => ({ ...old, [pid]: ids }))}
           />
         )}
       </AnimatePresence>

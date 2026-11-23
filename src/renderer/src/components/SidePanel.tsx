@@ -111,7 +111,7 @@ function ChangesTab({ changes, view, subagents, onOpenAgent }: { changes: { path
         </div>
       )}
       {!changes.length ? (
-        <div className="empty">{view ? 'This subagent has not edited any files.' : 'Files Claude edits in this session appear here with their diffs.'}</div>
+        <div className="empty">{view ? 'This subagent has not edited any files.' : 'Files the agent edits in this session appear here with their diffs.'}</div>
       ) : (
         <>
           <div className="panel-section">
@@ -226,7 +226,7 @@ function GitTab({ dir, running, refreshKey, label }: { dir: string | null; runni
   }, [dir, sel, refreshKey])
 
   if (!dir) return <div className="empty">Choose a project folder to see its git status.</div>
-  if (status && !status.isRepo) return <div className="empty">This folder is not a git repository.<br />Ask Claude to run <code>git init</code> if you want one.</div>
+  if (status && !status.isRepo) return <div className="empty">This folder is not a git repository.<br />Ask the agent to run <code>git init</code> if you want one.</div>
 
   return (
     <>
@@ -366,11 +366,11 @@ function BillingNote() {
   return (
     <div className="info-box">
       <span>
-        Costs are <strong>estimates</strong> from the token counts the API reports × Anthropic's published prices. Forge cannot see your credit balance;
-        check it in the Console.{' '}
+        Costs are <strong>estimates</strong> from the token counts the API reports × the selected provider’s published prices. Forge cannot see your credit balance;
+        check it with your provider.{' '}
         <button className="link" onClick={() => void window.forge.openExternal('https://platform.claude.com/settings/billing')}>
-          Open billing <ExternalLink size={11} />
-        </button>
+          Claude billing <ExternalLink size={11} />
+        </button>{' · '}<button className="link" onClick={() => void window.forge.openExternal('https://platform.openai.com/settings/organization/billing/overview')}>OpenAI billing <ExternalLink size={11} /></button>
       </span>
     </div>
   )
@@ -479,7 +479,7 @@ function UsageTab({ session, settings, refreshKey }: { session: Session | null; 
           <span>Cache reads</span>
           <span>{sess.usage.cacheRead.toLocaleString()}</span>
           <span>Cache writes</span>
-          <span>{(sess.usage.cacheWrite5m + sess.usage.cacheWrite1h).toLocaleString()}</span>
+          <span>{(sess.usage.cacheWrite5m + sess.usage.cacheWrite1h + (sess.usage.cacheWrite30m ?? 0) + (sess.usage.cacheWrite12h ?? 0)).toLocaleString()}</span>
           <span>Output (incl. thinking)</span>
           <span>{sess.usage.output.toLocaleString()}</span>
         </div>
@@ -606,7 +606,7 @@ function AgentUsageTab({ agent, session, settings, refreshKey, subagents, onOpen
           <span>Cache reads</span>
           <span>{u.cacheRead.toLocaleString()}</span>
           <span>Cache writes</span>
-          <span>{(u.cacheWrite5m + u.cacheWrite1h).toLocaleString()}</span>
+          <span>{(u.cacheWrite5m + u.cacheWrite1h + (u.cacheWrite30m ?? 0) + (u.cacheWrite12h ?? 0)).toLocaleString()}</span>
           <span>Output (incl. thinking)</span>
           <span>{u.output.toLocaleString()}</span>
         </div>
@@ -673,7 +673,7 @@ function SubagentsTab({ subagents, selected, onOpenAgent }: { subagents: Subagen
       <div className="empty">
         No subagents in this session yet.
         <br />
-        Ask Claude to delegate, e.g. <em>“Have an Opus subagent review these changes”</em>.
+        Ask the agent to delegate, e.g. <em>“Have an Opus subagent review these changes”</em>.
       </div>
     )
   }
