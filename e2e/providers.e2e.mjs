@@ -73,7 +73,8 @@ try {
   }, { claudeId, codexId })
   // Reload refreshes profile options and simultaneously verifies encrypted-key persistence.
   await app.close(); win = await launch()
-  await win.waitForSelector('[aria-label="API profile"]')
+  await win.waitForSelector('text=Codex task completed.')
+  await win.waitForSelector('[aria-label="API profile"]:enabled')
   await win.selectOption('[aria-label="API profile"]', claudeId)
   await until(async () => (await win.evaluate(sid => window.forge.getSession(sid), sessionId)).profileId === claudeId)
   await send(win, 'Delegate to Codex', 'Codex delegation complete.')
@@ -89,6 +90,7 @@ try {
   assert.ok(children.some(a => a.profileId === claudeId && a.status === 'completed'))
   assert.ok(children.some(a => a.profileId === codexId && a.status === 'completed'))
   assert.ok(openai.requests.some(r => r.params.input?.some?.(i => i.type === 'reasoning' && i.encrypted_content)))
+  assert.equal((await win.evaluate(() => window.forge.listSessions())).length, 1, 'Restart and provider switching must keep the original conversation')
   const saved = await win.evaluate(sid => window.forge.getSession(sid), sessionId)
   assert.ok(saved.messages.some(m => m.provider === 'openai' && m.native))
   assert.ok(saved.messages.some(m => m.provider === 'anthropic'))
@@ -106,6 +108,12 @@ try {
   mkdirSync('e2e/screenshots', { recursive: true })
   await win.screenshot({ path: 'e2e/screenshots/providers-subagents.png' })
   console.log(`✓ ${packaged ? 'Packaged' : 'Development'} provider E2E: encrypted keys, tool approval, switching, restart, both subagent routes, native reasoning`)
+} catch (error) {
+  if (app) {
+    const win = await app.firstWindow().catch(() => null)
+    console.error('Provider test state:', await win?.evaluate(async () => ({ sessions: await window.forge.listSessions(), notices: [...document.querySelectorAll('.notice')].map(n => n.textContent) })).catch(() => null))
+  }
+  throw error
 } finally {
   await app?.close().catch(() => {}); await new Promise(resolve => claude.server.close(resolve)); await openai.close()
 }

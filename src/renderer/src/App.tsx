@@ -1,9 +1,9 @@
-import { providerLabel, modelProvider, modelEfforts } from '@shared/models'
+import { providerLabel, modelEfforts } from '@shared/models'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ChevronDown, CircleDollarSign, FolderOpen, KeyRound, Menu, PanelRight, PanelRightClose, ShieldCheck, WifiOff, X } from 'lucide-react'
 import type { AgentEvent, ApprovalDecision, ApprovalRequest, JobSummary, PendingQuestion, PublicSettings, Session, SessionSummary, SlashCommandInfo, SubagentRecord, SubagentSummary } from '@shared/types'
-import { EFFORTS, findModel, type Effort } from '@shared/models'
+import { findModel, type Effort } from '@shared/models'
 import { Sidebar } from './components/Sidebar'
 import { Chat, type LiveState } from './components/Chat'
 import { Composer } from './components/Composer'
@@ -29,6 +29,7 @@ const MAIN = 'main'
 const LAST_SESSION_KEY = 'forge.desktop.last-session'
 
 export function App() {
+  const [initializing, setInitializing] = useState(true)
   const [settings, setSettings] = useState<PublicSettings | null>(null)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [current, setCurrent] = useState<Session | null>(null)
@@ -200,8 +201,8 @@ export function App() {
       if (selected) await openSession(selected.id)
       await syncRunState()
       if (!st.hasApiKey && !mobile) setShowSettings(true)
-    })()
-  }, [openSession, syncRunState, mobile])
+    })().catch(e => pushNotice('error', cleanErr(e))).finally(() => setInitializing(false))
+  }, [openSession, syncRunState, mobile, pushNotice])
 
   useEffect(() => {
     if (current?.id && !mobile) {
@@ -478,6 +479,7 @@ export function App() {
   }
 
   const ensureSession = async (): Promise<Session> => {
+    if (initializing) throw new Error('Your conversation is still loading. Try again in a moment.')
     if (current) return current
     const s = await window.forge.createSession()
     setCurrent(s)
@@ -522,7 +524,7 @@ export function App() {
 
   const running = !!current && runningIds.has(current.id)
   const subActive = subagents.some(isActive)
-  const busy = running || subActive
+  const busy = initializing || running || subActive
   const sessionApprovals = approvals.filter((a) => a.sessionId === current?.id)
   const waitingToolIds = new Set(sessionApprovals.filter((a) => (a.agentId ?? null) === viewId).map((a) => a.toolUseId))
   const sessionQuestion = questions.find((q) => q.sessionId === current?.id && q.status === 'pending')
@@ -530,12 +532,12 @@ export function App() {
   const sessionCost = (current?.usage ?? []).reduce((s, u) => s + (u.cost ?? 0), 0) + legacySub + (current?.subagentCost ?? 0)
   const hasMessages = (current?.messages.length ?? 0) > 0
   const canContinue = !!current && hasMessages && !!current.lastStop && current.lastStop !== 'completed'
-  const disabledReason = viewId
+  const disabledReason = initializing ? 'Loading your conversation…' : viewId
     ? 'You are viewing a subagent. Return to the main agent to send messages.'
     : !settings?.hasApiKey
       ? mobile
-        ? 'Add your Anthropic API key in Forge on your computer to start'
-        : 'Add your Anthropic API key in Settings to start'
+        ? 'Add your API key in Forge on your computer to start'
+        : 'Add your API key in Settings to start'
       : null
   const modelInfo = current ? findModel(current.model) : undefined
   const isWin = window.forge.platform === 'win32'
