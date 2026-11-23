@@ -10,6 +10,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 MACH_MAGICS = {b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe',
@@ -19,6 +20,17 @@ MACH_MAGICS = {b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'
 def version(value: str) -> tuple[int, ...]:
     parts = tuple(int(v) for v in value.split('.'))
     return (parts + (0, 0, 0))[:3]
+
+
+def load_commands(path: Path) -> str:
+    # otool treats a name ending in '(...)' as an archive member, even when
+    # subprocess receives the path as one argument. Electron's GPU/Renderer
+    # helper names have exactly that form. A safe alias preserves the actual
+    # signed bytes while avoiding otool's filename grammar.
+    with tempfile.TemporaryDirectory(prefix='forge-macho-verify-') as directory:
+        alias = Path(directory) / 'binary'
+        alias.symlink_to(path.resolve())
+        return subprocess.check_output(['/usr/bin/otool', '-arch', 'x86_64', '-l', str(alias)], text=True)
 
 
 def verify_bundle(bundle: Path) -> None:
@@ -38,7 +50,7 @@ def verify_bundle(bundle: Path) -> None:
             raise RuntimeError(f'{path}: missing Intel slice ({arch})')
         # Read only the Intel load commands; an optional ARM slice may legitimately
         # have a higher deployment target.
-        load = subprocess.check_output(['/usr/bin/otool', '-arch', 'x86_64', '-l', str(path)], text=True)
+        load = load_commands(path)
         for block in re.split(r'(?m)^Load command \d+\s*$', load):
             match = re.search(r'(?m)^\s*cmd (LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX)\s*$', block)
             if not match:

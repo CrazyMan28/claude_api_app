@@ -107,7 +107,40 @@ try {
   assert.deepEqual([...expected].filter((name) => !names.has(name)), [], 'Missing Windows-parity Mac tools')
   const status = await client.callTool({ name: 'browser_status', arguments: {} })
   assert.ok(status.content.length > 0, 'Portable browser tools respond without desktop permission')
-  console.log(`PACKAGED MAC ENGINE PASSED (${names.size} tools; no external Python; desktop permissions left to the user)`)
+  async function nativeJson(name) {
+    const result = await client.callTool({ name, arguments: {} })
+    assert.notEqual(result.isError, true, `${name} returned an MCP error`)
+    const blocks = result.content.filter((block) => block.type === 'text')
+    assert.equal(blocks.length, 1, `${name} must return one JSON result`)
+    const value = JSON.parse(blocks[0].text)
+    assert.ok(value && typeof value === 'object' && !Array.isArray(value), `${name} returned an invalid result`)
+    assert.equal(value.error, undefined, `${name}: ${value.error}`)
+    return value
+  }
+  // These calls reach the frozen native worker/autorelease pool without input,
+  // capture, Apple Events, or a permission prompt. The CI runner has a GUI display.
+  const desktop = await nativeJson('session_info')
+  assert.equal(desktop.active, 'macos')
+  const session = desktop.sessions.find((entry) => entry.kind === 'macos' && entry.active)
+  assert.ok(session, 'Quartz must report an active macOS session')
+  assert.equal(session.coordinate_unit, 'point')
+  assert.equal(session.outputs_unavailable_reason, null, `Quartz display enumeration failed: ${session.outputs_unavailable_reason}`)
+  assert.ok(session.outputs.length > 0, 'The Mac runner must expose an active display')
+  for (const output of session.outputs) {
+    assert.ok(typeof output.name === 'string' && output.name.length > 0)
+    assert.ok(Number.isInteger(output.display_id) && output.display_id > 0)
+    assert.ok(Number.isFinite(output.x) && Number.isFinite(output.y))
+    assert.ok(output.w > 0 && output.h > 0 && Number.isFinite(output.scale) && output.scale > 0)
+  }
+  assert.ok(session.bbox.w > 0 && session.bbox.h > 0, 'Desktop bounds must cover the active displays')
+  const office = await nativeJson('office_status')
+  for (const name of ['excel', 'word', 'powerpoint']) {
+    assert.equal(typeof office[name]?.installed, 'boolean', `${name} installation discovery must use NSWorkspace`)
+    assert.equal(typeof office[name].running, 'boolean')
+    assert.ok(Array.isArray(office[name].documents))
+    assert.equal(office[name].error, undefined, `${name} discovery failed: ${office[name].error}`)
+  }
+  console.log(`PACKAGED MAC ENGINE PASSED (${names.size} tools; native display and Office discovery; no external Python; desktop permissions left to the user)`)
 } finally {
   await client.close().catch(() => {})
   if (child.pid && child.exitCode === null) {

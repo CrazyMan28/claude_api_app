@@ -1,13 +1,16 @@
 """Portable tests of Mac geometry and native input lifecycle; no GUI mocks-as-parity.
 
-These protect math/protocol/safety behavior. Actual Quartz/AX/TCC calls are covered
-by the real-Mac acceptance checklist, not claimed as exercised by this suite.
+These protect math/protocol/safety behavior. Darwin also runs a permission-free
+native keyboard layout test; actual posted input and Quartz/AX/TCC interaction
+remain covered by the real-Mac acceptance checklist.
 """
 import io
+import asyncio
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -85,7 +88,12 @@ class GeometryTests(unittest.TestCase):
 class InputTests(unittest.TestCase):
     def setUp(self):
         backend._HELD.clear()
+        backend._HELD_COMBOS.clear()
         backend.set_cancel_check(lambda: None)
+        us_layout = {name: (code, ()) for name, code in backend._KEYS.items() if len(name) == 1}
+        us_layout["+"] = (24, (56,))
+        self.layout = patch.object(backend, "_keyboard_map", return_value=us_layout)
+        self.layout.start()
         self.permission = patch.object(backend, "_input_permission")
         self.permission.start()
         self.timer = patch.object(backend, "_arm_watchdog")
@@ -93,9 +101,11 @@ class InputTests(unittest.TestCase):
 
     def tearDown(self):
         backend._HELD.clear()
+        backend._HELD_COMBOS.clear()
         backend.set_cancel_check(lambda: None)
         self.permission.stop()
         self.timer.stop()
+        self.layout.stop()
 
     def test_mac_ansi_letter_codes_and_modifiers_are_distinct(self):
         expected = {"a": 0, "b": 11, "c": 8, "d": 2, "e": 14, "f": 3, "g": 5,
@@ -177,6 +187,187 @@ class InputTests(unittest.TestCase):
         with patch.object(backend, "_post_key"), patch.object(backend, "_mouse_event"):
             backend._watchdog_sweep(16)
         self.assertEqual(set(backend._HELD), {("button", "left")})
+
+    def test_key_up_releases_original_keys_after_input_source_changes(self):
+        events = []
+        with patch.object(backend, "_keyboard_map", side_effect=[{"z": (16, ())}, {"z": (6, ())}]) as layout, \
+             patch.object(backend, "_post_key", side_effect=lambda key, down: events.append((key, down))):
+            backend.key_down("cmd+z")
+            backend.key_up("z+command")
+        self.assertEqual(events, [(55, True), (16, True), (16, False), (55, False)])
+        self.assertEqual(layout.call_count, 1)
+        self.assertFalse(backend._HELD)
+        self.assertFalse(backend._HELD_COMBOS)
+
+    def test_printable_alias_releases_original_implicit_modifiers_after_layout_change(self):
+        events = []
+        with patch.object(backend, "_keyboard_map", return_value={"/": (26, (56,))}) as layout, \
+             patch.object(backend, "_post_key", side_effect=lambda key, down: events.append((key, down))):
+            backend.key_down("cmd+slash")
+            layout.side_effect = AssertionError("Must use original binding when releasing")
+            backend.key_up("command+/")
+        self.assertEqual(events, [(55, True), (56, True), (26, True),
+                                  (26, False), (56, False), (55, False)])
+        self.assertFalse(backend._HELD)
+        self.assertFalse(backend._HELD_COMBOS)
+
+
+class KeyboardLayoutTests(unittest.TestCase):
+    def setUp(self):
+        backend._layout_key_map.cache_clear()
+        backend._HELD.clear()
+
+    def tearDown(self):
+        backend._layout_key_map.cache_clear()
+        backend._HELD.clear()
+
+    @staticmethod
+    def translate(layout, keyboard_type, code, modifiers):
+        if layout == b"german":
+            text = {0: "a", 6: "y", 8: "c", 16: "z", 26: "7"}.get(code, "")
+            if code == 26 and modifiers & 2:
+                return "/"
+        elif layout == b"azerty":
+            if code == 18 and modifiers & 2:
+                return "1"
+            text = {0: "q", 12: "a", 13: "z", 6: "w", 18: "&"}.get(code, "")
+        elif layout == b"dvorak" or layout == b"dvorak-command" and not modifiers & 1:
+            text = {0: "a", 34: "c", 44: "z"}.get(code, "")
+        else:
+            text = {0: "a", 6: "z", 8: "c", 16: "y", 24: "=", 44: "/"}.get(code, "")
+            if code == 24 and modifiers & 2:
+                return "+"
+        return text.upper() if modifiers & 2 else text
+
+    def test_qwertz_shortcuts_and_shifted_punctuation_use_logical_keys(self):
+        with patch.object(backend, "_keyboard_layout", return_value=(b"german", 40)), \
+             patch.object(backend, "_layout_character", side_effect=self.translate):
+            self.assertEqual(backend._keys("cmd+z"), [55, 16])
+            self.assertEqual(backend._keys("ctrl+shift+z"), [59, 56, 16])
+            self.assertEqual(backend._keys("cmd+slash"), [55, 56, 26])
+            self.assertEqual(backend._keys("cmd+c"), [55, 8])
+
+    def test_dvorak_qwerty_command_uses_command_layer_including_held_command(self):
+        with patch.object(backend, "_keyboard_layout", return_value=(b"dvorak-command", 40)), \
+             patch.object(backend, "_layout_character", side_effect=self.translate):
+            self.assertEqual(backend._keys("c"), [34])
+            self.assertEqual(backend._keys("z"), [44])
+            self.assertEqual(backend._keys("cmd+c"), [55, 8])
+            backend._HELD[("key", 55)] = time.monotonic()
+            self.assertEqual(backend._keys("z"), [6])
+
+    def test_dvorak_and_azerty_preserve_logical_letters_and_number_keys(self):
+        with patch.object(backend, "_layout_character", side_effect=self.translate):
+            with patch.object(backend, "_keyboard_layout", return_value=(b"dvorak", 40)):
+                self.assertEqual(backend._keys("cmd+c"), [55, 34])
+                self.assertEqual(backend._keys("cmd+z"), [55, 44])
+            with patch.object(backend, "_keyboard_layout", return_value=(b"azerty", 40)):
+                self.assertEqual(backend._keys("cmd+a"), [55, 12])
+                self.assertEqual(backend._keys("cmd+z"), [55, 13])
+                self.assertEqual(backend._keys("cmd+1"), [55, 56, 18])
+
+    def test_input_source_change_refreshes_map_without_changing_named_keys(self):
+        with patch.object(backend, "_keyboard_layout", side_effect=[(b"german", 40), (b"us", 40)]) as source, \
+             patch.object(backend, "_layout_character", side_effect=self.translate):
+            self.assertEqual(backend._keys("cmd+z"), [55, 16])
+            self.assertEqual(backend._keys("cmd+z"), [55, 6])
+            self.assertEqual(backend._keys("rightctrl+rightshift+left"), [62, 60, 123])
+            self.assertEqual(backend._keys("kpplus"), [69])
+        self.assertEqual(source.call_count, 2)
+
+    def test_missing_printable_key_fails_before_input_instead_of_using_us_position(self):
+        with patch.object(backend, "_keyboard_map", return_value={}), \
+             patch.object(backend, "_input_permission"), patch.object(backend, "_post_key") as post:
+            with self.assertRaisesRegex(ValueError, "current Mac keyboard layout"):
+                backend.key_press("cmd+z")
+        post.assert_not_called()
+        self.assertFalse(backend._HELD)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Native keyboard layout APIs require macOS")
+class NativeKeyboardLayoutTests(unittest.TestCase):
+    def test_worker_resolves_current_layout_without_permissions_or_input(self):
+        from concurrent.futures import ThreadPoolExecutor
+        def check():
+            backend._layout_key_map.cache_clear()
+            layout, keyboard_type = backend._keyboard_layout()
+            self.assertGreater(len(layout), 0)
+            for char in ("c", "z", "/", "="):
+                keys = backend._keys("cmd+" + char)
+                self.assertIn(55, keys)
+                modifiers = 1 | (2 if 56 in keys else 0) | (8 if 58 in keys else 0)
+                actual = backend._layout_character(layout, keyboard_type, keys[-1], modifiers)
+                self.assertEqual(actual.lower(), char)
+            self.assertEqual(backend._keys("cmd+left"), [55, 123])
+        async def scenario():
+            from server_macos import _main_thread_dispatcher
+            loop = asyncio.get_running_loop()
+            backend.set_main_thread_dispatch(_main_thread_dispatcher(loop), required=True)
+            try:
+                with ThreadPoolExecutor(max_workers=1) as native_worker:
+                    await asyncio.wait_for(loop.run_in_executor(native_worker, check), timeout=20)
+            finally:
+                backend.set_main_thread_dispatch(None)
+        with patch.object(backend, "_input_permission", side_effect=AssertionError("Must not request TCC")), \
+             patch.object(backend, "_post_key", side_effect=AssertionError("Must not post input")):
+            asyncio.run(scenario())
+
+
+class KeyboardDispatcherTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        backend.set_main_thread_dispatch(None)
+        backend.set_cancel_check(lambda: None)
+
+    def tearDown(self):
+        backend.set_main_thread_dispatch(None)
+        backend.set_cancel_check(lambda: None)
+
+    async def test_worker_dispatches_snapshot_to_main_without_input_lock_deadlock(self):
+        from server_macos import _main_thread_dispatcher
+        main = threading.get_ident()
+        observed = []
+        def read():
+            observed.append(threading.get_ident())
+            return b"layout", 40
+        def worker():
+            self.assertNotEqual(threading.get_ident(), main)
+            with backend._INPUT_LOCK:
+                return backend._keyboard_layout()
+        backend.set_main_thread_dispatch(_main_thread_dispatcher(asyncio.get_running_loop()), required=True)
+        with patch.object(backend, "_read_keyboard_layout", side_effect=read):
+            self.assertEqual(await asyncio.to_thread(worker), (b"layout", 40))
+            self.assertEqual(backend._keyboard_layout(), (b"layout", 40))  # no self-dispatch deadlock
+        self.assertEqual(observed, [main, main])
+
+    async def test_stalled_loop_times_out_and_queued_snapshot_cannot_run_late(self):
+        from server_macos import _main_thread_dispatcher
+        callbacks = []
+        loop = SimpleNamespace(call_soon_threadsafe=callbacks.append)
+        backend.set_main_thread_dispatch(_main_thread_dispatcher(loop), required=True)
+        with patch.object(backend, "_MAIN_THREAD_WAIT_S", 0.02), \
+             patch.object(backend, "_read_keyboard_layout") as read:
+            with self.assertRaisesRegex(RuntimeError, "did not answer"):
+                await asyncio.to_thread(backend._keyboard_layout)
+            self.assertEqual(len(callbacks), 1)
+            callbacks[0]()
+        read.assert_not_called()
+
+    async def test_cancelled_snapshot_and_shutdown_never_fall_back_to_worker_tis(self):
+        from server_macos import _main_thread_dispatcher
+        callbacks = []
+        loop = SimpleNamespace(call_soon_threadsafe=callbacks.append)
+        backend.set_main_thread_dispatch(_main_thread_dispatcher(loop), required=True)
+        with patch.object(backend, "_check_cancel", side_effect=RuntimeError("cancelled")), \
+             patch.object(backend, "_read_keyboard_layout") as read:
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                await asyncio.to_thread(backend._keyboard_layout)
+            callbacks[0]()
+        read.assert_not_called()
+        backend.set_main_thread_dispatch(None, required=True)
+        with patch.object(backend, "_read_keyboard_layout") as read:
+            with self.assertRaisesRegex(RuntimeError, "dispatcher is unavailable"):
+                await asyncio.to_thread(backend._keyboard_layout)
+        read.assert_not_called()
 
 
 class PlatformTests(unittest.TestCase):

@@ -7,6 +7,7 @@ are composed; image-space input is mapped through the exact saved capture transf
 from __future__ import annotations
 
 import atexit
+import ctypes
 import importlib
 import io
 import math
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 
 def __getattr__(name):
@@ -165,16 +167,27 @@ def map_to_desktop(x, y, coord_space="image", which="active"):
 
 
 _INPUT_LOCK = threading.RLock()
+_KEYBOARD_LOCK = threading.RLock()
 _HELD: dict[tuple[str, object], float] = {}
+_HELD_COMBOS: dict[tuple[str, ...], tuple[int, ...]] = {}
 _HOLD_MAX_S = 15.0
 _WATCHDOG: threading.Timer | None = None
 _CANCEL_CHECK = lambda: None
+_MAIN_THREAD_DISPATCH = None
+_MAIN_THREAD_REQUIRED = False
+_MAIN_THREAD_WAIT_S = 3.0
 
 
 def set_cancel_check(check):
     """Install the server's per-request cancellation check (thread-local context)."""
     global _CANCEL_CHECK
     _CANCEL_CHECK = check
+
+
+def set_main_thread_dispatch(dispatch, *, required=False):
+    """Install a callback -> concurrent Future scheduler for the AppKit host."""
+    global _MAIN_THREAD_DISPATCH, _MAIN_THREAD_REQUIRED
+    _MAIN_THREAD_DISPATCH, _MAIN_THREAD_REQUIRED = dispatch, required
 
 
 def _check_cancel():
@@ -214,16 +227,159 @@ _KEYS.update(dict(zip((f"f{i}" for i in range(1, 21)), [122, 120, 99, 118, 96, 9
 _MOD_FLAGS = {55: 1 << 20, 54: 1 << 20, 56: 1 << 17, 60: 1 << 17, 57: 1 << 16,
               58: 1 << 19, 61: 1 << 19, 59: 1 << 18, 62: 1 << 18, 63: 1 << 23}
 _BUTTONS = {"left": 0, "right": 1, "middle": 2, "back": 3, "forward": 4}
+_PRINTABLE_NAMES = {"equal": "=", "plus": "+", "minus": "-", "leftbrace": "[",
+                    "rightbrace": "]", "semicolon": ";", "apostrophe": "'", "grave": "`",
+                    "backslash": "\\", "comma": ",", "dot": ".", "period": ".", "slash": "/"}
+
+
+@lru_cache(maxsize=1)
+def _keyboard_api():
+    """Built-in Text Input Services; no event posting or TCC permission needed."""
+    if sys.platform != "darwin":
+        raise RuntimeError("Keyboard layout resolution requires macOS.")
+    carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+    core = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    for name in ("TISCopyCurrentKeyboardLayoutInputSource", "TISCopyCurrentASCIICapableKeyboardLayoutInputSource"):
+        fn = getattr(carbon, name)
+        fn.argtypes, fn.restype = [], ctypes.c_void_p
+    carbon.TISGetInputSourceProperty.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    carbon.TISGetInputSourceProperty.restype = ctypes.c_void_p
+    carbon.LMGetKbdType.argtypes, carbon.LMGetKbdType.restype = [], ctypes.c_uint8
+    cf.CFDataGetLength.argtypes, cf.CFDataGetLength.restype = [ctypes.c_void_p], ctypes.c_long
+    cf.CFDataGetBytePtr.argtypes, cf.CFDataGetBytePtr.restype = [ctypes.c_void_p], ctypes.c_void_p
+    cf.CFRelease.argtypes, cf.CFRelease.restype = [ctypes.c_void_p], None
+    core.UCKeyTranslate.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_uint16)]
+    core.UCKeyTranslate.restype = ctypes.c_int32
+    property_key = ctypes.c_void_p.in_dll(carbon, "kTISPropertyUnicodeKeyLayoutData").value
+    return carbon, core, cf, property_key
+
+
+def _read_keyboard_layout():
+    # AppKit hosts dispatch this snapshot to their main thread. Apple's
+    # TextInputSources.h also permits serialized worker calls in standalone
+    # non-UI command-line tools; the lock protects that headless fallback.
+    with _KEYBOARD_LOCK:
+        carbon, _core, cf, property_key = _keyboard_api()
+        # For an IME, TIS returns its underlying keyboard layout. A few input
+        # methods expose no uchr data; use the OS's current ASCII-capable layout.
+        for copy in (carbon.TISCopyCurrentKeyboardLayoutInputSource,
+                     carbon.TISCopyCurrentASCIICapableKeyboardLayoutInputSource):
+            source = copy()
+            if not source:
+                continue
+            try:
+                data = carbon.TISGetInputSourceProperty(source, property_key)
+                length = cf.CFDataGetLength(data) if data else 0
+                if length > 0:
+                    return ctypes.string_at(cf.CFDataGetBytePtr(data), length), int(carbon.LMGetKbdType())
+            finally:
+                cf.CFRelease(source)
+    raise RuntimeError("macOS did not provide the current keyboard layout. Select a keyboard input source and retry.")
+
+
+def _keyboard_layout():
+    dispatch = _MAIN_THREAD_DISPATCH
+    if threading.current_thread() is threading.main_thread():
+        return _read_keyboard_layout()
+    if dispatch is None:
+        if _MAIN_THREAD_REQUIRED:
+            raise RuntimeError("The Mac engine's main-thread dispatcher is unavailable; restart computer use.")
+        return _read_keyboard_layout()  # standalone non-UI/headless integration
+    pending = dispatch(_read_keyboard_layout)
+    deadline = time.monotonic() + _MAIN_THREAD_WAIT_S
+    try:
+        while True:
+            _check_cancel()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("The Mac engine's main thread did not answer the keyboard-layout request in time.")
+            try:
+                return pending.result(timeout=min(0.05, remaining))
+            except TimeoutError:
+                if pending.done():
+                    raise  # a native callback error, not a wait timeout
+    finally:
+        # Prevent a delayed callback from running after cancellation/shutdown.
+        pending.cancel()
+
+
+def _layout_character(layout, keyboard_type, keycode, modifiers):
+    """Translate a physical key without touching the user's input/dead-key state."""
+    _carbon, core, _cf, _property = _keyboard_api()
+    dead, length = ctypes.c_uint32(0), ctypes.c_ulong(0)
+    chars = (ctypes.c_uint16 * 255)()
+    # kUCKeyActionDown=0; kUCKeyTranslateNoDeadKeysMask=1. UniCharCount
+    # is unsigned long, not UInt32 (important on both supported 64-bit Macs).
+    error = core.UCKeyTranslate(ctypes.c_char_p(layout), keycode, 0, modifiers,
+        keyboard_type, 1, ctypes.byref(dead), len(chars), ctypes.byref(length), chars)
+    if error:
+        raise RuntimeError(f"macOS keyboard layout translation failed ({error}).")
+    return bytes(chars)[:length.value * 2].decode("utf-16-le")
+
+
+@lru_cache(maxsize=8)
+def _layout_key_map(layout, keyboard_type, command):
+    result = {}
+    # Resolve the base character independently of explicitly requested Shift,
+    # Option and Control. Command is different: Dvorak–QWERTY Command layouts
+    # intentionally switch their key map while Command is down.
+    for modifiers, added in ((0, ()), (2, (56,)), (8, (58,)), (10, (56, 58))):
+        # Keypad keys remain available by their explicit kp* names. They must
+        # not win over e.g. Shift+7 for '/' on a German main keyboard.
+        for keycode in (*range(36), *range(37, 48), 49, 50, 93, 94):
+            text = _layout_character(layout, keyboard_type, keycode, modifiers | int(command))
+            if len(text) == 1 and text.isprintable():
+                result.setdefault(text.lower(), (keycode, added))
+    return result
+
+
+def _keyboard_map(command):
+    # Snapshot every time: switching input sources must invalidate cached maps.
+    return _layout_key_map(*_keyboard_layout(), bool(command))
+
+
+def _combo_names(combo):
+    names = tuple(x.strip().lower() for x in combo.split("+") if x.strip())
+    if not names:
+        raise ValueError("Empty key combination.")
+    return names
+
+
+def _combo_binding(combo):
+    # Aliases and token order must not change which held physical keys are
+    # released. This identity deliberately does not inspect the active layout.
+    parts = []
+    for name in _combo_names(combo):
+        char = _PRINTABLE_NAMES.get(name, name if len(name) == 1 else None)
+        parts.append("char:" + char if char is not None else "key:" + str(_KEYS.get(name, name)))
+    return tuple(sorted(set(parts)))
 
 
 def _keys(combo):
-    names = [x.strip().lower() for x in combo.split("+") if x.strip()]
-    if not names:
-        raise ValueError("Empty key combination.")
-    try:
-        return list(dict.fromkeys(_KEYS[x] for x in names))
-    except KeyError as exc:
-        raise ValueError(f"Unknown key {exc.args[0]!r}; use Command/Option/Control/Shift or a named key.") from exc
+    names = _combo_names(combo)
+    modifiers = [_KEYS[name] for name in names if _KEYS.get(name) in _MOD_FLAGS]
+    command = 55 in modifiers or 54 in modifiers or bool(_flags() & (1 << 20))
+    keys, layout = [], None
+    for name in names:
+        if _KEYS.get(name) in _MOD_FLAGS:
+            continue
+        char = _PRINTABLE_NAMES.get(name, name if len(name) == 1 else None)
+        if char is not None:
+            if layout is None:
+                layout = _keyboard_map(command)
+            if char not in layout:
+                raise ValueError(f"Key {name!r} is not available in the current Mac keyboard layout; use type_text for Unicode text.")
+            code, extra = layout[char]
+            modifiers.extend(extra)
+            keys.append(code)
+        elif name in _KEYS:
+            keys.append(_KEYS[name])
+        else:
+            raise ValueError(f"Unknown key {name!r}; use Command/Option/Control/Shift or a named key.")
+    return list(dict.fromkeys(modifiers + keys))
 
 
 def _flags():
@@ -287,6 +443,9 @@ def _release(key, click_count=1):
             _HELD[key] = since
             _arm_watchdog()
         raise
+    for combo, codes in list(_HELD_COMBOS.items()):
+        if not any(("key", code) in _HELD for code in codes):
+            _HELD_COMBOS.pop(combo, None)
 
 
 def _watchdog_sweep(now=None):
@@ -371,8 +530,13 @@ def mouse_up(x=None, y=None, button="left", coord_space="image", which="active")
 def key_down(combo):
     _input_permission()
     with _INPUT_LOCK:
+        binding = _combo_binding(combo)
+        keys = _HELD_COMBOS.get(binding)
+        if keys is None:
+            keys = tuple(_keys(combo))
+            _HELD_COMBOS[binding] = keys
         try:
-            for key in _keys(combo):
+            for key in keys:
                 _HELD[("key", key)] = time.monotonic()
                 _post_key(key, True)
         finally:
@@ -383,16 +547,22 @@ def key_down(combo):
 
 def key_up(combo):
     with _INPUT_LOCK:
-        for key in reversed(_keys(combo)):
+        binding = _combo_binding(combo)
+        keys = _HELD_COMBOS.get(binding)
+        # Release the original physical keys even if the input source changed
+        # between key_down and key_up. Watchdog/error recovery also retains them.
+        if keys is None:
+            keys = _keys(combo)
+        for key in reversed(keys):
             _release(("key", key))
     return {"up": combo}
 
 
 def key_press(combo, repeat=1):
     _input_permission()
-    keys = _keys(combo)
     repeat = max(1, min(1000, int(repeat)))
     with _INPUT_LOCK:
+        keys = _keys(combo)
         for _ in range(repeat):
             _check_cancel()
             fresh = [key for key in keys if ("key", key) not in _HELD]

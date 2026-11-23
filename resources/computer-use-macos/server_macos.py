@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import atexit
 from contextlib import asynccontextmanager, redirect_stdout
+from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,28 @@ async def _pump_native_run_loop() -> None:
         await asyncio.sleep(0.02)
 
 
+def _main_thread_dispatcher(loop):
+    """Schedule small native snapshots; callers wait on their own worker thread."""
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("The native dispatcher must be initialized on the main thread.")
+
+    def dispatch(callback):
+        pending = Future()
+
+        def run():
+            if not pending.set_running_or_notify_cancel():
+                return
+            try:
+                pending.set_result(callback())
+            except BaseException as exc:
+                pending.set_exception(exc)
+
+        loop.call_soon_threadsafe(run)
+        return pending
+
+    return dispatch
+
+
 def create_app():
     """Construct the HTTP/MCP service without requesting any macOS permissions."""
     global Request, WebSocket
@@ -129,7 +152,12 @@ def create_app():
 
     @asynccontextmanager
     async def lifespan(app):
+        import backend_macos
         stop_watch = watch_parent()
+        on_main = threading.current_thread() is threading.main_thread()
+        if on_main:
+            backend_macos.set_main_thread_dispatch(
+                _main_thread_dispatcher(asyncio.get_running_loop()), required=True)
         atexit.register(_release_input)
         ping = asyncio.create_task(bridge.ping_loop())
         cocoa = asyncio.create_task(_pump_native_run_loop())
@@ -137,6 +165,8 @@ def create_app():
             async with mcp.session_manager.run():
                 yield
         finally:
+            if on_main:
+                backend_macos.set_main_thread_dispatch(None, required=True)
             stop_watch.set()
             ping.cancel()
             cocoa.cancel()

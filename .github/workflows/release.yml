@@ -201,6 +201,9 @@ jobs:
     timeout-minutes: 60
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      # electron-builder otherwise skips even ad-hoc signing on pull requests.
+      # This job uses only identity '-' and has no signing credentials.
+      CSC_FOR_PULL_REQUEST: 'true'
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@v4
