@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { motion } from 'framer-motion'
 import { Check, Loader2, MessageCircleQuestion, Send, X } from 'lucide-react'
 import type { PendingQuestion, QuestionAnswer, QuestionItem } from '@shared/types'
-import { cleanErr } from '../lib'
+import { cleanErr, primaryModifier } from '../lib'
 
 interface Draft {
   selected: string[]
@@ -55,7 +55,10 @@ export function QuestionCard({ question, onSubmit, onCancel }: { question: Pendi
       exit={{ opacity: 0, y: 10 }}
       transition={{ type: 'spring', stiffness: 380, damping: 30 }}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void submit()
+        if (e.key === 'Enter' && primaryModifier(e, window.forge.platform) && !e.altKey) {
+          e.preventDefault()
+          void submit()
+        }
       }}
     >
       <div className="question-head">

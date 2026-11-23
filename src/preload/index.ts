@@ -4,6 +4,12 @@ import type { AgentEvent, ComputerUseStatus, ForgeApi } from '../shared/types'
 const invoke = <T>(channel: string, ...args: unknown[]): Promise<T> => ipcRenderer.invoke(channel, ...args) as Promise<T>
 
 const api: ForgeApi = {
+  onMenuAction: (cb) => {
+    const listener = (_e: unknown, action: 'new-session' | 'settings' | 'toggle-panel'): void => cb(action)
+    ipcRenderer.on('app:menu', listener)
+    ipcRenderer.send('app:menuReady')
+    return () => ipcRenderer.removeListener('app:menu', listener)
+  },
   getSettings: () => invoke('settings:get'),
   updateSettings: (patch) => invoke('settings:update', patch),
   setApiKey: (key) => invoke('apikey:set', key),
@@ -97,6 +103,10 @@ const api: ForgeApi = {
     install: () => invoke('cu:install'),
     start: () => invoke('cu:start'),
     stop: () => invoke('cu:stop'),
+    permissions: () => invoke('cu:permissions'),
+    requestPermission: (kind) => invoke('cu:requestPermission', kind),
+    openPermissionSettings: (kind) => invoke('cu:openPermissionSettings', kind),
+    showPermissionHelper: () => invoke('cu:showPermissionHelper'),
     chromeInfo: () => invoke('cu:chromeInfo'),
     pairStart: () => invoke('cu:pairStart'),
     pairStop: () => invoke('cu:pairStop'),

@@ -1,5 +1,6 @@
 import { isAbsolute, relative, resolve, dirname, sep } from 'node:path'
 import { promises as fs } from 'node:fs'
+import { lexicalPathIdentity } from '../platform/paths'
 
 /** Nearest existing ancestor's real path (follows symlinks/junctions). */
 async function realExisting(p: string): Promise<string> {
@@ -19,7 +20,7 @@ async function realExisting(p: string): Promise<string> {
 }
 
 function inside(root: string, target: string): boolean {
-  const rel = relative(root, target)
+  const rel = relative(lexicalPathIdentity(root), lexicalPathIdentity(target))
   return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel))
 }
 

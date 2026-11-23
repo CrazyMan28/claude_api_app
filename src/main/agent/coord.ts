@@ -1,4 +1,4 @@
-import { resolve } from 'node:path'
+import { canonicalPathIdentity } from '../platform/paths'
 
 function abortError(): Error {
   return Object.assign(new Error('aborted'), { name: 'AbortError' })
@@ -95,10 +95,7 @@ export class RateGate {
   }
 }
 
-const norm = (p: string): string => {
-  const r = resolve(p)
-  return process.platform === 'win32' ? r.toLowerCase() : r
-}
+const norm = canonicalPathIdentity
 
 export interface LeaseHolder {
   /** agent id, or "main:<sessionId>" for a main agent */

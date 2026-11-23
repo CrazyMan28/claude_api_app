@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Copy, Eye, EyeOff, FolderOpen, Globe, KeyRound, Loader2, MonitorPlay, Play, RefreshCw, Square, TriangleAlert } from 'lucide-react'
-import type { ComputerUseChromeInfo, ComputerUsePairing, ComputerUseStatus, PublicSettings } from '@shared/types'
+import type { ComputerUseChromeInfo, ComputerUsePairing, ComputerUseStatus, MacPermissionKind, MacPermissionState, PublicSettings } from '@shared/types'
 import { cleanErr } from '../../lib'
 
 interface Props {
@@ -16,6 +16,10 @@ const STATE_LABEL: Record<ComputerUseStatus['state'], string> = {
   running: 'Running',
   attached: 'Running',
   error: 'Error'
+}
+
+const PERMISSION_LABEL: Record<MacPermissionState, string> = {
+  granted: 'Allowed', denied: 'Not allowed', not_determined: 'Not requested', restricted: 'Restricted by macOS', not_required: 'Not required'
 }
 
 function CopyBtn({ text, label }: { text: string; label: string }) {
@@ -111,6 +115,18 @@ export function ComputerUseSection({ settings, onChange }: Props) {
   const tone = live ? 'ok' : st?.state === 'error' ? 'error' : st?.state === 'installing' || st?.state === 'starting' ? 'running' : ''
   const secondsLeft = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0
   const missing = (st?.prerequisites ?? []).filter((p) => !p.found)
+  const isMac = window.forge.platform === 'darwin'
+  const permissionRows: { kind: MacPermissionKind; label: string; purpose: string; state?: MacPermissionState; installed?: boolean }[] = [
+    { kind: 'screen', label: 'Screen Recording', purpose: 'Screenshots, OCR, and visual checks', state: st?.permissions?.screen },
+    { kind: 'accessibility', label: 'Accessibility', purpose: 'Mouse, keyboard, windows, and application controls', state: st?.permissions?.accessibility },
+    { kind: 'automation-system-events', label: 'System Events', purpose: 'Mission Control and workspaces', state: st?.permissions?.automation.systemEvents },
+    ...(['excel', 'word', 'powerpoint'] as const).map((app) => ({
+      kind: `automation-${app}` as MacPermissionKind,
+      label: app === 'powerpoint' ? 'PowerPoint' : app === 'excel' ? 'Excel' : 'Word',
+      purpose: 'Read, edit, and export documents in the installed Microsoft app',
+      state: st?.permissions?.automation[app], installed: st?.permissions?.applications?.[app]
+    }))
+  ]
 
   return (
     <>
@@ -139,7 +155,7 @@ export function ComputerUseSection({ settings, onChange }: Props) {
             </span>
             <span className="grow" />
             <button className="btn sm" disabled={busy !== null || st?.state === 'installing'} onClick={() => void run('install', () => api.install())}>
-              {busy === 'install' || st?.state === 'installing' ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />} {st?.installed ? 'Reinstall engine' : 'Install engine'}
+              {busy === 'install' || st?.state === 'installing' ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />} {isMac ? 'Check bundled engine' : st?.installed ? 'Reinstall engine' : 'Install engine'}
             </button>
             {live ? (
               <>
@@ -166,7 +182,7 @@ export function ComputerUseSection({ settings, onChange }: Props) {
           {error && <div className="test-result err">{error}</div>}
           {missing.length > 0 && (
             <div className="test-result">
-              <TriangleAlert size={12} style={{ verticalAlign: -2 }} /> Missing on this PC:{' '}
+              <TriangleAlert size={12} style={{ verticalAlign: -2 }} /> Missing on this computer:{' '}
               {missing.map((m) => (
                 <span key={m.name}>
                   <strong>{m.name}</strong> — {m.hint}{' '}
@@ -175,8 +191,7 @@ export function ComputerUseSection({ settings, onChange }: Props) {
             </div>
           )}
           <div className="help">
-            The first start installs the engine into Forge&apos;s own Python environment ({st?.platform === 'win32' ? 'needs Python 3.12+ or uv' : 'needs uv or Python 3.12+; desktop control needs a Wayland session (KDE or Sway) with ydotool'}). It can take a few
-            minutes.{' '}
+            {isMac ? 'The Mac download includes the engine and Python. Enable the permissions below to use desktop control.' : <>The first start installs the engine into Forge&apos;s own Python environment ({st?.platform === 'win32' ? 'needs Python 3.12+ or uv' : 'needs uv or Python 3.12+; desktop control needs a Wayland session (KDE or Sway) with ydotool'}). It can take a few minutes.</>}{' '}
             <button className="link" onClick={() => setShowLog(!showLog)}>
               {showLog ? 'Hide log' : 'Show log'}
             </button>
@@ -188,6 +203,28 @@ export function ComputerUseSection({ settings, onChange }: Props) {
           )}
         </div>
       </section>
+
+      {isMac && <section className="field-group" data-testid="cu-mac-permissions">
+        <h3><KeyRound size={13} /> macOS permissions</h3>
+        <div className="key-card">
+          <p>Allow Forge&apos;s computer-use helper in System Settings → Privacy &amp; Security. macOS asks for each app separately. Your Forge approval mode still applies to every tool call.</p>
+          {!live && <div className="muted">Start Computer use to check the helper&apos;s permissions.</div>}
+          {st?.permissionError && <div className="test-result err">{st.permissionError}</div>}
+          {permissionRows.map((p) => <div className="input-row wrap" key={p.kind} data-testid={`cu-permission-${p.kind}`}>
+            <div className="grow"><strong>{p.label}</strong><div className="muted" style={{ fontSize: 12 }}>{p.purpose}</div>
+              {p.installed === false && <div className="muted">Install Microsoft {p.label} to use its document tools.</div>}
+            </div>
+            <span className={`badge ${p.state === 'granted' ? 'ok' : ''}`}>{p.state ? PERMISSION_LABEL[p.state] : 'Not checked'}</span>
+            {p.state !== 'granted' && p.state !== 'not_required' && <button className="btn sm" disabled={!live || busy !== null || p.installed === false} onClick={() => void run(p.kind, () => api.requestPermission(p.kind))}>Request access</button>}
+            <button className="btn sm" disabled={busy !== null} onClick={() => void run('settings', () => api.openPermissionSettings(p.kind))}>Open settings</button>
+          </div>)}
+          <div className="input-row wrap">
+            <button className="btn sm" disabled={!live || busy !== null} onClick={() => void run('permissions', () => api.permissions())}><RefreshCw size={12} /> Check again</button>
+            <button className="btn sm" onClick={() => void run('helper', () => api.showPermissionHelper())}><FolderOpen size={12} /> Show helper in Finder</button>
+          </div>
+          <div className="help">After changing Screen Recording access, restart Computer use. If macOS lists an older copy after an upgrade, remove that entry and add the helper from this Forge installation.</div>
+        </div>
+      </section>}
 
       <section className="field-group">
         <h3>

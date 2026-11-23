@@ -2,7 +2,9 @@ import { existsSync, promises as fs } from 'node:fs'
 import { createServer } from 'node:net'
 import { delimiter, join } from 'node:path'
 import { randomBytes, createHash } from 'node:crypto'
-import type { ComputerUseChromeInfo, ComputerUseStatus } from '@shared/types'
+import type { ComputerUseChromeInfo, ComputerUsePermissions, ComputerUseStatus, MacPermissionKind } from '@shared/types'
+import { MAC_PERMISSION_KINDS } from '@shared/types'
+import { parseMacPermissions } from './permissions'
 import { commandEnv, killTree, killTreeSync, runProcess, spawnSupervised, type Supervised } from '../agent/exec'
 
 /**
@@ -83,7 +85,7 @@ export async function portOwner(port: number): Promise<{ pid: number; commandLin
     const r = await runProcess('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { cwd, timeoutMs: 10_000 })
     const n = Number(r.stdout.trim().split(/\s+/)[0])
     if (Number.isInteger(n) && n > 0) pid = n
-    else {
+    else if (process.platform === 'linux') {
       const s = await runProcess('ss', ['-ltnpH', `sport = :${port}`], { cwd, timeoutMs: 10_000 })
       const m = /pid=(\d+)/.exec(s.stdout)
       if (m) pid = Number(m[1])
@@ -141,6 +143,7 @@ export async function engineSourceStamp(resourcesDir: string): Promise<string> {
   return hashFiles(resourcesDir, [
     join(engineDir, 'pyproject.toml'),
     join(resourcesDir, 'computer-use-windows', 'requirements-windows.txt'),
+    ...(await sourceFiles(join(resourcesDir, 'computer-use-macos'))),
     ...(await sourceFiles(join(engineDir, 'computer_use_mcp')))
   ])
 }
@@ -154,6 +157,7 @@ export async function engineBuildStamp(resourcesDir: string): Promise<string> {
   return hashFiles(resourcesDir, [
     ...(await sourceFiles(join(resourcesDir, 'computer-use'))),
     ...(await sourceFiles(join(resourcesDir, 'computer-use-windows'))),
+    ...(await sourceFiles(join(resourcesDir, 'computer-use-macos'))),
     ...(await sourceFiles(join(resourcesDir, 'forge-engine')))
   ])
 }
@@ -163,7 +167,9 @@ export async function sourceFiles(dir: string): Promise<string[]> {
   const walk = async (d: string): Promise<void> => {
     const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => [])
     for (const e of entries) {
-      if (e.name === '__pycache__' || e.name.endsWith('.pyc')) continue
+      // Frozen helper contents are covered by its generated, verified manifest. Avoid
+      // rereading hundreds of MB (and bundle symlinks) on each source-stamp check.
+      if (e.name === '__pycache__' || e.name.endsWith('.pyc') || e.name.endsWith('.app')) continue
       const p = join(d, e.name)
       if (e.isDirectory()) await walk(p)
       else if (e.isFile()) out.push(p)
@@ -174,7 +180,7 @@ export async function sourceFiles(dir: string): Promise<string[]> {
 }
 /** Whether a command line is Forge's engine (started through forge_launch.py). */
 export function isForgeEngineCommand(commandLine: string): boolean {
-  return /forge_launch\.py/i.test(commandLine)
+  return /forge_launch\.py/i.test(commandLine) || /(?:^|[\/\\])Forge Computer Use\.app[\/\\]Contents[\/\\]MacOS[\/\\]Forge Computer Use(?:["\s]|$)/.test(commandLine)
 }
 
 export interface EngineConfig {
@@ -213,6 +219,8 @@ export interface EngineOptions {
   /** override for tests: where config.yaml lives (default <dataDir>/computer-use/config) */
   configDir?: string
   fetch?: typeof fetch
+  /** Platform injection for supervisor tests; native execution uses process.platform. */
+  platform?: NodeJS.Platform
 }
 
 export class ComputerUseEngine {
@@ -222,13 +230,22 @@ export class ComputerUseEngine {
   private extensionConnected = false
   private attached = false
   private installing: Promise<void> | null = null
+  private installAbort: AbortController | null = null
   private poll: NodeJS.Timeout | null = null
   private prereqs: ComputerUseStatus['prerequisites'] = []
   private stopping = false
   /** set when the running engine logged that its port was already taken */
   private sawAddrInUse = false
+  private starting: Promise<EngineConfig> | null = null
+  private ending: Promise<void> | null = null
+  private lifecycle = 0
+  private macPermissions: ComputerUsePermissions | null = null
+  private permissionError: string | null = null
+  private build: string | null = null
 
   constructor(private readonly o: EngineOptions) {}
+
+  private get platform(): NodeJS.Platform { return this.o.platform ?? process.platform }
 
   // ------------------------------------------------------------ paths
 
@@ -238,6 +255,9 @@ export class ComputerUseEngine {
   get windowsDir(): string {
     return join(this.o.resourcesDir, 'computer-use-windows')
   }
+  get macDir(): string { return join(this.o.resourcesDir, 'computer-use-macos') }
+  get macHelperApp(): string { return join(this.macDir, 'Forge Computer Use.app') }
+  get macHelper(): string { return join(this.macHelperApp, 'Contents', 'MacOS', 'Forge Computer Use') }
   /** the extension as vendored (Cindro's name and ports) */
   get vendoredExtensionDir(): string {
     return join(this.o.resourcesDir, 'chrome-extension')
@@ -368,10 +388,12 @@ export class ComputerUseEngine {
   }
 
   async isInstalled(): Promise<boolean> {
+    if (this.platform === 'darwin') return existsSync(this.macHelper) && existsSync(join(this.macDir, 'engine-manifest.json'))
     return existsSync(this.venvPython()) && existsSync(this.stampFile)
   }
 
   private async isCurrent(): Promise<boolean> {
+    if (this.platform === 'darwin') return this.isInstalled()
     const s = await fs.readFile(this.stampFile, 'utf8').catch(() => '')
     return s.trim() === (await this.sourceStamp())
   }
@@ -390,13 +412,59 @@ export class ComputerUseEngine {
       url: `http://127.0.0.1:${c.port}/mcp`,
       extensionConnected: this.extensionConnected,
       error: this.error,
-      platform: process.platform,
+      platform: this.platform,
+      runtime: this.platform === 'darwin' ? 'bundled' : 'python',
+      engineBuild: this.build,
+      permissions: this.macPermissions,
+      permissionError: this.permissionError,
       prerequisites: this.prereqs
     }
   }
 
   private async changed(): Promise<void> {
     this.o.onStatus(await this.status())
+  }
+
+  /** Native permission checks belong to the helper, never to Electron's process. */
+  async permissions(kind?: MacPermissionKind): Promise<ComputerUsePermissions | null> {
+    if (this.platform !== 'darwin') return null
+    if (kind && !MAC_PERMISSION_KINDS.includes(kind)) throw new Error('Unknown macOS permission.')
+    if (!this.proc && !this.attached) throw new Error('Start Computer use before checking or requesting its permissions.')
+    const generation = this.lifecycle
+    const cfg = await this.readConfig()
+    if (!cfg.bearer) throw new Error('The computer-use engine has no authentication token.')
+    try {
+      const response = await (this.o.fetch ?? fetch)(`http://127.0.0.1:${cfg.port}/forge-permissions${kind ? `/${kind}` : ''}`, {
+        method: kind ? 'POST' : 'GET', headers: { authorization: `Bearer ${cfg.bearer}` },
+        signal: AbortSignal.timeout(kind ? 60_000 : 2500)
+      })
+      if (!response.ok) throw new Error(`Permission check failed (HTTP ${response.status}). Restart Computer use and try again.`)
+      const permissions = parseMacPermissions(await response.json())
+      if (generation !== this.lifecycle) throw new Error('The engine stopped while checking permissions.')
+      this.macPermissions = permissions
+      this.permissionError = null
+      return this.macPermissions
+    } catch (error) {
+      if (generation === this.lifecycle) {
+        this.macPermissions = null
+        this.permissionError = (error as Error).message
+      }
+      throw error
+    }
+  }
+
+  private async refreshPermissions(): Promise<void> {
+    if (this.platform !== 'darwin') return
+    await this.permissions().catch(() => undefined)
+  }
+
+  private async releaseMacInput(): Promise<void> {
+    if (this.platform !== 'darwin' || (!this.proc && !this.attached)) return
+    const cfg = await this.readConfig()
+    if (!cfg.bearer) return
+    await (this.o.fetch ?? fetch)(`http://127.0.0.1:${cfg.port}/forge-input-release`, {
+      method: 'POST', headers: { authorization: `Bearer ${cfg.bearer}` }, signal: AbortSignal.timeout(2000)
+    }).catch(() => undefined)
   }
 
   private async health(port: number): Promise<{ ok: boolean; extension: boolean }> {
@@ -429,16 +497,21 @@ export class ComputerUseEngine {
 
   private startPolling(port: number): void {
     if (this.poll) return
+    const generation = this.lifecycle
     this.poll = setInterval(() => {
-      void this.health(port).then((h) => {
-        const was = `${this.state}|${this.extensionConnected}`
+      void this.health(port).then(async (h) => {
+        if (generation !== this.lifecycle) return
+        const was = JSON.stringify([this.state, this.extensionConnected, this.macPermissions, this.permissionError])
         this.extensionConnected = h.extension
         if (!h.ok && this.attached) {
           this.attached = false
           this.state = 'stopped'
         }
         if (h.ok && this.state === 'starting') this.state = this.proc ? 'running' : 'attached'
-        if (was !== `${this.state}|${this.extensionConnected}`) void this.changed()
+        if (h.ok) await this.refreshPermissions()
+        else this.macPermissions = null
+        if (generation !== this.lifecycle) return
+        if (was !== JSON.stringify([this.state, this.extensionConnected, this.macPermissions, this.permissionError])) void this.changed()
       })
     }, HEALTH_POLL_MS)
     this.poll.unref?.()
@@ -451,7 +524,8 @@ export class ComputerUseEngine {
 
   /** Linux desktop tools need ydotool + a screenshot tool; Windows needs nothing extra. */
   async checkPrerequisites(): Promise<ComputerUseStatus['prerequisites']> {
-    if (process.platform !== 'linux') return (this.prereqs = [])
+    if (this.platform === 'darwin') return (this.prereqs = [{ name: 'Bundled Mac engine', found: await this.isInstalled(), hint: 'Reinstall the complete Forge app. Development builds: run npm run build:engine:mac first.' }])
+    if (this.platform !== 'linux') return (this.prereqs = [])
     const has = (bin: string): boolean => (process.env.PATH ?? '').split(delimiter).some((d) => d && existsSync(join(d, bin)))
     this.prereqs = [
       { name: 'ydotool', found: has('ydotool'), hint: 'Mouse and keyboard input (install ydotool and run ydotoold).' },
@@ -496,6 +570,7 @@ export class ComputerUseEngine {
   /** Create Forge's venv and install the vendored engine into it (idempotent; reinstalls over an old one). */
   install(): Promise<void> {
     if (this.installing) return this.installing
+    if (this.platform === 'darwin') return this.checkMacBundle()
     this.installing = (async () => {
       this.state = 'installing'
       this.error = null
@@ -544,19 +619,70 @@ export class ComputerUseEngine {
     return this.installing
   }
 
+  private checkMacBundle(): Promise<void> {
+    const generation = this.lifecycle
+    const previous = this.state
+    const live = !!this.proc || this.attached
+    const abort = new AbortController()
+    this.installAbort = abort
+    const active = (): void => { if (abort.signal.aborted || generation !== this.lifecycle) throw new Error('Mac engine check was cancelled.') }
+    this.installing = (async () => {
+      if (!live) { this.state = 'installing'; this.error = null }
+      await this.changed()
+      try {
+        if (!(await this.isInstalled())) throw new Error('The bundled Mac engine is missing. Download and reinstall the complete Intel Mac release. For development, run npm run build:engine:mac.')
+        await fs.access(this.macHelper, 1)
+        await fs.mkdir(this.stateDir, { recursive: true })
+        await this.ensureConfig()
+        active()
+        const env = engineEnv({ venvDir: this.venvDir, configDir: this.configDir, stateDir: this.stateDir })
+        delete env.VIRTUAL_ENV
+        const result = await runProcess(this.macHelper, ['--self-test'], { cwd: this.stateDir, timeoutMs: 30_000, env, replaceEnv: true, signal: abort.signal })
+        active()
+        if (result.exitCode !== 0) throw new Error(`The bundled Mac engine could not start: ${result.stderr.trim().slice(-1000) || 'check the downloaded app and try reinstalling it.'}`)
+        let report: { ok?: boolean; tool_count?: number }
+        try { report = JSON.parse(result.stdout.trim()) } catch { throw new Error('The bundled Mac engine returned an invalid self-test result. Reinstall the complete app.') }
+        if (report.ok !== true || !report.tool_count) throw new Error('The bundled Mac engine could not load its tools. Reinstall the complete app.')
+        this.o.onLog('Bundled Mac engine is ready. Python and Homebrew are not required.')
+        this.state = live ? previous : 'stopped'
+      } catch (error) {
+        if (generation === this.lifecycle && !live) { this.state = 'error'; this.error = (error as Error).message }
+        throw error
+      } finally {
+        this.installing = null
+        if (this.installAbort === abort) this.installAbort = null
+        if (generation === this.lifecycle) await this.changed()
+      }
+    })()
+    return this.installing
+  }
+
   // ------------------------------------------------------------ run
 
   /**
    * Start Forge's engine. A Forge engine left running from before (same token) is reused; anything
    * else on Forge's port (e.g. Cindro's engine) is never used.
    */
-  async start(): Promise<EngineConfig> {
+  start(): Promise<EngineConfig> {
+    if (this.ending) return this.ending.then(() => this.start())
+    if (this.starting) return this.starting
+    if (this.proc || this.attached) return this.readConfig()
+    const generation = ++this.lifecycle
+    const pending = this.startOnce(generation).finally(() => { if (this.starting === pending) this.starting = null })
+    this.starting = pending
+    return pending
+  }
+
+  private async startOnce(generation: number): Promise<EngineConfig> {
+    const active = (): void => { if (generation !== this.lifecycle) throw new Error('Computer-use startup was cancelled.') }
     if (this.proc || this.attached) return this.readConfig()
     this.error = null
     let cfg = await this.ensureConfig()
     await this.checkPrerequisites()
     await this.prepareExtension().catch(() => undefined)
+    active()
     let h = await this.health(cfg.port)
+    active()
     if (!h.ok && !(await portFree(cfg.port))) {
       // Something holds the port but did not answer /health. It may be a Forge engine left over
       // from an earlier run that is slow to answer, or a port that is just being released.
@@ -564,6 +690,7 @@ export class ComputerUseEngine {
         await new Promise((r) => setTimeout(r, 500))
         if (await portFree(cfg.port)) break
         h = await this.health(cfg.port)
+        active()
       }
     }
     if (h.ok && !(await this.isOurs(cfg))) {
@@ -572,6 +699,8 @@ export class ComputerUseEngine {
       if (await portFree(cfg.port)) h = { ok: false, extension: false }
     }
     const build = await engineBuildStamp(this.o.resourcesDir)
+    active()
+    this.build = build
     if (h.ok && (await this.isOurs(cfg)) && (await this.runningBuild(cfg)) !== build) {
       // Forge's own engine, but started by an earlier Forge build: it keeps running whatever code
       // that build had (and the venv would never be reinstalled). Replace it with this build's.
@@ -580,9 +709,12 @@ export class ComputerUseEngine {
       if (await portFree(cfg.port)) h = { ok: false, extension: false }
     }
     if (h.ok) {
-      if (!(await this.isOurs(cfg))) {
+      const authenticated = await this.isOurs(cfg)
+      const actualBuild = await this.runningBuild(cfg)
+      active()
+      if (!authenticated || actualBuild !== build) {
         this.state = 'error'
-        this.error = `Port ${cfg.port} is used by another computer-use engine (not Forge's). Forge does not share Cindro's engine; stop the other one or change "port" in ${this.configFile}.`
+        this.error = `Port ${cfg.port} is used by an engine that is not Forge's current verified build. Stop the other engine or change "port" in ${this.configFile}.`
         this.o.onLog(this.error)
         await this.changed()
         throw new Error(this.error)
@@ -592,6 +724,8 @@ export class ComputerUseEngine {
       this.extensionConnected = h.extension
       this.o.onLog(`Forge's engine is already running on port ${cfg.port}; using it.`)
       this.startPolling(cfg.port)
+      await this.refreshPermissions()
+      active()
       await this.changed()
       return cfg
     }
@@ -613,24 +747,29 @@ export class ComputerUseEngine {
       cfg = await this.setPort(next)
     }
     if (!(await this.isInstalled()) || !(await this.isCurrent())) {
+      active()
       this.o.onLog((await this.isInstalled()) ? 'The bundled engine changed; reinstalling…' : 'Installing the engine…')
       await this.install()
     }
+    active()
     this.state = 'starting'
     await this.changed()
-    const win = process.platform === 'win32'
-    if (!existsSync(this.launcher)) throw new Error(`The engine launcher is missing (${this.launcher}).`)
-    const file = this.venvPython()
-    const args = win ? [this.launcher, join(this.windowsDir, 'server_windows.py')] : [this.launcher]
+    const win = this.platform === 'win32'
+    const mac = this.platform === 'darwin'
+    if (!mac && !existsSync(this.launcher)) throw new Error(`The engine launcher is missing (${this.launcher}).`)
+    const file = mac ? this.macHelper : this.venvPython()
+    const args = mac ? [] : win ? [this.launcher, join(this.windowsDir, 'server_windows.py')] : [this.launcher]
     await fs.mkdir(this.stateDir, { recursive: true })
+    active()
     const env = engineEnv({ venvDir: this.venvDir, configDir: this.configDir, stateDir: this.stateDir, build })
+    if (mac) delete env.VIRTUAL_ENV
     this.o.onLog(`Starting the engine on 127.0.0.1:${cfg.port}…`)
     this.sawAddrInUse = false
     const onLine = (l: string): void => {
       if (isAddrInUse(l)) this.sawAddrInUse = true
       this.o.onLog(l)
     }
-    const sup = spawnSupervised(file, args, { cwd: win ? this.windowsDir : this.venvDir, env }, {
+    const sup = spawnSupervised(file, args, { cwd: mac ? this.stateDir : win ? this.windowsDir : this.venvDir, env }, {
       stdout: (d) => d.split(/\r?\n/).filter(Boolean).forEach(onLine),
       stderr: (d) => d.split(/\r?\n/).filter(Boolean).forEach(onLine)
     })
@@ -655,10 +794,14 @@ export class ComputerUseEngine {
     const deadline = Date.now() + START_TIMEOUT_MS
     while (Date.now() < deadline && this.proc === sup) {
       const hh = await this.health(cfg.port)
-      if (hh.ok) {
+      active()
+      if (hh.ok && (await this.runningBuild(cfg)) === build && (await this.isOurs(cfg))) {
+        active()
         this.state = 'running'
         this.extensionConnected = hh.extension
         this.startPolling(cfg.port)
+        await this.refreshPermissions()
+        active()
         await this.changed()
         return cfg
       }
@@ -691,8 +834,19 @@ export class ComputerUseEngine {
     for (let i = 0; i < 20 && !(await portFree(port)); i++) await new Promise((r) => setTimeout(r, 250))
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.ending) return this.ending
+    ++this.lifecycle
+    this.installAbort?.abort()
+    this.starting = null
+    const pending = this.stopOnce().finally(() => { if (this.ending === pending) this.ending = null })
+    this.ending = pending
+    return pending
+  }
+
+  private async stopOnce(): Promise<void> {
     this.stopPolling()
+    await this.releaseMacInput()
     if (this.attached) {
       // not ours: just stop using it
       this.attached = false
@@ -707,11 +861,16 @@ export class ComputerUseEngine {
     }
     this.state = 'stopped'
     this.extensionConnected = false
+    this.macPermissions = null
+    this.permissionError = null
     await this.changed()
   }
 
   /** Synchronous best effort for app quit. */
   dispose(): void {
+    ++this.lifecycle
+    this.installAbort?.abort()
+    this.starting = null
     this.stopPolling()
     if (this.proc) {
       this.stopping = true
@@ -738,6 +897,7 @@ export function engineEnv(o: { venvDir: string; configDir: string; stateDir: str
     FORGE_PARENT_PID: String(process.pid)
   })
   delete env.PYTHONPATH
+  delete env.PYTHONHOME
   // a Cindro agent session's variables must not leak into Forge's engine
   for (const k of Object.keys(env)) if (/^JARVIS_/.test(k) && k !== 'JARVIS_CONFIG_DIR') delete env[k]
   return env

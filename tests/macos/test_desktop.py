@@ -1,0 +1,197 @@
+"""Portable tests of Mac geometry and native input lifecycle; no GUI mocks-as-parity.
+
+These protect math/protocol/safety behavior. Actual Quartz/AX/TCC calls are covered
+by the real-Mac acceptance checklist, not claimed as exercised by this suite.
+"""
+import io
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "resources/computer-use-macos"))
+sys.path.insert(0, str(ROOT / "resources/computer-use"))
+
+from PIL import Image
+from computer_use_mcp import screen
+import backend_macos as backend
+import mac_platform as platform
+
+
+class GeometryTests(unittest.TestCase):
+    def setUp(self):
+        self.outputs = [backend.Output("LEFT", -100, -20, 100, 100, 1),
+                        backend.Output("RETINA", 0, 0, 100, 100, 2)]
+        self.info = backend.SessionInfo(outputs=self.outputs)
+        self.capture = lambda o: Image.new("RGB", (int(o.w * o.scale), int(o.h * o.scale)),
+                                           "red" if o.name == "LEFT" else "blue")
+
+    def test_mixed_retina_and_negative_origin_use_uniform_point_plane(self):
+        image = backend.compose_capture(self.outputs, screen.Rect(-100, -20, 200, 120), self.capture, 2)
+        self.assertEqual(image.size, (400, 240))
+        self.assertEqual(image.getpixel((50, 50)), (255, 0, 0))
+        self.assertEqual(image.getpixel((250, 100)), (0, 0, 255))
+        self.assertEqual(image.getpixel((250, 10)), (0, 0, 0))  # monitor-layout dead zone
+
+    def test_region_crossing_displays_crops_before_compositing(self):
+        image = backend.compose_capture(self.outputs, screen.Rect(-20, 20, 40, 20), self.capture)
+        self.assertEqual(image.size, (40, 20))
+        self.assertEqual(image.getpixel((19, 10)), (255, 0, 0))
+        self.assertEqual(image.getpixel((20, 10)), (0, 0, 255))
+
+    def test_invalid_capture_and_empty_region_fail(self):
+        with self.assertRaises(ValueError):
+            backend.compose_capture(self.outputs, screen.Rect(0, 0, 0, 20), self.capture)
+        with self.assertRaises(ValueError):
+            backend.compose_capture(self.outputs, screen.Rect(300, 0, 20, 20), self.capture)
+
+    def test_image_transform_checks_layout_age_and_bounds(self):
+        shot = {"origin": (-100, -20), "scale": 2, "image_w": 400, "image_h": 240,
+                "session_kind": "macos", "taken_at": time.time(),
+                "display_layout": backend.layout_signature(self.outputs)}
+        with patch.object(backend, "get_session", return_value=self.info), \
+             patch.object(screen.session, "get_session", return_value=self.info), \
+             patch.object(screen, "LAST_SHOT", shot):
+            self.assertEqual(backend.map_to_desktop(250, 100), (25, 30))
+            with self.assertRaises(ValueError):
+                backend.map_to_desktop(401, 100)
+            with self.assertRaises(RuntimeError):
+                backend.map_to_desktop(250, 10)  # dead zone between displays
+            shot["taken_at"] = time.time() - 180
+            with self.assertRaisesRegex(RuntimeError, "older"):
+                backend.map_to_desktop(250, 100)
+            shot["taken_at"] = time.time()
+            self.outputs[0].scale = 2
+            with self.assertRaisesRegex(RuntimeError, "layout changed"):
+                backend.map_to_desktop(250, 100)
+
+    def test_screenshot_metadata_is_exact_after_resize(self):
+        with patch.object(backend, "get_session", return_value=self.info), \
+             patch.object(backend, "_capture_permission"), \
+             patch.object(backend, "_capture_display", side_effect=self.capture), \
+             patch.object(backend, "_cursor_pos", return_value=(20, 30)):
+            png, meta = backend.take_screenshot(max_width=300)
+        self.assertEqual(Image.open(io.BytesIO(png)).size, (300, 180))
+        self.assertEqual(meta["scale"], 1.5)
+        self.assertEqual(meta["captured_rect"], {"x": -100, "y": -20, "w": 200, "h": 120})
+        self.assertEqual(screen.LAST_SHOT["origin"], (-100, -20))
+
+
+class InputTests(unittest.TestCase):
+    def setUp(self):
+        backend._HELD.clear()
+        backend.set_cancel_check(lambda: None)
+        self.permission = patch.object(backend, "_input_permission")
+        self.permission.start()
+        self.timer = patch.object(backend, "_arm_watchdog")
+        self.timer.start()
+
+    def tearDown(self):
+        backend._HELD.clear()
+        backend.set_cancel_check(lambda: None)
+        self.permission.stop()
+        self.timer.stop()
+
+    def test_mac_ansi_letter_codes_and_modifiers_are_distinct(self):
+        expected = {"a": 0, "b": 11, "c": 8, "d": 2, "e": 14, "f": 3, "g": 5,
+                    "h": 4, "i": 34, "j": 38, "k": 40, "l": 37, "m": 46,
+                    "n": 45, "o": 31, "p": 35, "q": 12, "r": 15, "s": 1,
+                    "t": 17, "u": 32, "v": 9, "w": 13, "x": 7, "y": 16, "z": 6}
+        for letter, code in expected.items():
+            self.assertEqual(backend._keys(letter), [code], letter)
+        self.assertEqual(backend._keys("cmd+shift+equal"), [55, 56, 24])
+        self.assertNotEqual(backend._keys("ctrl+c"), backend._keys("cmd+c"))
+
+    def test_modifier_flags_do_not_add_duplicate_left_right_bits(self):
+        backend._HELD.update({("key", 55): 0, ("key", 54): 0})
+        self.assertEqual(backend._flags(), 1 << 20)
+
+    def test_key_press_preserves_preexisting_hold_and_releases_new_keys(self):
+        backend._HELD[("key", 59)] = 0
+        events = []
+        with patch.object(backend, "_post_key", side_effect=lambda k, d: events.append((k, d, backend._flags()))):
+            backend.key_press("cmd+c")
+        self.assertEqual([(k, d) for k, d, _ in events], [(55, True), (8, True), (8, False), (55, False)])
+        self.assertEqual(set(backend._HELD), {("key", 59)})
+        self.assertEqual(events[1][2], (1 << 20) | (1 << 18))
+
+    def test_failed_release_remains_tracked_for_recovery(self):
+        backend._HELD[("key", 55)] = 1
+        with patch.object(backend, "_post_key", side_effect=RuntimeError("post failed")):
+            result = backend.release_all()
+        self.assertEqual(result["released"], 0)
+        self.assertEqual(result["errors"], ["post failed"])
+        self.assertIn(("key", 55), backend._HELD)
+
+    def test_drag_releases_button_when_native_move_fails(self):
+        events = []
+        with patch.object(backend, "map_to_desktop", side_effect=lambda x, y, *_: (x, y)), \
+             patch.object(backend, "_cursor_pos", return_value=(0, 0)), \
+             patch.object(backend, "_move_abs", side_effect=[None, RuntimeError("display unplugged")]), \
+             patch.object(backend, "_mouse_event", side_effect=lambda b, d, *_: events.append((b, d))):
+            with self.assertRaisesRegex(RuntimeError, "unplugged"):
+                backend.drag_smooth(0, 0, 10, 10, steps=2, jitter=0)
+        self.assertEqual(events, [("left", True), ("left", False)])
+        self.assertEqual(backend._HELD, {})
+
+    def test_cancelled_hold_releases_button_and_modifiers(self):
+        events = []
+        def cancel():
+            if ("button", "left") in backend._HELD:
+                raise RuntimeError("cancelled")
+        backend.set_cancel_check(cancel)
+        with patch.object(backend, "_cursor_pos", return_value=(0, 0)), \
+             patch.object(backend, "_post_key"), \
+             patch.object(backend, "_mouse_event", side_effect=lambda b, d, *_: events.append((b, d))):
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                backend.click_ex(modifiers="shift", hold_ms=1000)
+        self.assertEqual(events, [("left", True), ("left", False)])
+        self.assertEqual(backend._HELD, {})
+
+    def test_watchdog_only_releases_expired_entries(self):
+        backend._HELD.update({("key", 55): 0, ("button", "left"): 9})
+        with patch.object(backend, "_post_key"), patch.object(backend, "_mouse_event"):
+            backend._watchdog_sweep(16)
+        self.assertEqual(set(backend._HELD), {("button", "left")})
+
+
+class PlatformTests(unittest.TestCase):
+    def test_clipboard_table_round_trip_preserves_tabs_quotes_newlines_unicode(self):
+        rows = [["Hello\tworld", 'a"b', "line1\nline2", "你好"], ["", "42", "=SUM(A1:A2)", "😀"]]
+        self.assertEqual(platform.tsv_to_rows(platform.rows_to_tsv(rows)), rows)
+        self.assertIn("&lt;script&gt;", platform.rows_to_html([["<script>"]]))
+
+    def test_space_alias_survives_reorder_but_not_deleted_space(self):
+        def managed(order):
+            return [{"Display Identifier": "Main", "Current Space": {"id64": 2},
+                     "Spaces": [{"id64": i, "type": 0} for i in order]}]
+        aliases = {"Main:2": "Research", "Main:99": "Deleted"}
+        rows = platform._space_rows(managed([2, 1]), aliases)
+        self.assertEqual(rows[0]["name"], "Research")
+        self.assertEqual(rows[0]["num"], 1)
+        self.assertTrue(rows[0]["focused"])
+        self.assertEqual(rows[1]["name"], "Desktop 2")
+        with tempfile.TemporaryDirectory() as state, patch.dict(os.environ, {"FORGE_CU_STATE_DIR": state}), \
+             patch.object(backend, "get_session"), patch.object(platform, "_managed_spaces", return_value=managed([1, 2])):
+            platform._save_aliases(aliases)
+            platform.list_workspaces()
+            self.assertEqual(platform._aliases(), {"Main:2": "Research"})
+
+    def test_host_desktop_reset_inventory_is_empty(self):
+        with patch.object(backend, "in_sandbox", return_value=False), patch.object(platform, "_host_windows") as host:
+            self.assertEqual(platform.list_windows("agent"), [])
+            self.assertEqual(platform.list_windows("sway"), [])
+            host.assert_not_called()
+
+    def test_app_matching_rejects_ambiguous_substrings(self):
+        apps = [{"id": "a", "name": "Google Chrome"}, {"id": "b", "name": "Google Chrome Canary"}]
+        self.assertEqual(platform.match_app("Google Chrome", apps), apps[0])
+        self.assertIsNone(platform.match_app("Google", apps))
+
+
+if __name__ == "__main__":
+    unittest.main()

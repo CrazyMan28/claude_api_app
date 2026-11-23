@@ -254,9 +254,21 @@ export interface ComputerUseSettings {
 
 export type ComputerUseState = 'not_installed' | 'installing' | 'stopped' | 'starting' | 'running' | 'attached' | 'error'
 
+export const MAC_PERMISSION_KINDS = ['accessibility', 'screen', 'automation-excel', 'automation-word', 'automation-powerpoint', 'automation-system-events'] as const
+export type MacPermissionKind = typeof MAC_PERMISSION_KINDS[number]
+export type MacPermissionState = 'granted' | 'denied' | 'not_determined' | 'restricted' | 'not_required'
+/** Reported by the native helper itself, whose permissions can differ from Electron's. */
+export interface ComputerUsePermissions {
+  owner: string
+  accessibility: MacPermissionState
+  screen: MacPermissionState
+  automation: { excel: MacPermissionState; word: MacPermissionState; powerpoint: MacPermissionState; systemEvents: MacPermissionState }
+  applications?: { excel: boolean; word: boolean; powerpoint: boolean }
+}
+
 export interface ComputerUseStatus {
   state: ComputerUseState
-  /** the venv exists and the engine package is installed */
+  /** the bundled helper is present, or the Python engine is installed */
   installed: boolean
   /** Forge started the engine itself (false when attached to one already running, e.g. Cindro's) */
   ownProcess: boolean
@@ -266,6 +278,10 @@ export interface ComputerUseStatus {
   extensionConnected: boolean
   error: string | null
   platform: string
+  runtime?: 'bundled' | 'python'
+  engineBuild?: string | null
+  permissions?: ComputerUsePermissions | null
+  permissionError?: string | null
   /** Linux helper programs the desktop tools need, and whether each was found */
   prerequisites: { name: string; found: boolean; hint: string }[]
 }
@@ -282,6 +298,10 @@ export interface ComputerUseApi {
   install(): Promise<ComputerUseStatus>
   start(): Promise<ComputerUseStatus>
   stop(): Promise<ComputerUseStatus>
+  permissions(): Promise<ComputerUsePermissions | null>
+  requestPermission(kind: MacPermissionKind): Promise<ComputerUsePermissions>
+  openPermissionSettings(kind: MacPermissionKind): Promise<void>
+  showPermissionHelper(): Promise<void>
   chromeInfo(): Promise<ComputerUseChromeInfo>
   pairStart(): Promise<ComputerUsePairing>
   pairStop(): Promise<void>
@@ -719,6 +739,7 @@ export interface ApiKeyTestResult {
 }
 
 export interface ForgeApi {
+  onMenuAction?(cb: (action: 'new-session' | 'settings' | 'toggle-panel') => void): () => void
   getSettings(): Promise<PublicSettings>
   updateSettings(patch: Partial<Settings>): Promise<PublicSettings>
   /** legacy single-key API: saves to the default profile (creating one) */

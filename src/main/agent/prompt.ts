@@ -40,6 +40,9 @@ const STRATEGY_NOTES: Record<WorkStrategy, (i: SubagentPromptInfo, dir: string |
 export function systemPrompt(opts: PromptOptions): string {
   const shell = opts.platform === process.platform ? shellName() : opts.platform === 'win32' ? 'PowerShell' : 'bash'
   const os = opts.platform === 'win32' ? 'Windows' : opts.platform === 'darwin' ? 'macOS' : 'Linux'
+  const platformNote = opts.platform === 'darwin'
+    ? 'macOS commands use /bin/bash, not the interactive zsh shell. System utilities are BSD variants: do not assume GNU-only flags (for example sed -i needs a backup-extension argument). Quote paths containing spaces. Native application shortcuts use Command (cmd), with Option and Control remaining distinct.'
+    : null
   const skills = skillsSection(opts.skills)
 
   if (opts.subagent) {
@@ -47,6 +50,7 @@ export function systemPrompt(opts: PromptOptions): string {
     return [
       `You are a subagent (id ${s.id}, nesting depth ${s.depth}) working for ${s.parentLabel} inside the Forge desktop app.${s.customName ? ` You run as the "${s.customName}" agent.` : ''}`,
       `Project root for your tools: ${opts.projectDir}. All paths are relative to it and you cannot access files outside it. Operating system: ${os}. Commands run with ${shell}.`,
+      platformNote,
       STRATEGY_NOTES[s.strategy](s, opts.projectDir),
       [
         'How to work:',
@@ -66,7 +70,8 @@ export function systemPrompt(opts: PromptOptions): string {
 
   const base = [
     "You are Forge, an expert software engineering agent running in a desktop app on the user's computer. You work directly in the user's project through tools and talk to the user through this chat.",
-    `Operating system: ${os}. Commands run with ${shell}.`
+    `Operating system: ${os}. Commands run with ${shell}.`,
+    ...(platformNote ? [platformNote] : [])
   ]
   if (!opts.projectDir) {
     return [

@@ -1,0 +1,19 @@
+# Intel Python 3.12 runtime; build with --only-binary so an SDK on a newer runner
+# cannot silently compile a dependency that no longer runs on macOS 13.
+# The packaged engine-manifest.json records every resolved transitive version.
+mcp==1.26.0
+fastapi==0.115.14
+uvicorn==0.34.3
+websockets==15.0.1
+PyYAML==6.0.2
+Pillow==11.3.0
+pyobjc-core==11.1
+pyobjc-framework-Cocoa==11.1
+pyobjc-framework-Quartz==11.1
+pyobjc-framework-ApplicationServices==11.1
+pyobjc-framework-Vision==11.1
+pyobjc-framework-ScreenCaptureKit==11.1
+pyobjc-framework-CoreMedia==11.1
+# Build-only packages; PyInstaller is not imported by the shipped engine.
+pyinstaller==6.17.0
+macholib==1.16.3

@@ -9,3 +9,6 @@ e2e/screenshots/
 mobile/www/
 resources/**/__pycache__/
 resources/**/*.pyc
+resources/computer-use-macos/Forge Computer Use.app/
+resources/computer-use-macos/engine-manifest.json
+tests/macos/__pycache__/

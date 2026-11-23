@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process'
 import { existsSync, promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join, resolve } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { randomInt } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
 import { PAIR_PORT } from './engine'
+import { canonicalPathIdentity } from '../platform/paths'
 
 /**
  * One-paste Chrome pairing, compatible with the extension's Options → "Pair with a code".
@@ -107,8 +108,20 @@ function which(bin: string): string | null {
 }
 
 /** Installed Chromium-family browser (Chrome first, then Edge/Brave/Chromium), or null. */
-export function findChromium(): string | null {
-  if (process.platform === 'win32') {
+export function findChromium(platform = process.platform, home = homedir(), exists: (path: string) => boolean = existsSync): string | null {
+  if (platform === 'darwin') {
+    const browsers = [
+      ['Google Chrome.app', 'Google Chrome'], ['Microsoft Edge.app', 'Microsoft Edge'],
+      ['Brave Browser.app', 'Brave Browser'], ['Chromium.app', 'Chromium']
+    ]
+    for (const [bundle, executable] of browsers) {
+      for (const root of ['/Applications', join(home, 'Applications')]) {
+        const path = join(root, bundle!, 'Contents', 'MacOS', executable!)
+        if (exists(path)) return path
+      }
+    }
+  }
+  if (platform === 'win32') {
     const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean) as string[]
     const rel = [join('Google', 'Chrome', 'Application', 'chrome.exe'), join('Microsoft', 'Edge', 'Application', 'msedge.exe'), join('BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')]
     for (const r of rel) for (const root of roots) if (existsSync(join(root, r))) return join(root, r)
@@ -125,8 +138,13 @@ export function findChromium(): string | null {
 export function openExtensionsPage(): boolean {
   const exe = findChromium()
   if (!exe) return false
-  const url = exe.toLowerCase().includes('msedge') || exe.includes('microsoft-edge') ? 'edge://extensions' : 'chrome://extensions'
-  const child = spawn(exe, [url], { detached: true, stdio: 'ignore' })
+  const url = /msedge|microsoft[ -]edge/i.test(exe) ? 'edge://extensions' : 'chrome://extensions'
+  // LaunchServices reuses the browser's running application; spawning its binary can fail
+  // when another browser instance owns the profile lock.
+  const bundle = process.platform === 'darwin' ? /^(.+\.app)\/Contents\/MacOS\//.exec(exe)?.[1] : undefined
+  const child = bundle
+    ? spawn('/usr/bin/open', ['-a', bundle, url], { detached: true, stdio: 'ignore' })
+    : spawn(exe, [url], { detached: true, stdio: 'ignore' })
   child.on('error', () => undefined)
   child.unref()
   return true
@@ -148,7 +166,8 @@ function browserDataDirs(): { browser: string; dir: string }[] {
     return [
       { browser: 'Chrome', dir: join(a, 'Google', 'Chrome') },
       { browser: 'Edge', dir: join(a, 'Microsoft Edge') },
-      { browser: 'Brave', dir: join(a, 'BraveSoftware', 'Brave-Browser') }
+      { browser: 'Brave', dir: join(a, 'BraveSoftware', 'Brave-Browser') },
+      { browser: 'Chromium', dir: join(a, 'Chromium') }
     ]
   }
   return [
@@ -159,10 +178,7 @@ function browserDataDirs(): { browser: string; dir: string }[] {
   ]
 }
 
-const samePath = (a: string, b: string): boolean => {
-  const n = (x: string): string => resolve(x).replace(/[\/]+$/, '')
-  return process.platform === 'win32' ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b)
-}
+const samePath = (a: string, b: string): boolean => canonicalPathIdentity(a) === canonicalPathIdentity(b)
 
 /**
  * Where (browser + profile) the unpacked extension in `extensionDir` is registered, read from each

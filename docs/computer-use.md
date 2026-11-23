@@ -78,6 +78,10 @@ Forge's computer use is fully isolated, so Forge and Cindro can be installed on 
 
 Platform requirements:
 
+- **macOS (Intel, 13+):** the download includes the engine runtime. Grant Screen Recording and
+  Accessibility in Settings → Computer use, then grant Automation for the applications you use.
+  Permission status is checked by the helper that performs the operation. See [Mac setup](macos.md).
+
 - **Linux:** desktop control needs a Wayland session (KDE or Sway), `ydotool` with `ydotoold` running, and
   `grim` or `spectacle`. Settings lists anything missing.
 - **Windows:** needs Python 3.12+ or `uv`. The Windows dependencies (`pywin32`, `mss`, `uiautomation`, …) are

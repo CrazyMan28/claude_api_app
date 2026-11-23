@@ -37,14 +37,14 @@ const webUrl = `http://127.0.0.1:${web.address().port}/`
 
 const app = await electron.launch({
   executablePath: electronPath,
-  args: [join(root, 'out/main/index.js'), '--password-store=basic', '--no-sandbox'],
+  args: [join(root, 'out/main/index.js'), ...(process.platform === 'linux' ? ['--password-store=basic', '--no-sandbox'] : [])],
   env: {
     ...process.env,
     FORGE_USER_DATA: userData,
     FORGE_API_BASE_URL: `http://127.0.0.1:${mock.port}`,
     FORGE_E2E_PROJECT_DIR: project,
     FORGE_E2E_REMOTE_LOOPBACK: '1',
-    ...(process.platform === 'win32' ? {} : { FORGE_E2E_TEST_KEYSTORE: '1' })
+    ...(process.platform === 'linux' ? { FORGE_E2E_TEST_KEYSTORE: '1' } : {})
   }
 })
 const pc = await app.firstWindow()
@@ -56,7 +56,7 @@ function findChromium() {
   const base = process.env.PLAYWRIGHT_BROWSERS_PATH
   if (base && existsSync(base)) {
     for (const d of readdirSync(base).filter((x) => /^chromium-\d+$/.test(x))) {
-      for (const p of ['chrome-linux/chrome', 'chrome-linux64/chrome', 'chrome-win/chrome.exe']) if (existsSync(join(base, d, p))) return { executablePath: join(base, d, p) }
+      for (const p of ['chrome-linux/chrome', 'chrome-linux64/chrome', 'chrome-win/chrome.exe', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium', 'chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing']) if (existsSync(join(base, d, p))) return { executablePath: join(base, d, p) }
     }
   }
   return { channel: 'chrome' } // preinstalled on GitHub runners
@@ -83,7 +83,7 @@ try {
   await pc.keyboard.press('Escape')
   await pc.click('.chip:has-text("Choose project folder")')
   await pc.waitForSelector(`.chip:has-text("${basename(project)}")`)
-  await pc.click('button[title="Settings (Ctrl+,)"]')
+  await pc.click('button[title^="Settings ("]')
   await pc.click('.settings-tab[data-tab="phone"]')
   await pc.click('[aria-label="toggle phone access"]')
   await pc.waitForSelector('.remote-status.ok', { timeout: 15000 })
@@ -132,7 +132,7 @@ try {
   step('phone sent the message, streamed the reply and approved the file write')
 
   // --- phone: changes panel as a bottom sheet
-  await phone.click('button[title="Toggle side panel (Ctrl+B)"]')
+  await phone.click('button[title^="Toggle side panel ("]')
   await phone.waitForSelector('.mobile-sheet .file-row:has-text("hello.py")', { timeout: 15000 })
   await phone.waitForTimeout(500)
   await phone.screenshot({ path: join(shots, 'm05-phone-changes.png') })
@@ -170,7 +170,7 @@ try {
   await phone.fill('.composer textarea', 'Delegate a review of hello.py')
   await phone.click('.send-btn')
   await phone.waitForSelector('text=The subagent says hello.py looks correct.', { timeout: 20000 })
-  await phone.click('button[title="Toggle side panel (Ctrl+B)"]')
+  await phone.click('button[title^="Toggle side panel ("]')
   await phone.click('.mobile-sheet .tab:has-text("Subagents")')
   await phone.waitForSelector('.mobile-sheet .agent-row:has-text("Review hello.py")')
   await phone.click('.mobile-sheet .agent-row:has-text("Review hello.py")')
@@ -230,13 +230,13 @@ try {
 
   // --- phone settings, then revoke from the PC
   await openDrawer()
-  await phone.click('button[title="Settings (Ctrl+,)"]')
+  await phone.click('button[title^="Settings ("]')
   await phone.waitForSelector('.modal:has-text("Connected PC")')
   await phone.waitForTimeout(400)
   await phone.screenshot({ path: join(shots, 'm08-phone-settings.png') })
   await phone.keyboard.press('Escape')
 
-  await pc.click('button[title="Settings (Ctrl+,)"]')
+  await pc.click('button[title^="Settings ("]')
   await pc.click('.settings-tab[data-tab="phone"]')
   await pc.click('.device-row button[title="Remove this phone"]')
   await phone.waitForSelector('.pair-screen:has-text("removed")', { timeout: 15000 })

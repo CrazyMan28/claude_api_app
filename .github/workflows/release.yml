@@ -1,8 +1,8 @@
-name: Build & release (Windows + Linux + Android)
+name: Build & release (Windows + Linux + macOS + Android)
 
 on:
   push:
-    branches: [main, 'claude/**']
+    branches: [main, 'claude/**', 'codex/**']
   pull_request:
   workflow_dispatch:
 
@@ -39,7 +39,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cat > notes.md <<'NOTES'
-          Forge — a Windows and Linux desktop coding agent (with an Android companion app) that calls the Anthropic Messages API directly with your own API key.
+          Forge — a Windows, Linux and macOS desktop coding agent (with an Android companion app) that calls the Anthropic Messages API directly with your own API key.
 
           **Downloads**
           - `Forge-Setup-1.0.${{ github.run_number }}.exe` — installer (recommended)
@@ -48,9 +48,14 @@ jobs:
           - `Forge-1.0.${{ github.run_number }}-x86_64.AppImage` — Linux, runs on most distros (`chmod +x` it, then run it)
           - `Forge-1.0.${{ github.run_number }}-amd64.deb` — Linux, Debian/Ubuntu package (`sudo apt install ./Forge-1.0.${{ github.run_number }}-amd64.deb`)
 
-          - `Forge-Android-1.0.${{ github.run_number }}.apk` — Forge for Android: pair it with Forge on your Windows or Linux PC (Settings → Phone) over Tailscale
+          - `Forge-1.0.${{ github.run_number }}-mac-x64.dmg` — macOS 13+, Intel (including the 2019 Mac), drag Forge into Applications
+          - `Forge-1.0.${{ github.run_number }}-mac-x64.zip` — the same Intel Mac app in a ZIP
+          - `Forge-mac-x64-SHA256SUMS.txt` — checksums for the Mac downloads
+
+          - `Forge-Android-1.0.${{ github.run_number }}.apk` — Forge for Android: pair it with Forge on your Windows/Linux PC or Mac (Settings → Phone) over Tailscale
 
           The executables are not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info → Run anyway**.
+          The Mac app bundles its computer-use runtime; no separate Python or Homebrew is needed. It is ad-hoc signed without an Apple Developer ID or notarization. After the first launch attempt, use **System Settings → Privacy & Security → Open Anyway**, then grant Accessibility and Screen Recording when enabling computer use. Native Office tools require Office for Mac and per-app Automation approval.
           To install the APK, open it on your phone and allow installs from your browser/files app when Android asks.
 
           NOTES
@@ -188,6 +193,78 @@ jobs:
           if-no-files-found: ignore
           retention-days: ${{ env.SCREENSHOT_RETENTION_DAYS }}
 
+  build-macos:
+    needs: [create-release]
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
+    # Do not use macos-latest: it is ARM and cannot validate the 2019 Intel target.
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: resources/computer-use-macos/requirements-macos.lock
+      - run: npm ci
+      - name: Set version
+        run: npm version "1.0.${{ github.run_number }}" --no-git-tag-version --allow-same-version
+      - name: Build the self-contained Intel computer-use helper
+        run: npm run build:engine:mac
+      - run: npm run typecheck
+      - name: Unit tests (macOS paths, shell, processes and agent features)
+        run: npm test
+      - name: Native backend contract tests
+        run: .tmp/macos-engine/venv/bin/python -m unittest discover -s tests/macos -p 'test_*.py'
+      - run: npm run build
+      - name: UI end-to-end test (real macOS Keychain)
+        run: node e2e/ui.e2e.mjs
+      - name: Android companion against the Mac host
+        run: |
+          npm run build:mobile
+          node e2e/mobile.e2e.mjs
+      - name: Package Intel DMG and ZIP (ad-hoc signing, no credentials)
+        run: npx electron-builder --mac --x64 --publish never
+      - name: Verify bundled architecture, minimum OS, signatures and integrity
+        run: python3 build/macos/verify_artifacts.py
+      - name: Smoke-test packaged Forge and real Keychain
+        run: node e2e/packaged-smoke.mjs
+      - name: Verify the bundled engine without system Python or desktop permission
+        run: node e2e/packaged-engine.e2e.mjs
+      - name: Packaged background-job, close/reopen and shutdown tests
+        run: node e2e/packaged-jobs.e2e.mjs
+      - name: Attach Intel downloads to the release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v1.0.${{ github.run_number }}" dist/Forge-*-mac-x64.dmg dist/Forge-*-mac-x64.zip dist/Forge-mac-x64-SHA256SUMS.txt --clobber
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        with:
+          name: Forge-macOS-Intel-1.0.${{ github.run_number }}
+          path: |
+            dist/Forge-*-mac-x64.dmg
+            dist/Forge-*-mac-x64.zip
+            dist/Forge-mac-x64-SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: ${{ env.BINARY_RETENTION_DAYS }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: screenshots-macos
+          path: e2e/screenshots/
+          if-no-files-found: ignore
+          retention-days: ${{ env.SCREENSHOT_RETENTION_DAYS }}
+
   build-android:
     needs: [create-release]
     if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
@@ -255,7 +332,7 @@ jobs:
 
   release:
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [create-release, test-linux, build-windows, build-linux, build-android]
+    needs: [create-release, test-linux, build-windows, build-linux, build-macos, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -263,10 +340,10 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - name: Publish as the latest release
-        if: needs.test-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && needs.build-android.result == 'success'
+        if: needs.test-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && needs.build-macos.result == 'success' && needs.build-android.result == 'success'
         run: gh release edit "v1.0.${{ github.run_number }}" --latest
       - name: Remove the incomplete release
-        if: needs.test-linux.result != 'success' || needs.build-windows.result != 'success' || needs.build-linux.result != 'success' || needs.build-android.result != 'success'
+        if: needs.test-linux.result != 'success' || needs.build-windows.result != 'success' || needs.build-linux.result != 'success' || needs.build-macos.result != 'success' || needs.build-android.result != 'success'
         run: |
           gh release delete "v1.0.${{ github.run_number }}" --cleanup-tag --yes || true
           exit 1
