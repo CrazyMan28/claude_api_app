@@ -4,7 +4,7 @@
 //   node e2e/packaged-jobs.e2e.mjs [--exe <path>] [--compat <userDataCopy>]
 //
 // --compat: also start the app on a COPY of an existing Forge data folder and check that the
-// encrypted API key, the sessions and the job APIs load (no API request is made with that key).
+// encrypted API key, the sessions and the job APIs load (no live provider request is made with that key).
 // Run it under an OS-level timeout (scripts/run-bounded.ps1): it starts real processes.
 import { _electron as electron } from 'playwright-core'
 import { packagedExecutable, electronTestArgs } from './platform.mjs'
@@ -84,6 +84,11 @@ function startMock() {
       if (req.headers['x-api-key'] !== KEY) {
         res.writeHead(401, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }))
+        return
+      }
+      if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ id: 'claude-opus-5-5', type: 'model', display_name: 'Claude Opus 5.5', created_at: '2026-01-01T00:00:00Z' }], has_more: false, first_id: null, last_id: null }))
         return
       }
       const p = JSON.parse(body || '{}')
