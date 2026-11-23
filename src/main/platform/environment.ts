@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { posix } from 'node:path'
 import { existsSync } from 'node:fs'
 
 const START = '\0FORGE_PATH_START\0'
@@ -25,11 +25,11 @@ export function parseLoginPath(output: string): string | undefined {
 /** Preserve toolchain priority, reject relative entries, and include Finder-safe fallbacks. */
 export function macCommandPath(loginPath?: string, inheritedPath?: string, home = homedir()): string {
   const entries = [loginPath, inheritedPath, [
-    join(home, '.local', 'bin'), join(home, '.cargo', 'bin'),
+    posix.join(home, '.local', 'bin'), posix.join(home, '.cargo', 'bin'),
     '/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/usr/local/sbin',
     '/usr/bin', '/bin', '/usr/sbin', '/sbin'
   ].join(':')].filter(Boolean).flatMap((p) => p!.split(':'))
-  return [...new Set(entries.filter((p) => isAbsolute(p) && !/[\0\r\n]/.test(p)))].join(':')
+  return [...new Set(entries.filter((p) => posix.isAbsolute(p) && !/[\0\r\n]/.test(p)))].join(':')
 }
 
 /** A broken/interactive shell startup file must never prevent Forge from opening. */
@@ -74,7 +74,7 @@ export function initializePlatformEnvironment(): Promise<void> {
   if (process.platform !== 'darwin') return Promise.resolve()
   initialized ??= (async () => {
     const configured = process.env.SHELL
-    const shell = configured && isAbsolute(configured) && existsSync(configured) ? configured : '/bin/zsh'
+    const shell = configured && posix.isAbsolute(configured) && existsSync(configured) ? configured : '/bin/zsh'
     const inherited = process.env.PATH
     // Make common tooling available even when shell initialization times out.
     process.env.PATH = macCommandPath(undefined, inherited)

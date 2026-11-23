@@ -66,6 +66,17 @@ def main() -> None:
     shutil.copytree(WORK / "dist" / APP_NAME, bundle, symlinks=True)
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", bundle)
     run(sys.executable, ROOT / "build" / "macos" / "verify_artifacts.py", "--bundle", bundle)
+    probe_env = {**os.environ, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
+        probe_env.pop(key, None)
+    probe = subprocess.run([str(bundle / "Contents" / "MacOS" / "Forge Computer Use"), "--self-test"],
+                           env=probe_env, capture_output=True, text=True, timeout=60)
+    if probe.returncode:
+        raise RuntimeError(f"Frozen helper self-test failed: {probe.stderr}")
+    report = json.loads(probe.stdout)
+    if report.get("ok") is not True or report.get("platform") != "darwin" or report.get("tool_count", 0) < 96:
+        raise RuntimeError(f"Frozen helper reported an incomplete tool registry: {report}")
+    print(f"Frozen helper self-test passed ({report['tool_count']} tools, minimal PATH)")
 
     files = {p.relative_to(bundle).as_posix(): digest(p)
              for p in sorted(bundle.rglob("*")) if p.is_file() and not p.is_symlink()}

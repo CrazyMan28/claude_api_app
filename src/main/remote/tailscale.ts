@@ -1,7 +1,7 @@
 import { homedir, networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { posix } from 'node:path'
 import { withoutProviderSecrets } from '../platform/environment'
 
 /** Tailscale hands out IPv4 addresses from the CGNAT range 100.64.0.0/10. */
@@ -37,7 +37,7 @@ export function tailscaleCli(platform = process.platform, home = homedir(), exis
   if (platform === 'darwin') {
     for (const p of [
       '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-      join(home, 'Applications/Tailscale.app/Contents/MacOS/Tailscale'),
+      posix.join(home, 'Applications/Tailscale.app/Contents/MacOS/Tailscale'),
       '/opt/homebrew/bin/tailscale', '/usr/local/bin/tailscale'
     ]) if (exists(p)) return p
   }

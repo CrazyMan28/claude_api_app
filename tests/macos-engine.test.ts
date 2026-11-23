@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
@@ -113,7 +113,7 @@ describe.skipIf(process.platform === 'win32')('bundled Mac supervisor (portable 
     expect(fixture.events()).toHaveLength(0)
     await engine.start()
     expect(await engine.status()).toMatchObject({ state: 'running', ownProcess: true, platform: 'darwin', runtime: 'bundled', permissions: initialPermissions })
-    expect(fixture.events().find((event) => event.type === 'started')).toMatchObject({ cwd: engine.stateDir, virtualEnv: null, parent: String(process.pid) })
+    expect(fixture.events().find((event) => event.type === 'started')).toMatchObject({ cwd: realpathSync(engine.stateDir), virtualEnv: null, parent: String(process.pid) })
     expect(fixture.events().find((event) => event.path === '/forge-permissions')).toMatchObject({ method: 'GET', authorization: `Bearer ${cfg.bearer}` })
     expect(fixture.logs.some((line) => /pip|uv venv/.test(line))).toBe(false)
     await engine.stop()

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, join, posix } from 'node:path'
 import { randomInt } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
@@ -115,8 +115,8 @@ export function findChromium(platform = process.platform, home = homedir(), exis
       ['Brave Browser.app', 'Brave Browser'], ['Chromium.app', 'Chromium']
     ]
     for (const [bundle, executable] of browsers) {
-      for (const root of ['/Applications', join(home, 'Applications')]) {
-        const path = join(root, bundle!, 'Contents', 'MacOS', executable!)
+      for (const root of ['/Applications', posix.join(home, 'Applications')]) {
+        const path = posix.join(root, bundle!, 'Contents', 'MacOS', executable!)
         if (exists(path)) return path
       }
     }

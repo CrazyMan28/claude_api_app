@@ -127,6 +127,25 @@ class InputTests(unittest.TestCase):
         self.assertEqual(result["errors"], ["post failed"])
         self.assertIn(("key", 55), backend._HELD)
 
+    def test_failed_click_mouse_up_preserves_hold_and_click_count_for_recovery(self):
+        events = []
+        def post(button, down, count=1):
+            events.append((button, down, count))
+            if not down and count == 2:
+                raise RuntimeError("mouse-up post failed")
+        with patch.object(backend, "_cursor_pos", return_value=(0, 0)), \
+             patch.object(backend, "_mouse_event", side_effect=post), \
+             patch.object(backend, "_sleep"), \
+             patch.object(backend, "_arm_watchdog") as retry:
+            with self.assertRaisesRegex(RuntimeError, "mouse-up post failed"):
+                backend.click_ex(clicks=2)
+            self.assertIn(("button", "left"), backend._HELD)
+            retry.assert_called()
+            self.assertEqual(events, [("left", True, 1), ("left", False, 1),
+                                      ("left", True, 2), ("left", False, 2)])
+            self.assertEqual(backend.release_all(), {"released": 1, "errors": []})
+        self.assertEqual(backend._HELD, {})
+
     def test_drag_releases_button_when_native_move_fails(self):
         events = []
         with patch.object(backend, "map_to_desktop", side_effect=lambda x, y, *_: (x, y)), \

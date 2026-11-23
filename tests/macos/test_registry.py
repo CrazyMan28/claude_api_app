@@ -204,6 +204,34 @@ class ServiceTests(unittest.TestCase):
                 tools_macos.read_selection()
             restore.assert_called_once_with(snapshot)
 
+    def test_permission_probe_and_emergency_release_bypass_a_busy_native_worker(self):
+        from fastapi.testclient import TestClient
+        import backend_macos
+        import tools_macos
+        app = server_macos.create_app()
+        headers = {"Authorization": "Bearer " + app.state.forge_config["bearer_token"]}
+        started, unblock, finished = threading.Event(), threading.Event(), threading.Event()
+        def blocked_operation():
+            started.set()
+            unblock.wait(3)
+            finished.set()
+        def run_operation():
+            asyncio.run(tools_macos.native_call(blocked_operation))
+        worker = threading.Thread(target=run_operation)
+        worker.start()
+        self.assertTrue(started.wait(1))
+        try:
+            with patch.object(backend_macos, "release_all", return_value={}), \
+                    patch.object(mac_permissions, "status", return_value={"owner": "test-helper"}), \
+                    TestClient(app) as client:
+                self.assertEqual(client.get("/forge-permissions", headers=headers).status_code, 200)
+                self.assertFalse(finished.is_set(), "permission check waited for the desktop worker")
+                self.assertEqual(client.post("/forge-input-release", headers=headers).status_code, 200)
+                self.assertFalse(finished.is_set(), "emergency release waited for the desktop worker")
+        finally:
+            unblock.set()
+            worker.join(3)
+
     def test_service_rejects_nonloopback_binding(self):
         path = Path(self.temp.name) / "config"
         path.mkdir()

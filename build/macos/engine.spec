@@ -15,8 +15,7 @@ for module in ('objc', 'Foundation', 'AppKit', 'Quartz', 'ApplicationServices',
     hidden += collect_submodules(module)
 hidden += ['uvicorn.logging', 'uvicorn.loops.asyncio', 'uvicorn.protocols.http.h11_impl',
            'uvicorn.protocols.websockets.websockets_impl', 'uvicorn.lifespan.on',
-           'mac_permissions', 'mac_platform', 'backend_macos', 'mac_uia', 'mac_ocr',
-           'mac_office', 'mac_sheet', 'tools_macos']
+           *[path.stem for path in sorted(native.glob('*.py')) if path.stem != 'server_macos']]
 datas = []
 # Preserve dependency metadata and bundled licence notices, including native wheels.
 for distribution in importlib.metadata.distributions():

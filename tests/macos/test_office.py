@@ -1,9 +1,17 @@
-"""Portable Office contract tests. Actual Apple Events are exercised on a Mac
-with licensed Office by the manual parity checklist, not simulated as a pass.
+"""Portable contracts and opt-in native Office tests.
+
+Run portable tests with ``python3 -m unittest discover -s tests/macos -p test_office.py``.
+On an interactive Mac with licensed Office, PyObjC, and Automation permission,
+set FORGE_NATIVE_OFFICE_TESTS=1 to also exercise actual Apple Events. Native
+tests create their own temporary documents and close only those documents.
+Do not interact with Office while this opt-in suite is running. Excel/Word/PPT
+installation and successful real exports are required, rather than silently
+marking missing Office or denied Automation as a native pass.
 """
 from __future__ import annotations
 
 import importlib
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -178,6 +186,11 @@ class OfficeContractTests(unittest.TestCase):
         with patch.object(office, "_execute", return_value=["Book1", "Sheet1", [["old"]]]):
             with self.assertRaisesRegex(RuntimeError, "readback differs"):
                 office.excel_write("A1", [["new"]])
+        with patch.object(office, "_execute", return_value=["Book1", "Sheet1", [["=1+1"]]]):
+            with self.assertRaisesRegex(RuntimeError, "readback differs"):
+                office.excel_write("A1", [["=2+2"]])
+        self.assertEqual(office._formula_key('=SUM(A1)&"Hello"'), '=sum(a1)&"Hello"')
+        self.assertNotEqual(office._formula_key('="Hello"'), office._formula_key('="hello"'))
 
     def test_excel_actions_keep_existing_contract(self):
         with patch.object(office, "_execute", return_value=["Book1", "Sheet1"]):
@@ -195,8 +208,11 @@ class OfficeContractTests(unittest.TestCase):
     def test_word_text_and_replacement_contract(self):
         with patch.object(office, "_execute", return_value=["Doc", "hello\rworld"]):
             self.assertEqual(office.word_read(max_chars=5), {"document": "Doc", "text": "hello", "chars": 11, "truncated": True})
-        with patch.object(office, "_execute", return_value=["Doc", "hello\rworld"]):
+        with patch.object(office, "_execute", return_value=["Doc", "hello", "hello\rworld"]):
             self.assertEqual(office.word_insert("world")["inserted_chars"], 5)
+        with patch.object(office, "_execute", return_value=["Doc", "world", "world"]):
+            with self.assertRaisesRegex(RuntimeError, "did not return"):
+                office.word_insert("world")
         with patch.object(office, "_execute", return_value=["Doc", "Cat scatter cat", "dog scatter dog"]):
             self.assertEqual(office.word_find_replace("cat", "dog", whole_word=True)["replaced_approx"], 2)
         with patch.object(office, "_execute", return_value=["Doc", "same", "same"]):
@@ -228,6 +244,9 @@ class OfficeContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "did not create"):
                     office.ppt_export(path, "pdf")
                 Path(path).write_bytes(b"%PDF-1.4\n")
+                with self.assertRaisesRegex(RuntimeError, "did not update"):
+                    office.ppt_export(path, "pdf")
+            with patch.object(office, "_enum", return_value=office.EnumValue(1234)), patch.object(office, "_execute", side_effect=lambda *a, **kw: Path(path).write_bytes(b"%PDF-1.4\nupdated\n")):
                 self.assertEqual(office.ppt_export(path, "pdf"), {"saved": path, "format": "pdf"})
 
     def test_installed_dictionary_enum_lookup(self):
@@ -238,6 +257,18 @@ class OfficeContractTests(unittest.TestCase):
             (resources / "Office.sdef").write_text('<dictionary><suite><enumeration><enumerator name="save as PDF" code="pPDF"/></enumeration></suite></dictionary>')
             values = office._dictionary(str(app), app.stat().st_mtime)
         self.assertEqual(values["saveaspdf"], office._fourcc("pPDF"))
+
+    def test_dictionary_falls_back_when_plist_names_a_missing_file(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / "Office.app"
+            (app / "Contents").mkdir(parents=True)
+            (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"NSScriptingDefinition": "missing.sdef"}))
+            proc = types.SimpleNamespace(returncode=0, stdout=b'<dictionary><enumerator name="save as PDF" code="pPDF"/></dictionary>')
+            with patch.object(office.subprocess, "run", return_value=proc) as run:
+                values = office._dictionary(str(app), app.stat().st_mtime)
+            self.assertEqual(values["saveaspdf"], office._fourcc("pPDF"))
+            self.assertEqual(run.call_args.kwargs["timeout"], 15)
 
 
 class SpreadsheetTests(unittest.TestCase):
@@ -285,6 +316,123 @@ class SpreadsheetTests(unittest.TestCase):
             self.assertEqual(sheet.shortcut("redo")["keys"], "cmd+y")
         with patch.dict(sys.modules, {"backend_macos": backend}), patch.object(sheet, "_context", return_value=("com.google.Chrome", "Budget - Google Sheets")):
             self.assertEqual(sheet.shortcut("go_top")["keys"], "cmd+home")
+
+    def test_missing_name_box_does_not_claim_address_was_selected(self):
+        with patch.object(sheet, "_name_box", return_value=None), patch.object(sheet.time, "monotonic", side_effect=[0, 1, 4]), patch.object(sheet.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "did not confirm selection"):
+                sheet._confirm_address("A5", None)
+        with patch.object(sheet, "_name_box", return_value=None):
+            # This opt-out is reserved for an already verified Go To dismissal.
+            sheet._confirm_address("A5", None, required=False)
+
+    def test_excel_paste_values_uses_verified_paste_special_dialog(self):
+        backend = types.SimpleNamespace(key_press=Mock())
+        uia = types.SimpleNamespace(find=Mock(side_effect=[
+            {"elements": [{"eid": "values", "name": "Values", "type": "RadioButton"}]},
+            {"elements": [{"eid": "okay", "name": "OK", "type": "Button"}]},
+        ]), select=Mock(), click=Mock())
+        with patch.dict(sys.modules, {"backend_macos": backend, "mac_uia": uia}), patch.object(sheet, "_paste_special_dialog", side_effect=[True, False]):
+            sheet._excel_paste_values()
+        backend.key_press.assert_called_once_with("cmd+ctrl+v")
+        uia.select.assert_called_once_with(eid="values", window="foreground")
+        uia.click.assert_called_once_with(eid="okay", window="foreground", method="invoke")
+        with patch.dict(sys.modules, {"backend_macos": backend}), patch.object(sheet, "_context", return_value=("com.microsoft.Excel", "Book1")), patch.object(sheet, "_excel_paste_values") as paste:
+            self.assertEqual(sheet.shortcut("paste_values")["via"], "paste_special")
+        paste.assert_called_once_with()
+
+    def test_paste_special_does_not_submit_unverified_dialog(self):
+        backend = types.SimpleNamespace(key_press=Mock())
+        uia = types.SimpleNamespace(select=Mock(), click=Mock())
+        with patch.dict(sys.modules, {"backend_macos": backend, "mac_uia": uia}), patch.object(sheet, "_paste_special_dialog", return_value=False), patch.object(sheet.time, "monotonic", side_effect=[0, 1, 4]), patch.object(sheet.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "nothing was submitted"):
+                sheet._excel_paste_values()
+        uia.select.assert_not_called()
+        uia.click.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "darwin" and os.environ.get("FORGE_NATIVE_OFFICE_TESTS") == "1",
+                     "Actual Office validation requires an opted-in interactive Mac")
+class NativeOfficeTests(unittest.TestCase):
+    """Real-app tests: failures are failures, including dictionaries and consent."""
+
+    def _new_document(self, app, collection):
+        self.assertTrue(office.installed(app), f"Native acceptance requires {office.APP_NAMES[app]} installed")
+        name = office._execute(app, f'set createdDoc to make new {collection}\nreturn name of createdDoc', [], create=True)
+        owned = {"name": name}
+        def close_created():
+            office._execute(app, f'close {collection} (item 1 of params) saving no\nreturn true', [owned["name"]])
+        self.addCleanup(close_created)
+        return owned
+
+    def test_native_excel_actions_formulas_files_and_reopen(self):
+        owned = self._new_document("excel", "workbook")
+        with tempfile.TemporaryDirectory(prefix="forge-office-") as directory:
+            book = owned["name"]
+            first_sheet = office.excel_run("list_sheets", book=book)["sheets"][0]
+            office.excel_write("A1", [["雪🙂", 21], ["=B1*2", "quotes \" and newline\nvalue"]], sheet=first_sheet, book=book)
+            office.excel_run("recalc", book=book)
+            output = office.excel_read("A1:B2", sheet=first_sheet, book=book, formulas=True)
+            self.assertEqual(output["values"][0], ["雪🙂", 21])
+            self.assertEqual(output["values"][1][0], 42)
+            self.assertEqual(output["formulas"][1][0], "=B1*2")
+            office.excel_run("add_sheet", "Forge acceptance", book=book)
+            self.assertIn("Forge acceptance", office.excel_run("list_sheets", book=book)["sheets"])
+            office.excel_run("activate_sheet", first_sheet, book=book)
+            office.excel_run("select", "A1:B2", sheet=first_sheet, book=book)
+            office.excel_run("autofit", sheet=first_sheet, book=book)
+            for suffix in (".xlsx", ".xlsm", ".xls", ".csv"):
+                path = str(Path(directory) / ("acceptance" + suffix))
+                output = office.excel_run("save_as", path, sheet=first_sheet, book=owned["name"])
+                owned["name"] = output["book"]
+                self.assertGreater(Path(path).stat().st_size, 0)
+            office.excel_run("save", book=owned["name"])
+            self.assertEqual(office.open_file(str(Path(directory) / "acceptance.csv"))["app"], "excel")
+
+    def test_native_word_insert_replace_and_all_exports(self):
+        owned = self._new_document("word", "document")
+        with tempfile.TemporaryDirectory(prefix="forge-office-") as directory:
+            doc = owned["name"]
+            office.word_insert("Alpha cat\ncat scatter\n雪🙂", doc=doc)
+            office.word_insert("START\n", where="start", doc=doc)
+            self.assertTrue(office.word_read(doc)["text"].startswith("START\nAlpha cat"))
+            self.assertEqual(office.word_find_replace("cat", "dog", doc=doc, whole_word=True)["replaced_approx"], 2)
+            self.assertIn("dog scatter", office.word_read(doc)["text"])
+            # Exercise cursor insertion in a range belonging to this test only.
+            office._execute("word", office._doc_source() + '''
+set cursorRange to create range docRef start 0 end 0
+select cursorRange
+return true''', [doc])
+            office.word_insert("CURSOR ", where="cursor", doc=doc)
+            self.assertTrue(office.word_read(doc)["text"].startswith("CURSOR START"))
+            for fmt in ("docx", "pdf", "txt", "rtf"):
+                path = str(Path(directory) / ("acceptance." + fmt))
+                office.word_save_as(path, fmt, doc=owned["name"])
+                # Word's PDF export retains the original document name;
+                # other Save As formats may change it.
+                owned["name"] = office._execute("word", "return name of active document", [])
+                self.assertGreater(Path(path).stat().st_size, 0)
+            self.assertEqual(office.open_file(str(Path(directory) / "acceptance.rtf"))["app"], "word")
+
+    def test_native_powerpoint_layouts_edit_and_exports(self):
+        owned = self._new_document("powerpoint", "presentation")
+        with tempfile.TemporaryDirectory(prefix="forge-office-") as directory:
+            pres = owned["name"]
+            first = office.ppt_add_slide("雪🙂 title", "Line one\nLine two", layout=2, pres=pres)
+            inserted = office.ppt_add_slide("Inserted", "Before first", layout=2, index=first["slide"], pres=pres)
+            rows = office.ppt_list(pres)["slides"]
+            self.assertGreaterEqual(len(rows), 2)
+            selected = rows[inserted["slide"] - 1]
+            self.assertEqual(selected["shapes"][0]["text"], "Inserted")
+            office.ppt_set_text(inserted["slide"], "1", "Edited title", pres)
+            self.assertEqual(office.ppt_list(pres)["slides"][inserted["slide"] - 1]["shapes"][0]["text"], "Edited title")
+            # A blank layout must also round-trip its native enumeration.
+            blank = office.ppt_add_slide(layout=12, pres=pres)
+            self.assertEqual(office.ppt_list(pres)["slides"][blank["slide"] - 1]["layout"], 12)
+            for fmt in ("pptx", "pdf"):
+                path = str(Path(directory) / ("acceptance." + fmt))
+                office.ppt_export(path, fmt, pres=owned["name"])
+                owned["name"] = office._execute("powerpoint", "return name of active presentation", [])
+                self.assertGreater(Path(path).stat().st_size, 0)
 
 
 if __name__ == "__main__":

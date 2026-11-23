@@ -28,13 +28,14 @@ describe('Finder process environment', () => {
   })
 
   it('keeps user toolchain order and adds Homebrew/uv fallbacks without relative PATH entries', () => {
-    const paths = macCommandPath('/custom/tool/bin:/usr/bin:.:relative', '/usr/bin:/bin', '/Users/Person With Spaces').split(':')
+    const paths = macCommandPath('/custom/tool/bin:/usr/bin:.:relative:\\windows-relative', '/usr/bin:/bin', '/Users/Person With Spaces').split(':')
     expect(paths[0]).toBe('/custom/tool/bin')
     expect(paths.filter((p) => p === '/usr/bin')).toHaveLength(1)
     expect(paths).toContain('/Users/Person With Spaces/.local/bin')
     expect(paths).toContain('/opt/homebrew/bin')
     expect(paths).not.toContain('.')
     expect(paths).not.toContain('relative')
+    expect(paths).not.toContain('\\windows-relative')
   })
 
   it.skipIf(process.platform === 'win32')('bounds broken shell initialization and handles a missing shell', async () => {
@@ -51,7 +52,7 @@ describe('Finder process environment', () => {
 describe('Mac applications', () => {
   it('discovers system/user Chromium bundles with browser preference preserved', () => {
     const home = '/Users/Person With Spaces'
-    const chrome = join(home, 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+    const chrome = '/Users/Person With Spaces/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
     const edge = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
     expect(findChromium('darwin', home, (p) => [chrome, edge].includes(p))).toBe(chrome)
     expect(findChromium('darwin', home, (p) => p === edge)).toBe(edge)
@@ -62,6 +63,8 @@ describe('Mac applications', () => {
   it('finds Tailscale application and Homebrew installations', () => {
     const app = '/Applications/Tailscale.app/Contents/MacOS/Tailscale'
     expect(tailscaleCli('darwin', '/Users/test', (p) => p === app)).toBe(app)
+    const userApp = '/Users/Person With Spaces/Applications/Tailscale.app/Contents/MacOS/Tailscale'
+    expect(tailscaleCli('darwin', '/Users/Person With Spaces', (p) => p === userApp)).toBe(userApp)
     expect(tailscaleCli('darwin', '/Users/test', (p) => p === '/usr/local/bin/tailscale')).toBe('/usr/local/bin/tailscale')
     expect(tailscaleCli('darwin', '/Users/test', () => false)).toBe('tailscale')
   })

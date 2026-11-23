@@ -105,7 +105,7 @@ def _reference_field(window: str | None) -> dict | None:
     return focused if any(node.get("type") in ("Window", "Group", "Pane", "Button", "Text") for node in nodes) else None
 
 
-def _confirm_address(ref: str, window: str | None) -> None:
+def _confirm_address(ref: str, window: str | None, *, required: bool = True) -> None:
     """Require Name Box readback after a submitted address when exposed."""
     expected = top_left(ref).rpartition("!")[2].replace("$", "").casefold()
     deadline = time.monotonic() + 2.5
@@ -113,9 +113,12 @@ def _confirm_address(ref: str, window: str | None) -> None:
     while time.monotonic() < deadline:
         node = _name_box(window)
         if node is None:
-            # Some web apps expose the Name Box only on focus. Their Go To
-            # dialog dismissal is separately checked by goto().
-            return
+            # Only a separately verified Go To dismissal permits this. The
+            # Name Box path must observe a matching address before succeeding.
+            if not required:
+                return
+            time.sleep(0.1)
+            continue
         value = str(node.get("value", ""))
         if value and valid_ref(value):
             seen = top_left(value).rpartition("!")[2].replace("$", "").casefold()
@@ -160,7 +163,7 @@ def goto(ref: str, window: str | None = None, method: str = "auto") -> dict:
     deadline = time.monotonic() + 2.5
     while time.monotonic() < deadline:
         if _reference_field(window) is None:
-            _confirm_address(ref, window)
+            _confirm_address(ref, window, required=False)
             return {"goto": ref, "via": "goto_dialog"}
         time.sleep(0.1)
     raise RuntimeError("Go To remained open after submitting the address; inspect its error before retrying.")
@@ -182,6 +185,49 @@ def active_cell(window: str | None = None) -> dict:
     return out
 
 
+def _paste_special_dialog() -> bool:
+    import mac_uia
+    nodes = mac_uia.find(name="paste special", window="foreground", max_results=12,
+                         max_depth=30, max_nodes=4000)["elements"]
+    return any(node.get("type") in ("Window", "Group", "Pane", "Text") for node in nodes)
+
+
+def _excel_paste_values() -> None:
+    """Use Excel's real dialog; Paste Values has no stock Mac keyboard chord."""
+    import backend_macos
+    import mac_uia
+    backend_macos.key_press("cmd+ctrl+v")
+    deadline = time.monotonic() + 3.0
+    values = None
+    while time.monotonic() < deadline:
+        if _paste_special_dialog():
+            nodes = mac_uia.find(name="values", control_type="RadioButton", window="foreground",
+                                 max_results=12, max_depth=30, max_nodes=4000)["elements"]
+            values = next((node for node in nodes if str(node.get("name", "")).casefold() == "values"
+                           and node.get("enabled", True)), None)
+            if values:
+                break
+        time.sleep(0.1)
+    if values is None:
+        raise RuntimeError("Excel did not expose the Paste Special Values option. Confirm the clipboard contains copied cells; nothing was submitted.")
+    # select() verifies the radio's AX state, so another paste mode is never
+    # silently accepted. Limit OK lookup to the already verified modal window.
+    mac_uia.select(eid=values["eid"], window="foreground")
+    nodes = mac_uia.find(name="OK", control_type="Button", window="foreground",
+                         max_results=12, max_depth=30, max_nodes=4000)["elements"]
+    okay = next((node for node in nodes if str(node.get("name", "")).casefold() == "ok"
+                 and node.get("enabled", True)), None)
+    if okay is None:
+        raise RuntimeError("Paste Special has no enabled OK button; no paste was submitted.")
+    mac_uia.click(eid=okay["eid"], window="foreground", method="invoke")
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not _paste_special_dialog():
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Paste Special did not close after submission. Inspect Excel for an error before retrying.")
+
+
 def shortcut(action: str, repeat: int = 1) -> dict:
     action = action.strip().lower()
     if action not in SHORTCUTS:
@@ -189,14 +235,15 @@ def shortcut(action: str, repeat: int = 1) -> dict:
     import backend_macos
     bundle, title = _context()
     combo = SHORTCUTS[action]
+    count = max(1, min(100, int(repeat)))
     if "google sheets" in title.casefold():
         combo = _SHEETS_OVERRIDES.get(action, combo)
     elif bundle.casefold() == "com.microsoft.excel":
-        # Native Excel's documented paste-values chord differs from the web.
         if action == "paste_values":
-            combo = "cmd+shift+v"
+            for _ in range(count):
+                _excel_paste_values()
+            return {"action": action, "keys": "cmd+ctrl+v; Values; OK", "repeat": count, "via": "paste_special"}
         elif action == "redo":
             combo = "cmd+y"
-    count = max(1, min(100, int(repeat)))
     backend_macos.key_press(combo, count)
     return {"action": action, "keys": combo, "repeat": count}

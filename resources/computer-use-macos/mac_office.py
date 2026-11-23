@@ -147,6 +147,7 @@ def _execute(app: str, body: str, args: list, *, create: bool = False):
     # Compile only this operation. An Office version lacking one unrelated enum
     # or command must not break all other commands for the application.
     source = ('on forgerun(params)\n'
+              f'set forgeDeadline to (current date) + {_EVENT_TIMEOUT}\n'
               f'with timeout of {_EVENT_TIMEOUT} seconds\n'
               f'tell application id "{APP_IDS[app]}"\n' + body +
               '\nend tell\nend timeout\nend forgerun')
@@ -216,20 +217,22 @@ def _dictionary(path: str, modified: float) -> dict[str, int]:
     except (OSError, ValueError):
         pass
     files += sorted(resources.glob("*.sdef"))
+    files = list(dict.fromkeys(file for file in files if file.is_file()))
     if files:
-        root = ET.fromstring(next(file.read_bytes() for file in files if file.is_file()))
+        roots = [ET.fromstring(file.read_bytes()) for file in files]
     else:
         proc = subprocess.run(["/usr/bin/sdef", path], capture_output=True, timeout=15, check=False)
         if proc.returncode:
             raise RuntimeError(f"Could not read {bundle.name}'s scripting dictionary: {proc.stderr.decode(errors='replace')[:400]}")
-        root = ET.fromstring(proc.stdout)
+        roots = [ET.fromstring(proc.stdout)]
     values = {}
-    for node in root.findall(".//enumerator"):
-        name, code = node.get("name", ""), node.get("code", "")
-        if len(code) == 4:
-            values[_normalize(name)] = _fourcc(code)
-        elif code.startswith("0x"):
-            values[_normalize(name)] = int(code, 16)
+    for root in roots:
+        for node in root.findall(".//enumerator"):
+            name, code = node.get("name", ""), node.get("code", "")
+            if len(code) == 4:
+                values[_normalize(name)] = _fourcc(code)
+            elif code.startswith("0x"):
+                values[_normalize(name)] = int(code, 16)
     return values
 
 
@@ -345,6 +348,13 @@ def _write_address(start: str, height: int, width: int) -> str:
     return f"{match[1].upper()}{match[2]}:{letters}{end_row}"
 
 
+def _formula_key(formula: str) -> str:
+    # Function and reference casing may be normalized by Excel. Quoted text
+    # and quoted worksheet names are data and must keep their original case.
+    parts = re.split(r'("(?:[^"]|"")*"|\'(?:[^\']|\'\')*\')', formula)
+    return "".join(part if i % 2 else part.casefold() for i, part in enumerate(parts))
+
+
 def excel_write(start: str, rows: list[list], sheet: str | None = None,
                 book: str | None = None) -> dict:
     data = pad_rows(rows)
@@ -355,13 +365,17 @@ set formula of targetRange to item 4 of params
 return {name of wb, name of ws, formula of targetRange}
 ''', [book or "", sheet or "", address, data], create=True)
     actual = as_2d(result[2])
-    # Excel may normalize formulas, but cell count must match and text/value
-    # writes must round-trip. Do not report success for a silently rejected set.
+    # Excel may normalize function/reference casing. Every value and formula
+    # must still round-trip; a rejected set must not be reported as success.
     if len(actual) != len(data) or any(len(row) != len(data[0]) for row in actual):
         raise RuntimeError("Excel did not return the written range dimensions; inspect the worksheet before retrying.")
     for expected_row, actual_row in zip(data, actual):
         for expected, got in zip(expected_row, actual_row):
-            if not (isinstance(expected, str) and expected.startswith("=")) and expected != got and not (expected == "" and got is None):
+            if isinstance(expected, str) and expected.startswith("="):
+                matches = isinstance(got, str) and _formula_key(expected) == _formula_key(got)
+            else:
+                matches = expected == got or expected == "" and got is None
+            if not matches:
                 raise RuntimeError("Excel readback differs from the requested values; inspect the worksheet before retrying.")
     return {"book": result[0], "sheet": result[1], "address": address, "rows": len(data), "cols": len(data[0])}
 
@@ -370,9 +384,19 @@ _EXCEL_FORMATS = {".xlsx": ("Excel XML file format",), ".xlsm": ("macro enabled 
                   ".xls": ("Excel98to2004", "Excel 98 to 2004 file format"), ".csv": ("CSV file format",)}
 
 
-def _verify_saved(path: str) -> None:
+def _file_version(path: str) -> tuple | None:
+    try:
+        value = Path(path).stat()
+        return value.st_ino, value.st_mtime_ns, value.st_ctime_ns, value.st_size
+    except FileNotFoundError:
+        return None
+
+
+def _verify_saved(path: str, before: tuple | None = None) -> None:
     if not Path(path).is_file() or Path(path).stat().st_size == 0:
         raise RuntimeError(f"Office did not create a non-empty file at {path!r}. Check the app for a file-access or save dialog.")
+    if before is not None and _file_version(path) == before:
+        raise RuntimeError(f"Office did not update the existing file at {path!r}. Inspect the save dialog and document before retrying.")
 
 
 def excel_run(action: str, arg: str | None = None, sheet: str | None = None,
@@ -382,6 +406,7 @@ def excel_run(action: str, arg: str | None = None, sheet: str | None = None,
         return {"action": action, "book": name}
     args = [book or "", sheet or "", arg or ""]
     body = _sheet_source()
+    before_save = None
     if action == "save":
         body += 'save wb\nif not (saved of wb) then error "Workbook has not finished saving."\n'
     elif action == "save_as":
@@ -392,6 +417,7 @@ def excel_run(action: str, arg: str | None = None, sheet: str | None = None,
         if terms is None:
             raise ValueError("Excel save_as supports .xlsx, .xlsm, .xls, and .csv")
         args = [book or "", sheet or "", path, _enum("excel", *terms)]
+        before_save = _file_version(path)
         body += 'save workbook as wb filename ((POSIX file (item 3 of params)) as text) file format (item 4 of params)\n'
     elif action == "recalc":
         body += 'calculate\n'
@@ -416,7 +442,7 @@ def excel_run(action: str, arg: str | None = None, sheet: str | None = None,
         raise ValueError(f"unknown excel action {action!r}")
     result = _execute("excel", body + 'return {name of wb, name of ws}', args)
     if action == "save_as":
-        _verify_saved(args[2])
+        _verify_saved(args[2], before_save)
     return {"action": action, "book": result[0], "sheet": result[1]}
 
 
@@ -452,12 +478,12 @@ else
     if (item 3 of params) is "end" then set positionToInsert to (end of content of text object of docRef) - 1
     set targetRange to create range docRef start positionToInsert end positionToInsert
 end if
-set insertionStart to start of content of targetRange
+set beforeText to content of text object of docRef
 insert text (item 2 of params) at targetRange
-return {name of docRef, content of text object of docRef}
+return {name of docRef, beforeText, content of text object of docRef}
 '''
     result = _execute("word", source, [doc or "", text, where], create=True)
-    if text.replace("\n", "\r") not in str(result[1]).replace("\n", "\r"):
+    if text.replace("\n", "\r") not in str(result[2]).replace("\n", "\r") or (text and where != "cursor" and result[1] == result[2]):
         raise RuntimeError("Word did not return the inserted text; inspect the document before retrying.")
     return {"document": result[0], "inserted_chars": len(text), "where": where}
 
@@ -469,6 +495,8 @@ def word_find_replace(find: str, replace: str, doc: str | None = None,
     result = _execute("word", _doc_source() + '''
 set beforeText to content of text object of docRef
 set findRef to find object of text object of docRef
+clear formatting findRef
+clear formatting replacement of findRef
 set content of findRef to item 2 of params
 set match case of findRef to item 4 of params
 set match whole word of findRef to item 5 of params
@@ -494,9 +522,10 @@ def word_save_as(path: str, fmt: str = "docx", doc: str | None = None) -> dict:
     if fmt not in _WORD_FORMATS:
         raise ValueError(f"format must be one of {sorted(_WORD_FORMATS)}")
     path = _absolute(path)
+    before_save = _file_version(path)
     _execute("word", _doc_source() + 'save as docRef file name ((POSIX file (item 2 of params)) as text) file format (item 3 of params)\nreturn name of docRef',
              [doc or "", path, _enum("word", *_WORD_FORMATS[fmt])])
-    _verify_saved(path)
+    _verify_saved(path, before_save)
     return {"saved": path, "format": fmt}
 
 
@@ -552,9 +581,11 @@ def ppt_list(pres: str | None = None) -> dict:
     result = _execute("powerpoint", _pres_source() + '''
 set slideRows to {}
 repeat with si from 1 to count of slides of presRef
+    if (current date) > forgeDeadline then error "Reading the presentation exceeded its time limit." number -1712
     set slideRef to slide si of presRef
     set shapeRows to {}
     repeat with sj from 1 to count of shapes of slideRef
+        if (current date) > forgeDeadline then error "Reading the presentation exceeded its time limit." number -1712
         set shapeRef to shape sj of slideRef
         set shapeText to missing value
         if (has text frame of shapeRef) then set shapeText to content of text range of text frame of shapeRef
@@ -585,14 +616,22 @@ else
     set newSlide to make new slide at before slide insertAt of presRef with properties {layout:item 4 of params}
 end if
 if (count of slides of presRef) is not beforeCount + 1 then error "PowerPoint did not create the slide."
-if (item 2 of params) is not "" and (count of shapes of newSlide) > 0 then
+if (item 2 of params) is not "" then
+    if (count of shapes of newSlide) < 1 then error "The slide was created, but this layout has no title placeholder. Choose a text layout or add a text box."
+    if not (has text frame of shape 1 of newSlide) then error "The slide was created, but its first shape has no text frame."
     set content of text range of text frame of shape 1 of newSlide to item 2 of params
+    if (content of text range of text frame of shape 1 of newSlide) is not (item 2 of params) then error "PowerPoint did not confirm the title text."
 end if
-if (item 3 of params) is not "" and (count of shapes of newSlide) > 1 then
+if (item 3 of params) is not "" then
+    if (count of shapes of newSlide) < 2 then error "The slide was created, but this layout has no body placeholder. Choose a text layout or add a text box."
+    if not (has text frame of shape 2 of newSlide) then error "The slide was created, but its second shape has no text frame."
     set content of text range of text frame of shape 2 of newSlide to item 3 of params
+    if (content of text range of text frame of shape 2 of newSlide) is not (item 3 of params) then error "PowerPoint did not confirm the body text."
 end if
 return {name of presRef, insertAt}
-''', [pres or "", title, body, _layout_code(int(layout)), int(index or 0)], create=True)
+''', [pres or "", title.replace("\r\n", "\n").replace("\n", "\r"),
+      body.replace("\r\n", "\n").replace("\n", "\r"),
+      _layout_code(int(layout)), int(index or 0)], create=True)
     return {"presentation": result[0], "slide": result[1]}
 
 
@@ -617,7 +656,8 @@ def ppt_export(path: str, fmt: str = "pptx", pres: str | None = None) -> dict:
     if fmt not in formats:
         raise ValueError(f"format must be one of {sorted(formats)}")
     path = _absolute(path)
+    before_save = _file_version(path)
     _execute("powerpoint", _pres_source() + 'save presRef in (POSIX file (item 2 of params)) as (item 3 of params)\nreturn name of presRef',
              [pres or "", path, _enum("powerpoint", formats[fmt])])
-    _verify_saved(path)
+    _verify_saved(path, before_save)
     return {"saved": path, "format": fmt}

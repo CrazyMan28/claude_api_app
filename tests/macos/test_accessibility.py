@@ -1,13 +1,16 @@
-"""Portable contract tests for the native AX/Vision adapters.
+"""Contract tests and permission-free native macOS AX/Vision integration.
 
 These deliberately don't claim to test macOS's permission UI or real apps;
-those are covered by the Mac acceptance checklist. The fake AX server models
-failure codes, live references, actions, and value acknowledgements.
+those are covered by the Mac acceptance checklist. On Darwin we additionally
+exercise real Vision recognition, CGImage conversion, AXValue marshalling and
+the ScreenCaptureKit block metadata without requesting TCC or posting input.
 """
 
 from __future__ import annotations
 
+import io
 import math
+import platform
 import sys
 import time
 import types
@@ -298,6 +301,90 @@ class OcrTests(unittest.TestCase):
             self.assertEqual(area.as_dict(), {"x": -1000, "y": 0, "w": 200, "h": 180})
             with self.assertRaisesRegex(RuntimeError, "off-screen"):
                 ocr._capture_rect({"x": 2000, "y": 0, "w": 100, "h": 100}, None)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires native macOS frameworks")
+class NativeFrameworkTests(unittest.TestCase):
+    """No screen reads, AX app queries, input posting, or permission prompts."""
+
+    def test_vision_recognizes_generated_cgimage_and_returns_top_left_word_bounds(self):
+        import backend_macos
+        import Foundation
+        import Quartz
+        from PIL import Image, ImageDraw, ImageFont
+
+        source = Image.new("RGB", (1100, 500), "white")
+        draw = ImageDraw.Draw(source)
+        font_path = Path("/System/Library/Fonts/Supplemental/Arial.ttf")
+        self.assertTrue(font_path.is_file(), "Native OCR fixture needs the system Arial font")
+        font = ImageFont.truetype(str(font_path), 72)
+        expected = [("FORGE 12345", (50, 45)), ("MAC 67890", (50, 330))]
+        ink_bounds = []
+        for value, position in expected:
+            draw.text(position, value, font=font, fill="black")
+            ink_bounds.append(draw.textbbox(position, value, font=font))
+        encoded = io.BytesIO()
+        source.save(encoded, format="PNG")
+        png = encoded.getvalue()
+        data = Foundation.NSData.dataWithBytes_length_(png, len(png))
+        image_source = Quartz.CGImageSourceCreateWithData(data, None)
+        self.assertIsNotNone(image_source)
+        cgimage = Quartz.CGImageSourceCreateImageAtIndex(image_source, 0, None)
+        self.assertIsNotNone(cgimage)
+        converted = backend_macos._cg_to_image(cgimage)
+        self.assertEqual(converted.size, source.size)
+        encoded = io.BytesIO()
+        converted.save(encoded, format="PNG")
+        # This invokes the exact native request/language/NSRange selectors used
+        # by ocr_read; synthetic image bytes do not require Screen Recording.
+        raw = ocr._recognize(encoded.getvalue(), "en-US")
+        lines = ocr.build_lines(raw, (-1100, 20), 1)
+        self.assertEqual([line["text"] for line in lines], [value for value, _ in expected])
+        for line, (left, top, right, bottom) in zip(lines, ink_bounds):
+            x, y, w, h = line["rect"]
+            self.assertAlmostEqual(x + 1100, left, delta=20)
+            self.assertAlmostEqual(y - 20, top, delta=20)
+            self.assertAlmostEqual(x + 1100 + w, right, delta=20)
+            self.assertAlmostEqual(y - 20 + h, bottom, delta=20)
+            self.assertEqual(len(line["words"]), 2)
+        self.assertEqual(len(ocr.find_phrase(lines, "MAC 67890", exact=True)), 1)
+
+    def test_native_axvalue_marshalling_matches_accessibility_geometry(self):
+        ax = uia._ax()
+        point = ax.AXValueCreate(ax.kAXValueCGPointType, (-1600.0, 20.0))
+        size = ax.AXValueCreate(ax.kAXValueCGSizeType, (200.0, 100.0))
+        values = {"AXPosition": point, "AXSize": size}
+        with patch.object(uia, "_get", side_effect=lambda _element, key, *_: values[key]):
+            self.assertEqual(uia._rect(object()), [-1600, 20, 200, 100])
+
+    def test_unicode_keyboard_marshalling_without_posting_event(self):
+        import Quartz
+        value = "Aé🚀"
+        units = len(value.encode("utf-16-le")) // 2
+        event = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+        self.assertIsNotNone(event)
+        Quartz.CGEventKeyboardSetUnicodeString(event, units, value)
+        length, actual = Quartz.CGEventKeyboardGetUnicodeString(event, 32, None, None)
+        self.assertEqual(length, units)
+        self.assertEqual(actual, value)
+
+    def test_screencapturekit_native_block_metadata_and_configuration(self):
+        import ScreenCaptureKit as sc
+        from PyObjCTools.TestSupport import TestCase
+        checks = TestCase()
+        checks.assertArgIsBlock(
+            sc.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_,
+            2, b"v@@")
+        cfg = sc.SCStreamConfiguration.alloc().init()
+        cfg.setWidth_(2200)
+        cfg.setHeight_(1000)
+        cfg.setShowsCursor_(False)
+        self.assertEqual((cfg.width(), cfg.height()), (2200, 1000))
+        self.assertFalse(cfg.showsCursor())
+        if int(platform.mac_ver()[0].split(".")[0]) >= 14:
+            checks.assertArgIsBlock(
+                sc.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_,
+                2, b"v^{CGImage=}@")
 
 
 if __name__ == "__main__":

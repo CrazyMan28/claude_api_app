@@ -90,6 +90,21 @@ def configure() -> dict:
     return cfg
 
 
+async def _pump_native_run_loop() -> None:
+    """Service Cocoa/LaunchServices callbacks while asyncio runs the HTTP server.
+
+    NSRunningApplication updates and framework completion blocks rely on a live
+    main run loop. This helper has no visible window and does not call NSApp.run().
+    Each slice is bounded so HTTP and the browser websocket remain responsive.
+    """
+    if sys.platform != "darwin" or threading.current_thread() is not threading.main_thread():
+        return
+    import CoreFoundation as CF
+    while True:
+        CF.CFRunLoopRunInMode(CF.kCFRunLoopDefaultMode, 0.002, True)
+        await asyncio.sleep(0.02)
+
+
 def create_app():
     """Construct the HTTP/MCP service without requesting any macOS permissions."""
     global Request, WebSocket
@@ -117,16 +132,15 @@ def create_app():
         stop_watch = watch_parent()
         atexit.register(_release_input)
         ping = asyncio.create_task(bridge.ping_loop())
+        cocoa = asyncio.create_task(_pump_native_run_loop())
         try:
             async with mcp.session_manager.run():
                 yield
         finally:
             stop_watch.set()
             ping.cancel()
-            try:
-                await ping
-            except asyncio.CancelledError:
-                pass
+            cocoa.cancel()
+            await asyncio.gather(ping, cocoa, return_exceptions=True)
             _release_input()
             atexit.unregister(_release_input)
 
@@ -227,6 +241,9 @@ def main() -> None:
     if sys.platform != "darwin":
         raise RuntimeError("The Mac computer-use helper requires macOS")
     import uvicorn
+    from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+    application = NSApplication.sharedApplication()
+    application.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
     app = create_app()
     cfg = app.state.forge_config
     uvicorn.run(app, host="127.0.0.1", port=int(cfg["port"]), log_level="info",

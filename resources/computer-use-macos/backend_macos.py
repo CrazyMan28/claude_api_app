@@ -275,16 +275,17 @@ def _move_abs(x, y):
     q.CGEventPost(q.kCGHIDEventTap, event)
 
 
-def _release(key):
+def _release(key, click_count=1):
     since = _HELD.pop(key, None)
     try:
         if key[0] == "key":
             _post_key(key[1], False)
         else:
-            _mouse_event(key[1], False)
+            _mouse_event(key[1], False, click_count)
     except Exception:
         if since is not None:
             _HELD[key] = since
+            _arm_watchdog()
         raise
 
 
@@ -333,6 +334,8 @@ def release_all():
         if _WATCHDOG:
             _WATCHDOG.cancel()
             _WATCHDOG = None
+        if _HELD:
+            _arm_watchdog()
     return {"released": count - len(_HELD), "errors": errors}
 
 
@@ -422,8 +425,7 @@ def click_ex(x=None, y=None, button="left", clicks=1, modifiers="", hold_ms=0,
                 try:
                     _sleep(hold_ms / 1000 or 0.04)
                 finally:
-                    _HELD.pop(("button", button), None)
-                    _mouse_event(button, False, n)
+                    _release(("button", button), click_count=n)
                 if n < clicks:
                     _sleep(0.08)
         finally:

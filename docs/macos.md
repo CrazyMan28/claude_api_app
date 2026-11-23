@@ -108,6 +108,17 @@ the actual MCP tool list against the Windows/common baseline without requesting 
 permissions. Native desktop input and Office acceptance must also be completed on a
 real Mac using [the parity checklist](macos-parity.md).
 
+With licensed Excel, Word, and PowerPoint installed, the opt-in Office tests create
+fresh documents, verify edits and readback, and export each supported format:
+
+```bash
+FORGE_NATIVE_OFFICE_TESTS=1 .tmp/macos-engine/venv/bin/python -m unittest discover -s tests/macos -p test_office.py
+```
+
+Run these in an interactive Mac session and approve the per-app Automation requests.
+Development Python and the packaged helper have separate privacy identities; repeat
+the Office scenarios through the installed Forge app to verify its permission attribution.
+
 To update Python dependencies, change `requirements-macos.txt`, run
 `python3 build/macos/lock_requirements.py`, review the generated lock, and repeat the
 Mac build and acceptance tests. The locking script can resolve Mac wheels on Linux.

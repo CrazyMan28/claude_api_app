@@ -265,7 +265,7 @@ function MobileSettingsBody({ bridge, settings }: { bridge: MobileBridge; settin
               </button>
             )}
             <div className="muted" style={{ fontSize: 12 }}>
-              When Claude asks you a question, a notification appears even when Forge is closed. Forge keeps a small background connection to your PC over Tailscale for this (shown as an ongoing notification). Without it, questions only show up when you open Forge.
+              When Claude asks you a question, a notification appears even when Forge is closed. Forge keeps a small background connection to your computer over Tailscale for this (shown as an ongoing notification). Without it, questions only show up when you open Forge.
             </div>
           </div>
         </section>
