@@ -172,6 +172,19 @@ class ServiceTests(unittest.TestCase):
                 with client.websocket_connect("/ws/extension") as websocket:
                     websocket.receive_json()
 
+    def test_emergency_release_reports_native_failures_instead_of_success(self):
+        from fastapi.testclient import TestClient
+        import backend_macos
+        app = server_macos.create_app()
+        headers = {"Authorization": "Bearer " + app.state.forge_config["bearer_token"]}
+        with patch.object(backend_macos, "release_all", return_value={"released": 1, "errors": ["mouse-up failed"]}), TestClient(app) as client:
+            response = client.post("/forge-input-release", headers=headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["detail"], {
+                "released": False, "released_count": 1, "errors": ["mouse-up failed"],
+            })
+            self.assertEqual(client.get("/health").status_code, 200)
+
     def test_mcp_dispatch_preserves_arguments_and_does_not_replay_mutation(self):
         import tools_macos
         app = server_macos.create_app()

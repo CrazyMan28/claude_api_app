@@ -18,6 +18,7 @@ import re
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import backend_macos as _bw
@@ -535,35 +536,87 @@ def list_workspaces(which="active"):
         return {"compositor": "macos", "which": which, "workspaces": rows}
 
 
-def _walk_ax(ui, root, max_nodes=2000):
-    pending, n = [root], 0
-    while pending and n < max_nodes:
-        _bw._check_cancel()
-        item = pending.pop(0)
-        n += 1
+def _ax_remaining(deadline):
+    _bw._check_cancel()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("Mission Control's accessibility tree exceeded the time limit. Let the Dock finish responding, then retry.")
+    return remaining
+
+
+def _ax_timeout(ax, element, deadline):
+    # AX timeouts belong to individual element references. Setting only the
+    # application root does not bound requests on child references.
+    error = ax.AXUIElementSetMessagingTimeout(element, min(0.5, _ax_remaining(deadline)))
+    if error:
+        raise RuntimeError(f"Could not limit Mission Control's accessibility response time (AX error {error}).")
+
+
+def _walk_ax(ui, root, max_nodes=2000, *, deadline=None):
+    """Bound native requests, elapsed time, queue size and cycles together."""
+    if deadline is None:
+        deadline = time.monotonic() + 4.0
+    limit = max(1, min(2000, int(max_nodes)))
+    ax = ui._ax()
+
+    def identity(element):
+        try:
+            hash(element)
+            return element
+        except TypeError:
+            return id(element)
+
+    pending = deque([root])
+    # Retain references as well as identities so an unhashable wrapper's id
+    # cannot be reused during this walk. Neither collection exceeds the budget.
+    seen = {identity(root): root}
+    truncated = False
+    while pending:
+        item = pending.popleft()
+        _ax_timeout(ax, item, deadline)
         yield item
-        pending.extend(ui._get(item, "AXChildren", []) or [])
+        # A caller may query attributes while the generator is suspended.
+        # Recheck the shared deadline before making the next native request.
+        _ax_timeout(ax, item, deadline)
+        children = ui._get(item, "AXChildren", []) or []
+        _ax_remaining(deadline)
+        for child in children:
+            _ax_remaining(deadline)
+            key = identity(child)
+            if key in seen:
+                continue
+            if len(seen) >= limit:
+                truncated = True
+                break
+            seen[key] = child
+            pending.append(child)
+    if truncated:
+        raise RuntimeError("Mission Control's accessibility tree exceeded the node limit. Refresh its controls and retry.")
 
 
 def _mission_control():
+    # Polls share one deadline; a fresh budget per walk could otherwise turn
+    # the four-second polling loop into many long native traversals.
+    deadline = time.monotonic() + 8.0
     ui = _uia()
     dock_apps = _appkit().NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.apple.dock")
     if not dock_apps:
         raise RuntimeError("The Dock is not running; Mission Control is unavailable.")
-    root = ui._ax().AXUIElementCreateApplication(int(dock_apps[0].processIdentifier()))
+    ax = ui._ax()
+    root = ax.AXUIElementCreateApplication(int(dock_apps[0].processIdentifier()))
+    _ax_timeout(ax, root, deadline)
     def find_lists():
-        return [node for node in _walk_ax(ui, root)
+        return [node for node in _walk_ax(ui, root, deadline=deadline)
                 if str(ui._get(node, "AXIdentifier", "")) == "mc.spaces.list"]
     lists = find_lists()
     if not lists:
         subprocess.run(["/usr/bin/open", "/System/Applications/Mission Control.app"],
-                       check=True, capture_output=True, timeout=5)
-        deadline = time.monotonic() + 4
+                       check=True, capture_output=True, timeout=min(5, _ax_remaining(deadline)))
         while time.monotonic() < deadline:
             lists = find_lists()
             if lists:
                 break
-            time.sleep(0.1)
+            _bw._sleep(min(0.1, _ax_remaining(deadline)))
     if not lists:
         raise RuntimeError("Mission Control's Space controls were not accessible. Check Accessibility permission.")
     return ui, root, lists

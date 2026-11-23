@@ -9,8 +9,9 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "resources/computer-use-macos"))
@@ -179,6 +180,109 @@ class InputTests(unittest.TestCase):
 
 
 class PlatformTests(unittest.TestCase):
+    def test_mission_control_walk_limits_native_calls_and_deduplicates_cycles(self):
+        configured = {}
+        calls = []
+        children = {"dock": ["list", "list"], "list": ["dock", "button"], "button": []}
+        def timeout(element, seconds):
+            configured[element] = seconds
+            return 0
+        def get(element, attribute, default=None):
+            self.assertGreater(configured[element], 0)
+            self.assertLessEqual(configured[element], 0.5)
+            calls.append((element, attribute))
+            return children[element]
+        ax = SimpleNamespace(AXUIElementSetMessagingTimeout=timeout)
+        ui = SimpleNamespace(_ax=lambda: ax, _get=get)
+        self.assertEqual(list(platform._walk_ax(ui, "dock")), ["dock", "list", "button"])
+        self.assertEqual(calls, [(node, "AXChildren") for node in ("dock", "list", "button")])
+
+    def test_mission_control_walk_enforces_elapsed_deadline_between_native_calls(self):
+        clock = [0.0]
+        timeouts = []
+        def timeout(element, seconds):
+            timeouts.append((element, seconds))
+            return 0
+        def get(element, attribute, default=None):
+            clock[0] += 0.3
+            return ["child"] if element == "dock" else []
+        ui = SimpleNamespace(_ax=lambda: SimpleNamespace(AXUIElementSetMessagingTimeout=timeout), _get=get)
+        with patch.object(platform.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(RuntimeError, "time limit"):
+                list(platform._walk_ax(ui, "dock", deadline=0.4))
+        self.assertAlmostEqual(clock[0], 0.6)
+        self.assertTrue(all(0 < seconds <= 0.4 for _, seconds in timeouts))
+        self.assertAlmostEqual(timeouts[-1][1], 0.1)
+
+    def test_mission_control_walk_bounds_wide_child_queue_and_reports_truncation(self):
+        consumed = []
+        def children():
+            for index in range(100_000):
+                consumed.append(index)
+                yield f"child:{index}"
+        ui = SimpleNamespace(
+            _ax=lambda: SimpleNamespace(AXUIElementSetMessagingTimeout=lambda *_: 0),
+            _get=lambda node, *_: children() if node == "dock" else [])
+        visited = []
+        with self.assertRaisesRegex(RuntimeError, "node limit"):
+            for node in platform._walk_ax(ui, "dock", max_nodes=3):
+                visited.append(node)
+        self.assertEqual(visited, ["dock", "child:0", "child:1"])
+        self.assertEqual(consumed, [0, 1, 2])
+
+    def test_mission_control_sets_root_timeout_before_inspecting_dock(self):
+        configured = {}
+        def timeout(element, seconds):
+            configured[element] = seconds
+            return 0
+        def get(element, attribute, default=None):
+            self.assertIn(element, configured)
+            if attribute == "AXIdentifier":
+                return "mc.spaces.list" if element == "spaces" else ""
+            return ["spaces"] if element == "dock" else []
+        ax = SimpleNamespace(AXUIElementSetMessagingTimeout=timeout,
+                             AXUIElementCreateApplication=lambda pid: "dock")
+        ui = SimpleNamespace(_ax=lambda: ax, _get=get)
+        apps = SimpleNamespace(runningApplicationsWithBundleIdentifier_=lambda _: [
+            SimpleNamespace(processIdentifier=lambda: 42)])
+        with patch.object(platform, "_uia", return_value=ui), \
+             patch.object(platform, "_appkit", return_value=SimpleNamespace(NSRunningApplication=apps)), \
+             patch.object(platform.subprocess, "run") as launch:
+            self.assertEqual(platform._mission_control(), (ui, "dock", ["spaces"]))
+        launch.assert_not_called()
+        self.assertLessEqual(configured["dock"], 0.5)
+
+    def test_mission_control_polls_share_one_deadline(self):
+        clock = [0.0]
+        deadlines = []
+        def walk(ui, root, **kwargs):
+            deadlines.append(kwargs["deadline"])
+            clock[0] += 2.0
+            return []
+        ui = SimpleNamespace(_ax=lambda: SimpleNamespace(
+            AXUIElementCreateApplication=lambda _: "dock",
+            AXUIElementSetMessagingTimeout=lambda *_: 0))
+        apps = SimpleNamespace(runningApplicationsWithBundleIdentifier_=lambda _: [
+            SimpleNamespace(processIdentifier=lambda: 42)])
+        with patch.object(platform, "_uia", return_value=ui), \
+             patch.object(platform, "_appkit", return_value=SimpleNamespace(NSRunningApplication=apps)), \
+             patch.object(platform, "_walk_ax", side_effect=walk), \
+             patch.object(platform.subprocess, "run") as launch, \
+             patch.object(platform.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(backend, "_sleep"):
+            with self.assertRaisesRegex(RuntimeError, "time limit"):
+                platform._mission_control()
+        self.assertEqual(deadlines, [8.0] * 4)
+        self.assertEqual(launch.call_count, 1)
+        self.assertLessEqual(launch.call_args.kwargs["timeout"], 5)
+
+    def test_mission_control_refuses_unbounded_native_request_when_timeout_fails(self):
+        ui = SimpleNamespace(_ax=lambda: SimpleNamespace(
+            AXUIElementSetMessagingTimeout=lambda *_: -25202), _get=Mock())
+        with self.assertRaisesRegex(RuntimeError, "AX error -25202"):
+            list(platform._walk_ax(ui, "stale-dock"))
+        ui._get.assert_not_called()
+
     def test_clipboard_table_round_trip_preserves_tabs_quotes_newlines_unicode(self):
         rows = [["Hello\tworld", 'a"b', "line1\nline2", "你好"], ["", "42", "=SUM(A1:A2)", "😀"]]
         self.assertEqual(platform.tsv_to_rows(platform.rows_to_tsv(rows)), rows)

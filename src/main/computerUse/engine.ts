@@ -462,9 +462,10 @@ export class ComputerUseEngine {
     if (this.platform !== 'darwin' || (!this.proc && !this.attached)) return
     const cfg = await this.readConfig()
     if (!cfg.bearer) return
-    await (this.o.fetch ?? fetch)(`http://127.0.0.1:${cfg.port}/forge-input-release`, {
+    const response = await (this.o.fetch ?? fetch)(`http://127.0.0.1:${cfg.port}/forge-input-release`, {
       method: 'POST', headers: { authorization: `Bearer ${cfg.bearer}` }, signal: AbortSignal.timeout(2000)
     }).catch(() => undefined)
+    if (response && !response.ok) this.o.onLog(`Mac input cleanup failed (HTTP ${response.status}); stopping the helper.`)
   }
 
   private async health(port: number): Promise<{ ok: boolean; extension: boolean }> {

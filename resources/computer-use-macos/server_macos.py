@@ -195,7 +195,10 @@ def create_app():
         # Bypass the serialized worker so a screen-wait/Office call cannot delay
         # emergency cleanup; the input backend protects its held-key registry.
         import backend_macos
-        await asyncio.to_thread(backend_macos.release_all)
+        result = await asyncio.to_thread(backend_macos.release_all)
+        if result.get("errors"):
+            raise HTTPException(503, {"released": False, "released_count": result.get("released", 0),
+                                      "errors": result["errors"]})
         return {"released": True}
 
     @app.websocket("/ws/extension")
