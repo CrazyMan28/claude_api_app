@@ -345,7 +345,7 @@ def _register_extra(mcp: FastMCP) -> None:  # noqa: C901 - flat list of tool def
         """Release every mouse button and key held by mouse_down/key_down. Use
         it if the user reports a stuck shift/ctrl or a never-ending drag."""
         try:
-            return json.dumps(bw.release_all())
+            return json.dumps(emergency_release_input())
         except Exception as exc:
             return _err(exc)
 
@@ -1065,6 +1065,41 @@ apps = wp
 clipboard = SimpleNamespace(copy=wp.clipboard_copy, paste=wp.clipboard_paste)
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="forge-mac-native")
 _CONTEXT = threading.local()
+_CALLS_LOCK = threading.RLock()
+_CALLS: set[threading.Event] = set()
+_EMERGENCIES = 0
+_EMERGENCY_COMPLETE = threading.Event()
+_EMERGENCY_COMPLETE.set()
+
+
+def cancel_native_calls() -> int:
+    """Cancel the calls currently active or queued, without poisoning future calls."""
+    with _CALLS_LOCK:
+        pending = tuple(_CALLS)
+        for cancelled in pending:
+            cancelled.set()
+        return len(pending)
+
+
+def emergency_release_input() -> dict:
+    """Stop in-flight gestures before waiting for their input lock to release.
+
+    New calls may be submitted during recovery, but cannot execute until all
+    concurrent recovery requests finish. Otherwise a late mouse-up could release
+    a key/button held by a fresh call that started after the emergency.
+    """
+    global _EMERGENCIES
+    with _CALLS_LOCK:
+        _EMERGENCIES += 1
+        _EMERGENCY_COMPLETE.clear()
+        cancel_native_calls()
+    try:
+        return bw.release_all()
+    finally:
+        with _CALLS_LOCK:
+            _EMERGENCIES -= 1
+            if not _EMERGENCIES:
+                _EMERGENCY_COMPLETE.set()
 
 
 def _check_cancel() -> None:
@@ -1080,31 +1115,53 @@ def _retry_once_if_not_ready(action):
 
 
 def _execute(function, cancelled, args, kwargs):
-    # AppKit creates a main-thread pool itself, but this dedicated native worker
-    # needs a pool per operation to avoid accumulating Cocoa objects indefinitely.
-    if sys.platform == "darwin":
-        import objc
-        pool = objc.autorelease_pool()
-    else:
-        pool = nullcontext()
-    with pool:
-        _CONTEXT.cancelled = cancelled
-        try:
-            _check_cancel()
-            return function(*args, **kwargs)
-        finally:
+    try:
+        # AppKit creates a main-thread pool itself, but this dedicated native
+        # worker needs one per operation to avoid retaining Cocoa temporaries.
+        if sys.platform == "darwin":
+            import objc
+            pool = objc.autorelease_pool()
+        else:
+            pool = nullcontext()
+        with pool:
+            _CONTEXT.cancelled = cancelled
+            started = False
             try:
-                if cancelled.is_set():
-                    bw.release_all()
+                _check_cancel()
+                while not _EMERGENCY_COMPLETE.wait(0.05):
+                    _check_cancel()
+                _check_cancel()
+                started = True
+                return function(*args, **kwargs)
             finally:
-                _CONTEXT.cancelled = None
+                try:
+                    if started and cancelled.is_set():
+                        bw.release_all()
+                finally:
+                    _CONTEXT.cancelled = None
+    finally:
+        with _CALLS_LOCK:
+            _CALLS.discard(cancelled)
 
 
 async def native_call(function, *args, **kwargs):
     """Single native worker leaves HTTP health checks and browser I/O responsive."""
     cancelled = threading.Event()
-    future = asyncio.get_running_loop().run_in_executor(
-        _EXECUTOR, partial(_execute, function, cancelled, args, kwargs))
+    # Register before submission so emergency cleanup sees queued work as well
+    # as the operation currently holding the backend's input lock. Submission
+    # shares the lock so a cancelled old call cannot enter the queue after a
+    # fresh call submitted from another event-loop thread during recovery.
+    with _CALLS_LOCK:
+        _CALLS.add(cancelled)
+        try:
+            future = asyncio.get_running_loop().run_in_executor(
+                _EXECUTOR, partial(_execute, function, cancelled, args, kwargs))
+        except BaseException:
+            _CALLS.discard(cancelled)
+            raise
+    # A cancelled caller no longer awaits the worker, which still owns cleanup.
+    # Consume its eventual exception to avoid an unhandled-future warning.
+    future.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
     try:
         return await asyncio.shield(future)
     except asyncio.CancelledError:
@@ -1122,6 +1179,10 @@ class _NativeTools:
         def register_one(function):
             @wraps(function)
             async def call(*a, **k):
+                if function.__name__ == "input_release_all":
+                    # Recovery cannot wait in the queue behind the gesture it
+                    # needs to interrupt. The tool body establishes the gate.
+                    return await asyncio.to_thread(function, *a, **k)
                 return await native_call(function, *a, **k)
             return decorate(call)
         return register_one

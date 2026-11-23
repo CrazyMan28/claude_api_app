@@ -2,7 +2,7 @@ name: Build & release (Windows + Linux + macOS + Android)
 
 on:
   push:
-    branches: [main, 'claude/**', 'codex/**']
+    branches: [main, 'claude/**']
   pull_request:
   workflow_dispatch:
 

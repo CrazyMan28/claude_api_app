@@ -252,6 +252,106 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "127.0.0.1"):
             server_macos.create_app()
 
+    def test_recovery_interrupts_a_locked_gesture_and_discards_queued_work(self):
+        from fastapi.testclient import TestClient
+        import backend_macos
+        import tools_macos
+        app = server_macos.create_app()
+        headers = {"Authorization": "Bearer " + app.state.forge_config["bearer_token"]}
+        # Exercise the real backend mutex, sleep cancellation and held-button
+        # bookkeeping. Only the OS event injection is replaced on Linux.
+        with patch.object(backend_macos, "_mouse_event") as mouse, TestClient(app) as client:
+            for recovery in ("http", "mcp", "shutdown"):
+                with self.subTest(recovery=recovery):
+                    started = threading.Event()
+                    queued = threading.Event()
+                    queued_ran = threading.Event()
+                    outcomes = []
+
+                    def gesture():
+                        with backend_macos._INPUT_LOCK:
+                            backend_macos._HELD[("button", "left")] = time.monotonic()
+                            started.set()
+                            backend_macos._sleep(10)
+
+                    async def operations():
+                        active = asyncio.create_task(tools_macos.native_call(gesture))
+                        await asyncio.to_thread(started.wait, 1)
+                        pending = asyncio.create_task(tools_macos.native_call(queued_ran.set))
+                        await asyncio.sleep(0)  # Submit both calls before recovery.
+                        queued.set()
+                        outcomes.extend(await asyncio.gather(active, pending, return_exceptions=True))
+
+                    worker = threading.Thread(target=lambda: asyncio.run(operations()))
+                    worker.start()
+                    try:
+                        self.assertTrue(started.wait(1))
+                        self.assertTrue(queued.wait(1))
+                        before = time.monotonic()
+                        if recovery == "http":
+                            response = client.post("/forge-input-release", headers=headers)
+                            self.assertEqual(response.status_code, 200)
+                            self.assertEqual(response.json(), {"released": True})
+                        elif recovery == "mcp":
+                            result = asyncio.run(app.state.forge_mcp.call_tool("input_release_all", {}))
+                            content = result[0] if isinstance(result, tuple) else result
+                            self.assertEqual(json.loads(content[0].text)["errors"], [])
+                        else:
+                            server_macos._release_input()
+                        self.assertLess(time.monotonic() - before, 1.5,
+                                        "recovery exceeded Forge's two-second shutdown budget")
+                        worker.join(1)
+                        self.assertFalse(worker.is_alive())
+                        self.assertEqual(len(outcomes), 2)
+                        self.assertTrue(all(isinstance(outcome, InterruptedError) for outcome in outcomes))
+                        self.assertFalse(queued_ran.is_set(), "queued input ran after the emergency")
+                        self.assertFalse(backend_macos._HELD)
+                        mouse.assert_called_with("left", False, 1)
+                        self.assertEqual(asyncio.run(tools_macos.native_call(lambda: 42)), 42)
+                    finally:
+                        tools_macos.cancel_native_calls()
+                        worker.join(2)
+                        backend_macos.release_all()
+
+    def test_fresh_calls_wait_for_recovery_without_inheriting_cancellation(self):
+        import backend_macos
+        import tools_macos
+        releasing, proceed = threading.Event(), threading.Event()
+        submitted, executed = threading.Event(), threading.Event()
+        results = []
+
+        def release():
+            releasing.set()
+            proceed.wait(3)
+            return {"released": 0, "errors": []}
+
+        async def fresh_call():
+            pending = asyncio.create_task(tools_macos.native_call(lambda: (executed.set(), 42)[1]))
+            await asyncio.sleep(0)
+            submitted.set()
+            results.append(await pending)
+
+        with patch.object(backend_macos, "release_all", side_effect=release):
+            recovery = threading.Thread(target=tools_macos.emergency_release_input)
+            worker = threading.Thread(target=lambda: asyncio.run(fresh_call()))
+            recovery.start()
+            try:
+                self.assertTrue(releasing.wait(1))
+                worker.start()
+                self.assertTrue(submitted.wait(1))
+                self.assertFalse(executed.wait(0.1), "fresh input overlapped emergency cleanup")
+                proceed.set()
+                recovery.join(1)
+                worker.join(1)
+                self.assertFalse(recovery.is_alive())
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(results, [42])
+            finally:
+                proceed.set()
+                recovery.join(2)
+                if worker.ident is not None:
+                    worker.join(2)
+
     def test_native_worker_serializes_and_does_not_block_the_event_loop(self):
         import tools_macos
         active = 0

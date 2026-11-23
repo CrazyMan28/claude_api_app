@@ -55,7 +55,8 @@ the login shell and common Homebrew locations even when Forge is opened from Fin
   continue. Click Forge in the Dock to reopen it. Command-Q explicitly quits and stops
   owned commands and the engine.
 - Commands and command hooks use bash. Native mouse/keyboard tools distinguish Command,
-  Option, and Control; they do not blindly convert every Control key to Command.
+  Option, and Control. Printable shortcuts follow the active keyboard layout, including
+  layouts that change while Command is held.
 - API keys and MCP secrets use the macOS Keychain through Electron `safeStorage`.
 - Workspace names assigned by Forge are Forge aliases for Spaces. They do not rename
   Apple's labels in Mission Control.

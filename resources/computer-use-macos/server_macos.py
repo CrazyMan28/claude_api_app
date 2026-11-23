@@ -23,8 +23,8 @@ import time
 
 def _release_input() -> None:
     try:
-        import backend_macos
-        backend_macos.release_all()
+        import tools_macos
+        tools_macos.emergency_release_input()
     except Exception as exc:
         print(f"Input cleanup: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
@@ -222,10 +222,10 @@ def create_app():
 
     @app.post("/forge-input-release")
     async def release_input():
-        # Bypass the serialized worker so a screen-wait/Office call cannot delay
-        # emergency cleanup; the input backend protects its held-key registry.
-        import backend_macos
-        result = await asyncio.to_thread(backend_macos.release_all)
+        # Cancel active/queued work before waiting for the input mutex. A drag
+        # holds that mutex across its whole gesture, so release_all alone could
+        # otherwise block until after Forge's forced-shutdown timeout.
+        result = await asyncio.to_thread(tools_macos.emergency_release_input)
         if result.get("errors"):
             raise HTTPException(503, {"released": False, "released_count": result.get("released", 0),
                                       "errors": result["errors"]})

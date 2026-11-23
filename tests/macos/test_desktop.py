@@ -86,6 +86,22 @@ class GeometryTests(unittest.TestCase):
 
 
 class InputTests(unittest.TestCase):
+    def test_cancelled_input_cannot_post_late_down_events_but_can_release(self):
+        with patch.object(backend, "_check_cancel", side_effect=InterruptedError("cancelled")), \
+             patch.object(backend, "_quartz") as quartz, \
+             patch.object(backend, "_cursor_pos", return_value=(0, 0)):
+            for action in (lambda: backend._post_key(55, True),
+                           lambda: backend._mouse_event("left", True),
+                           lambda: backend._move_abs(20, 30)):
+                with backend._INPUT_LOCK, self.assertRaises(InterruptedError):
+                    action()
+                quartz.assert_not_called()
+            # Cancellation must never prevent the matching key/button up.
+            with backend._INPUT_LOCK:
+                backend._post_key(55, False)
+                backend._mouse_event("left", False)
+            self.assertEqual(quartz.return_value.CGEventPost.call_count, 2)
+
     def setUp(self):
         backend._HELD.clear()
         backend._HELD_COMBOS.clear()

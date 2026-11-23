@@ -396,6 +396,8 @@ def _source():
 
 
 def _post_key(key, down):
+    if down:
+        _check_cancel()
     q = _quartz()
     event = q.CGEventCreateKeyboardEvent(_source(), key, down)
     q.CGEventSetFlags(event, _flags())
@@ -411,6 +413,8 @@ def _cursor_pos():
 def _mouse_event(button, down, count=1):
     if button not in _BUTTONS:
         raise ValueError(f"Unknown mouse button {button!r}.")
+    if down:
+        _check_cancel()
     q = _quartz()
     kind = {"left": (q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp),
             "right": (q.kCGEventRightMouseDown, q.kCGEventRightMouseUp)}.get(
@@ -422,6 +426,7 @@ def _mouse_event(button, down, count=1):
 
 
 def _move_abs(x, y):
+    _check_cancel()
     q = _quartz()
     held = next((b for b in _BUTTONS if ("button", b) in _HELD), None)
     kind = {"left": q.kCGEventLeftMouseDragged, "right": q.kCGEventRightMouseDragged}.get(
