@@ -1,3 +1,5 @@
+import { delegationModels, sameProviderSettings, defaultRoute } from '@shared/delegation'
+import { modelProvider, modelEfforts, type Provider } from '@shared/models'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { addUsage, findModel, resolveAllowedModel, ZERO_USAGE, type Effort } from '@shared/models'
@@ -31,6 +33,7 @@ export interface CallerContext {
   mainProjectDir: string | null
   model: string
   profileId: string | null
+  allowedTools?: string[]
   slot?: SlotControl
   onWaiting?(waiting: boolean): void
 }
@@ -134,22 +137,29 @@ export class SubagentManager {
   }
 
   /** Allowlist enforcement: never substitutes a model that was not asked for. */
-  async resolveModel(requested: string | undefined, custom: CustomAgentDef | undefined, caller: CallerContext, s: SubagentSettings): Promise<{ model: string } | { error: string }> {
-    const allowed = s.allowedModels
+  async resolveModel(requested: string | undefined, custom: CustomAgentDef | undefined, caller: CallerContext, s: SubagentSettings, targetProvider?: Provider): Promise<{ model: string; profileId: string | null; defaultEffort: Effort } | { error: string }> {
+    const source = modelProvider(caller.model)
+    const allowed = delegationModels(s, source)
     if (!allowed.length) return { error: 'Delegation is disabled: no subagent models are allowed (Settings → Subagents).' }
     let ref = requested?.trim()
     if (!ref && custom?.model) ref = custom.model === 'inherit' ? caller.model : custom.model
-    if (!ref) ref = s.defaultModel
+    if (!ref) ref = targetProvider && targetProvider !== source ? (s.crossProvider?.[source] ?? defaultRoute(source)).defaultModel : sameProviderSettings(s, source).defaultModel
     const model = resolveAllowedModel(ref, allowed)
     if (!model) {
       return { error: `"${ref}" is not an allowed subagent model. Allowed models: ${allowed.map((m) => `${m} (${findModel(m)?.label ?? 'custom'})`).join(', ')}. Choose one of those; Forge never substitutes a different model.` }
     }
-    // Availability is checked against the session's own API profile (its key's model list).
-    const available = await Promise.resolve(this.host.deps.profileModels?.(caller.profileId) ?? null).catch(() => null)
+    const target = modelProvider(model)
+    if (targetProvider && target !== targetProvider) return { error: 'The requested provider and model disagree. Choose an allowed model for that provider.' }
+    const route = s.crossProvider?.[source] ?? defaultRoute(source)
+    const profileId = target === source ? caller.profileId ?? this.host.deps.settings.profiles.defaultId() : route.profileId
+    if (target !== source && (!route.enabled || !profileId || !this.host.deps.settings.profiles.exists(profileId) || this.host.deps.settings.profiles.provider(profileId) !== target || !this.host.deps.settings.getApiKey(profileId))) {
+      return { error: 'Cross-provider delegation needs an enabled route and a usable matching API profile in Settings → Subagents.' }
+    }
+    const available = await Promise.resolve(this.host.deps.profileModels?.(profileId) ?? null).catch(() => null)
     if (available && available.length && !available.some((id) => id === model || id.startsWith(`${model}-`))) {
       return { error: `${model} is on the allowlist but this session's API profile cannot use it (it is not in the profile's model list). Choose another allowed model.` }
     }
-    return { model }
+    return { model, profileId, defaultEffort: target === source ? sameProviderSettings(s, source).defaultEffort : route.defaultEffort }
   }
 
   private spawnLimitError(sessionId: string): string | null {
@@ -196,10 +206,10 @@ export class SubagentManager {
         return err(`Unknown agent_type "${args.agentType}".${names.length ? ` Available: ${names.join(', ')}.` : ' No custom agents are installed.'}`)
       }
     }
-    const m = await this.resolveModel(args.model, custom, caller, s)
+    const m = await this.resolveModel(args.model, custom, caller, s, args.provider)
     if ('error' in m) return err(m.error)
-    const effort = (args.effort ?? s.defaultEffort) as Effort
-    if (!s.allowedEfforts.includes(effort)) return err(`Effort "${effort}" is not allowed for subagents. Allowed: ${s.allowedEfforts.join(', ')}.`)
+    const effort = (args.effort ?? m.defaultEffort) as Effort
+    if (!s.allowedEfforts.includes(effort) || !modelEfforts(m.model).includes(effort)) return err(`Effort "${effort}" is not allowed for subagents. Allowed: ${s.allowedEfforts.join(', ')}.`)
     if (args.strategy === 'worktree' && !(await repoRoot(caller.workDir))) {
       return err('The worktree strategy needs a git repository, and this project folder is not one. Use "serialized" (exclusive writes in the shared folder) or "shared" instead.')
     }
@@ -216,7 +226,9 @@ export class SubagentManager {
       agentType: custom?.name ?? null,
       model: m.model,
       effort,
-      profileId: caller.profileId ?? this.host.deps.settings.profiles.defaultId(),
+      profileId: m.profileId,
+      parentProvider: modelProvider(caller.model),
+      toolAllowlist: caller.allowedTools,
       mode: args.mode,
       strategy: args.strategy,
       status: 'queued',
@@ -297,6 +309,12 @@ export class SubagentManager {
       rec.waitingFor = null
       rec.startedAt ??= Date.now()
       await this.persist(rec)
+      const source = rec.parentProvider ?? modelProvider(rec.model)
+      if (source !== modelProvider(rec.model)) {
+        const route = host.deps.settings.get().subagents.crossProvider?.[source]
+        if (!route?.enabled || route.profileId !== rec.profileId || !route.allowedModels.includes(rec.model)) throw new Error('Cross-provider delegation settings changed while this agent was queued. Retry with the current settings.')
+      }
+      if (host.deps.settings.profiles.provider(rec.profileId) !== modelProvider(rec.model)) throw new Error('Subagent model and API profile providers do not match.')
       const streamer = host.deps.streamer(rec.profileId)
       if (!streamer) throw new Error(`The API profile "${host.deps.settings.profiles.name(rec.profileId) ?? 'default'}" has no usable key.`)
 
@@ -351,7 +369,7 @@ export class SubagentManager {
       }
       const canDelegate = (): boolean => {
         const s = host.deps.settings.get().subagents
-        return rec.depth < s.maxDepth && s.allowedModels.length > 0
+        return rec.depth < s.maxDepth && delegationModels(s, modelProvider(rec.model)).length > 0
       }
       if (rec.messages.length === 0) {
         const first: ApiMessage = { role: 'user', content: [{ type: 'text', text: rec.prompt }] }
@@ -360,6 +378,10 @@ export class SubagentManager {
         host.deps.emit(rec.sessionId, { type: 'messages_appended', messages: [first], agentId: rec.id, startIndex: 0 })
       }
       const sid = rec.sessionId
+      const effectiveTools = () => buildToolSet({
+        isMain: false, hasProject: true, canDelegate: canDelegate(), hasSkills: skills.length > 0,
+        mcpTools: host.deps.mcp?.toolsFor(mainProjectDir) ?? [], allow: custom?.tools ?? null
+      }).filter(t => !rec.toolAllowlist || rec.toolAllowlist.includes(t.name))
       const result = await host.loop({
         sessionId: sid,
         agent: identity,
@@ -367,16 +389,8 @@ export class SubagentManager {
         model: rec.model,
         effort: rec.effort,
         messages: rec.messages,
-        tools: () =>
-          buildToolSet({
-            isMain: false,
-            hasProject: true,
-            canDelegate: canDelegate(),
-            hasSkills: skills.length > 0,
-            mcpTools: host.deps.mcp?.toolsFor(mainProjectDir) ?? [],
-            allow: custom?.tools ?? null
-          }),
-        toolEnv: () => host.toolEnv(mainProjectDir, rec.depth, false),
+        tools: effectiveTools,
+        toolEnv: () => host.toolEnv(mainProjectDir, rec.depth, false, modelProvider(rec.model)),
         system: systemPrompt({
           projectDir: workDir,
           platform: host.platform,
@@ -446,6 +460,7 @@ export class SubagentManager {
             mainProjectDir,
             model: rec.model,
             profileId: rec.profileId,
+            allowedTools: effectiveTools().map(t => t.name),
             slot,
             onWaiting: (w) => setWaiting(w, 'subagent')
           }),
@@ -778,7 +793,11 @@ export class SubagentManager {
     const rec = await this.store.get(id)
     if (!this.authorized(caller, rec)) return err(`No subagent ${id} that you can access.`)
     if (!['failed', 'cancelled', 'interrupted'].includes(rec.status)) return err(`Only failed, cancelled or interrupted subagents can be retried (${id} is ${rec.status}).`)
-    return this.spawn(caller, { description: rec.description, prompt: rec.prompt, model: rec.model, effort: rec.effort, mode, strategy: rec.strategy, agentType: rec.agentType ?? undefined }, signal, rec.id)
+    const route = await this.resolveModel(rec.model, undefined, caller, this.host.deps.settings.get().subagents)
+    if ('error' in route) return err(route.error)
+    if (route.profileId !== rec.profileId) return err('The billing profile for this retry changed. Start a new delegation explicitly instead.')
+    const retryCaller = { ...caller, allowedTools: rec.toolAllowlist ? rec.toolAllowlist.filter(t => !caller.allowedTools || caller.allowedTools.includes(t)) : caller.allowedTools }
+    return this.spawn(retryCaller, { description: rec.description, prompt: rec.prompt, model: rec.model, effort: rec.effort, mode, strategy: rec.strategy, agentType: rec.agentType ?? undefined }, signal, rec.id)
   }
 
   // ------------------------------------------------------------ control
@@ -789,6 +808,10 @@ export class SubagentManager {
     if (!l) return
     l.abort.abort()
     for (const c of [...this.live.values()]) if (c.parentKey === id) this.cancel(c.rec.id)
+  }
+
+  usesProfile(profileId: string): boolean {
+    return [...this.live.values()].some(l => l.rec.profileId === profileId)
   }
 
   cancelSession(sessionId: string): void {

@@ -1,3 +1,4 @@
+import { providerLabel, modelProvider, modelEfforts } from '@shared/models'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ChevronDown, CircleDollarSign, FolderOpen, KeyRound, Menu, PanelRight, PanelRightClose, ShieldCheck, WifiOff, X } from 'lucide-react'
@@ -45,7 +46,16 @@ export function App() {
   const [panelWidth, setPanelWidth] = useState<number | null>(null)
   const [winWidth, setWinWidth] = useState(() => window.innerWidth)
   const [resizing, setResizing] = useState(false)
-  const [availableModels, setAvailableModels] = useState<string[] | null>(null)
+  const [modelsByProfile, setModelsByProfile] = useState<Record<string, string[] | null>>({})
+  const activeProfileId = current?.profileId ?? settings?.defaultProfileId ?? null
+  const availableModels = activeProfileId ? modelsByProfile[activeProfileId] ?? null : null
+  useEffect(() => {
+    if (!activeProfileId) return
+    let active = true
+    void window.forge.profileModels(activeProfileId).then(ids => { if (active) setModelsByProfile(old => ({ ...old, [activeProfileId]: ids })) }).catch(() => {})
+    return () => { active = false }
+  }, [activeProfileId, settings])
+
   const [refreshKey, setRefreshKey] = useState(0)
   const [subagents, setSubagents] = useState<SubagentSummary[]>([])
   const [jobs, setJobs] = useState<JobSummary[]>([])
@@ -623,7 +633,7 @@ export function App() {
             <span className="session-title" title={current?.title}>
               {current?.title ?? 'New session'}
             </span>
-            <button className="chip" onClick={() => void pickProject()} title={current?.projectDir ?? 'Choose the folder Claude may read and modify'} disabled={running || !!viewId}>
+            <button className="chip" onClick={() => void pickProject()} title={current?.projectDir ?? 'Choose the folder the agent may read and modify'} disabled={busy || !!viewId}>
               <FolderOpen size={13} />
               <span className="truncate">{current?.projectDir ? basename(current.projectDir) : 'Choose project folder'}</span>
             </button>
@@ -632,8 +642,8 @@ export function App() {
                 <KeyRound size={12} />
                 <select value={current?.profileId ?? settings?.defaultProfileId ?? ''} disabled={busy || !!viewId} onChange={(e) => void patchSession({ profileId: e.target.value })} aria-label="API profile">
                   {profiles.map((p) => (
-                    <option key={p.id} value={p.id} disabled={!p.keyHint}>
-                      {p.name}
+                    <option key={p.id} value={p.id} disabled={p.unreadable}>
+                      {p.name} · {providerLabel(p.provider ?? 'anthropic')}
                     </option>
                   ))}
                 </select>
@@ -641,14 +651,14 @@ export function App() {
               </label>
             )}
             <label className="select" title="Model">
-              <select value={current?.model ?? settings?.defaultModel ?? ''} disabled={running || !!viewId} onChange={(e) => void patchSession({ model: e.target.value })}>
-                <ModelOptions available={availableModels} />
+              <select value={current?.model ?? settings?.defaultModel ?? ''} disabled={busy || !!viewId} onChange={(e) => void patchSession({ model: e.target.value })}>
+                <ModelOptions available={availableModels} provider={profiles.find(p => p.id === activeProfileId)?.provider ?? 'anthropic'} />
               </select>
               <ChevronDown size={12} />
             </label>
             <div className="segmented" title="Thinking effort">
-              {EFFORTS.map((e) => (
-                <button key={e} className={(current?.effort ?? settings?.defaultEffort) === e ? 'on' : ''} disabled={running || !!viewId} onClick={() => void patchSession({ effort: e as Effort })}>
+              {modelEfforts(current?.model ?? settings?.defaultModel ?? '').map((e) => (
+                <button key={e} className={(current?.effort ?? settings?.defaultEffort) === e ? 'on' : ''} disabled={busy || !!viewId} onClick={() => void patchSession({ effort: e as Effort })}>
                   {e}
                 </button>
               ))}
@@ -832,7 +842,7 @@ export function App() {
             initialTab={settingsTab}
             onClose={() => setShowSettings(false)}
             onChange={setSettings}
-            onModels={setAvailableModels}
+            onModels={(ids, pid) => setModelsByProfile(old => ({ ...old, [pid]: ids }))}
           />
         )}
       </AnimatePresence>

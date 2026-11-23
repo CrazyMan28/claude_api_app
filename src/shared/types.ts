@@ -1,4 +1,4 @@
-import type { Effort, TokenUsage } from './models'
+import type { Effort, TokenUsage, Provider } from './models'
 
 /**
  * Persisted conversation history uses the exact block shapes the Messages API
@@ -11,7 +11,20 @@ export interface ApiBlock {
   [key: string]: unknown
 }
 
+export interface NativeTurn {
+  credentialRevision?: string
+  provider: Provider
+  profileId: string | null
+  model: string
+  prefixHash: string
+  items: unknown[]
+}
+
 export interface ApiMessage {
+  provider?: Provider
+  model?: string
+  profileId?: string | null
+  native?: NativeTurn
   role: 'user' | 'assistant'
   content: string | ApiBlock[]
 }
@@ -33,6 +46,8 @@ export interface ToolMeta {
 }
 
 export interface MessageUsageRecord {
+  provider?: Provider
+  profileId?: string | null
   /** index into Session.messages of the assistant message */
   index: number
   model: string
@@ -96,6 +111,7 @@ export interface WorktreeInfo {
 }
 
 export interface SubagentSummary {
+  parentProvider?: Provider
   id: string
   sessionId: string
   /** null: spawned by the main agent */
@@ -134,6 +150,7 @@ export interface SubagentSummary {
 }
 
 export interface SubagentRecord extends SubagentSummary {
+  toolAllowlist?: string[]
   prompt: string
   messages: ApiMessage[]
   toolMeta: Record<string, ToolMeta>
@@ -141,7 +158,17 @@ export interface SubagentRecord extends SubagentSummary {
   report: string | null
 }
 
+export interface DelegationRoute {
+  enabled: boolean
+  profileId: string | null
+  allowedModels: string[]
+  defaultModel: string
+  defaultEffort: Effort
+}
+
 export interface SubagentSettings {
+  openai?: { allowedModels: string[]; defaultModel: string; defaultEffort: Effort }
+  crossProvider?: Record<Provider, DelegationRoute>
   /** models the main agent may choose for subagents (enforced by the runtime) */
   allowedModels: string[]
   allowedEfforts: Effort[]
@@ -329,6 +356,7 @@ export interface RemoteSettings {
 }
 
 export interface ApiProfileView {
+  provider?: Provider
   id: string
   name: string
   /** masked identifier, e.g. sk-ant-api…1234 (never the key) */
@@ -747,11 +775,12 @@ export interface ForgeApi {
   clearApiKey(): Promise<PublicSettings>
   testApiKey(): Promise<ApiKeyTestResult>
   // API profiles (desktop only)
-  addProfile(name: string, key: string): Promise<PublicSettings>
+  addProfile(name: string, key: string, provider?: Provider): Promise<PublicSettings>
   renameProfile(id: string, name: string): Promise<PublicSettings>
   replaceProfileKey(id: string, key: string): Promise<PublicSettings>
   deleteProfile(id: string): Promise<PublicSettings>
   setDefaultProfile(id: string): Promise<PublicSettings>
+  profileModels(id: string): Promise<string[] | null>
   testProfile(id: string): Promise<ApiKeyTestResult>
   /** finish the one-time naming of an imported key (null: keep "Imported API Key") */
   completeMigration(name: string | null): Promise<PublicSettings>

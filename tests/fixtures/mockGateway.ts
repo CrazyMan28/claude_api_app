@@ -38,7 +38,7 @@ export interface MockGateway {
   /** expire every access token now */
   expireAll(): void
   /** list_changed: add a tool at runtime */
-  addTool(name: string): void
+  addTool(name: string, image?: { data: string; mimeType: string }): void
   close(): Promise<void>
 }
 
@@ -60,7 +60,7 @@ export async function startMockGateway(o: MockGatewayOptions = {}): Promise<Mock
   const tokenRequests: MockGateway['tokenRequests'] = []
   const revoked: string[] = []
   const authorizeRequests: URL[] = []
-  const extraTools: string[] = []
+  const extraTools: { name: string; image?: { data: string; mimeType: string } }[] = []
   const ttl = o.accessTtlSeconds ?? 3600
   let base = ''
 
@@ -99,7 +99,7 @@ export async function startMockGateway(o: MockGatewayOptions = {}): Promise<Mock
       })
       return { content: [{ type: 'text', text: 'done' }] }
     })
-    for (const t of extraTools) s.registerTool(t, { description: `dynamic ${t}`, inputSchema: {} }, async () => ({ content: [{ type: 'text', text: t }] }))
+    for (const t of extraTools) s.registerTool(t.name, { description: `dynamic ${t.name}`, inputSchema: {} }, async () => ({ content: t.image ? [{ type: 'image' as const, ...t.image }] : [{ type: 'text' as const, text: t.name }] }))
     return s
   }
 
@@ -222,7 +222,7 @@ export async function startMockGateway(o: MockGatewayOptions = {}): Promise<Mock
     expireAll: () => {
       for (const k of access.keys()) access.set(k, 0)
     },
-    addTool: (name) => extraTools.push(name),
+    addTool: (name, image) => extraTools.push({ name, image }),
     close: () =>
       new Promise((r) => {
         server.closeAllConnections()

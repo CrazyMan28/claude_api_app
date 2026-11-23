@@ -1,9 +1,13 @@
+import { delegationModels, sameProviderSettings } from '@shared/delegation'
 import Anthropic from '@anthropic-ai/sdk'
+import OpenAI from 'openai'
+import { anthropicOptions } from '../providers/anthropic'
+export { sdkStreamer } from '../providers/anthropic'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { estimateCost, findModel, ZERO_USAGE, addUsage, type Effort, type TokenUsage } from '@shared/models'
+import { estimateCost, findModel, modelProvider, modelEfforts, ZERO_USAGE, addUsage, type Effort, type TokenUsage } from '@shared/models'
 import type {
   AgentEvent,
   ApiBlock,
@@ -43,26 +47,18 @@ import { JobManager } from './jobs'
 import { formatAnswers, validateAnswers } from './questions'
 import { LimitError, describeApiError, isAbort } from './errors'
 
-type BetaMessage = Anthropic.Beta.BetaMessage
+export type ProviderMessage = Anthropic.Beta.BetaMessage & { native?: import('@shared/types').NativeTurn; normalizedUsage?: TokenUsage }
+type BetaMessage = ProviderMessage
 type BetaParams = Anthropic.Beta.MessageCreateParamsNonStreaming
 
-/** What the agent loop needs from the Messages API. Real code uses the SDK; tests pass a fake. */
+/** Shared block-stream contract. Its legacy Messages-shaped blocks keep saved chats compatible;
+ * provider adapters alone serialize requests and native continuation data onto their API. */
 export interface MessageStreamer {
   stream(
     params: BetaParams,
     signal: AbortSignal,
     onEvent: (ev: Anthropic.Beta.BetaRawMessageStreamEvent) => void
   ): Promise<BetaMessage>
-}
-
-export function sdkStreamer(client: Anthropic): MessageStreamer {
-  return {
-    async stream(params, signal, onEvent) {
-      const stream = client.beta.messages.stream(params, { signal })
-      for await (const ev of stream) onEvent(ev)
-      return stream.finalMessage()
-    }
-  }
 }
 
 export interface AgentDeps {
@@ -128,12 +124,13 @@ function estimateRequestCost(model: string, system: string, messages: ApiMessage
 const RATE_RETRIES = 4
 
 function isRateLimited(err: unknown): boolean {
+  if (err instanceof OpenAI.APIError) return err.status === 429 && err.code !== 'insufficient_quota' || err.status === 503
   return err instanceof Anthropic.RateLimitError || (err instanceof Anthropic.APIError && err.status === 529)
 }
 
 /** Honour retry-after (seconds or HTTP date), else exponential back-off; bounded to 2s..120s. */
 export function retryAfterMs(err: unknown, round: number): number {
-  const h = err instanceof Anthropic.APIError ? err.headers : undefined
+  const h = (err instanceof Anthropic.APIError || err instanceof OpenAI.APIError) ? err.headers : undefined
   const raw = h?.get?.('retry-after') ?? null
   let ms = NaN
   if (raw) {
@@ -236,7 +233,7 @@ export class Agent {
     for (const r of fixed) this.subagents.emitUpdate(r)
     // undelivered background reports wait for the main agent's next message (no surprise runs at launch)
     for (const sid of await this.subagents.recoverInbox()) {
-      const ev: AgentEvent = { type: 'notice', level: 'info', message: 'Background subagent results from before Forge restarted are waiting. They will be handed to Claude with your next message (or press Continue).' }
+      const ev: AgentEvent = { type: 'notice', level: 'info', message: 'Background subagent results from before Forge restarted are waiting. They will be handed to the agent with your next message (or press Continue).' }
       this.startupNotices.push({ sessionId: sid, ev })
       this.deps.emit(sid, ev)
     }
@@ -342,13 +339,13 @@ export class Agent {
     if ([...this.orphanQuestions.values()].some((q) => q.sessionId === sessionId)) return
     const auto = (subs > 0 && settings.subagents.autoContinue) || (jobs > 0 && settings.jobs.autoContinue)
     if (!auto) {
-      this.deps.emit(sessionId, { type: 'notice', level: 'info', message: `A background ${subs ? 'subagent' : 'command'} finished. Its result will be handed to Claude with your next message (or press Continue).` })
+      this.deps.emit(sessionId, { type: 'notice', level: 'info', message: `A background ${subs ? 'subagent' : 'command'} finished. Its result will be handed to the agent with your next message (or press Continue).` })
       return
     }
     void this.start(sessionId, async () => {
       const blocks = await this.drainMain(sessionId)
       return blocks.length ? [{ role: 'user', content: blocks }] : null
-    }).catch((err) => this.deps.emit(sessionId, { type: 'notice', level: 'warn', message: `Could not hand a background result to Claude: ${(err as Error).message}` }))
+    }).catch((err) => this.deps.emit(sessionId, { type: 'notice', level: 'warn', message: `Could not hand a background result to the agent: ${(err as Error).message}` }))
   }
 
   /** Stop the main run and every subagent of the session (and, per policy, their background jobs). */
@@ -576,10 +573,13 @@ export class Agent {
       this.runs.delete(sessionId)
       throw new Error("This session's API profile was removed. Choose another profile for it first.")
     }
+    const provider = this.deps.settings.profiles.provider(profileId)
+    if (modelProvider(session.model) !== provider) throw new Error('The selected model does not belong to this API profile. Select a compatible model.')
+    if (!modelEfforts(session.model).includes(session.effort)) throw new Error('This model does not support the selected reasoning effort.')
     const streamer = this.deps.streamer(profileId)
     if (!streamer) {
       this.runs.delete(sessionId)
-      throw new Error(profileId ? `The API profile "${this.deps.settings.profiles.name(profileId)}" has no usable key. Fix it in Settings.` : 'Add your Anthropic API key in Settings first.')
+      throw new Error(profileId ? `The API profile "${this.deps.settings.profiles.name(profileId)}" has no usable key. Fix it in Settings.` : 'Add your API key in Settings first.')
     }
     let fresh: ApiMessage[] | null
     const repair = this.repairDangling(session, answers)
@@ -610,7 +610,7 @@ export class Agent {
       const settings = this.deps.settings.get()
       await Promise.all([this.deps.mcp?.ensureConnected?.(session.projectDir).catch(() => undefined), this.deps.plugins?.warmProject?.(session.projectDir).catch(() => undefined)])
       const agent: AgentIdentity = { id: null, key: this.subagents.mainKey(sessionId), label: 'the main agent', isMain: true, depth: 0 }
-      const canDelegate = settings.subagents.maxDepth >= 1 && settings.subagents.allowedModels.length > 0
+      const canDelegate = settings.subagents.maxDepth >= 1 && delegationModels(settings.subagents, provider).length > 0
       const skills = this.deps.plugins?.skills(session.projectDir) ?? []
       const result = await this.loop({
         sessionId,
@@ -623,11 +623,11 @@ export class Agent {
           buildToolSet({
             isMain: true,
             hasProject: !!session.projectDir,
-            canDelegate: this.deps.settings.get().subagents.maxDepth >= 1 && this.deps.settings.get().subagents.allowedModels.length > 0,
+            canDelegate: this.deps.settings.get().subagents.maxDepth >= 1 && delegationModels(this.deps.settings.get().subagents, provider).length > 0,
             hasSkills: skills.length > 0,
             mcpTools: this.deps.mcp?.toolsFor(session.projectDir) ?? []
           }),
-        toolEnv: () => this.toolEnv(session.projectDir, 0, true),
+        toolEnv: () => this.toolEnv(session.projectDir, 0, true, provider),
         system: systemPrompt({ projectDir: session.projectDir, platform: this.platform, skills, canDelegate }),
         projectDir: session.projectDir,
         signal: run.abort.signal,
@@ -682,13 +682,13 @@ export class Agent {
     }
   }
 
-  toolEnv(projectDir: string | null, depth: number, isMain: boolean): ToolEnv {
+  toolEnv(projectDir: string | null, depth: number, isMain: boolean, provider: import('@shared/models').Provider = 'anthropic'): ToolEnv {
     const sub = this.deps.settings.get().subagents
     return {
-      allowedModels: sub.allowedModels,
+      allowedModels: delegationModels(sub, provider),
       allowedEfforts: sub.allowedEfforts,
-      defaultModel: sub.defaultModel,
-      defaultEffort: sub.defaultEffort,
+      defaultModel: sameProviderSettings(sub, provider).defaultModel,
+      defaultEffort: sameProviderSettings(sub, provider).defaultEffort,
       customAgents: (this.deps.plugins?.customAgents(projectDir) ?? []).map((a) => ({ name: a.name, description: a.description })),
       canNest: depth + 1 < sub.maxDepth,
       isMain,
@@ -757,19 +757,12 @@ export class Agent {
     const params: BetaParams = {
       model: o.model,
       max_tokens: 64000,
-      system: [{ type: 'text', text: o.system, cache_control: { type: 'ephemeral' } }],
+      system: o.system,
       messages: o.messages as Anthropic.Beta.BetaMessageParam[],
-      thinking: { type: 'adaptive', display: 'summarized' },
-      output_config: { effort: o.effort },
-      // Automatic caching of the growing conversation tail.
-      cache_control: { type: 'ephemeral' }
+      output_config: { effort: o.effort }
     }
     if (tools.length) params.tools = apiToolDefs(tools, o.toolEnv())
-    if (fallback) {
-      params.betas = ['server-side-fallback-2026-07-01']
-      params.fallbacks = 'default'
-    }
-    return params
+    return modelProvider(o.model) === 'anthropic' ? anthropicOptions(params, fallback) : params
   }
 
   /**
@@ -819,7 +812,7 @@ export class Agent {
           o.emit({ type: 'notice', level: 'warn', message: `The API is ${(err as InstanceType<typeof Anthropic.APIError>).status === 429 ? 'rate limiting requests' : 'overloaded'}; all agents of this API profile pause for ${Math.ceil(ms / 1000)}s, then retry (${rateRetries}/${RATE_RETRIES}).` })
           continue
         }
-        if (err instanceof Anthropic.APIError || isAbort(err, o.signal) || attempt >= 2) throw err
+        if (err instanceof Anthropic.APIError || err instanceof OpenAI.APIError || isAbort(err, o.signal) || attempt >= 2) throw err
         o.emit({ type: 'notice', level: 'warn', message: 'A tool call arrived malformed; retrying the request.' })
       }
     }
@@ -841,6 +834,8 @@ export class Agent {
       this.checkLimits(o.sessionId, o.agent.id)
       steps++
 
+      const limits = this.deps.settings.get()
+      if (!findModel(o.model) && [limits.limitPerSession, limits.limitDaily, limits.limitMonthly, limits.subagents.limitPerSubagent, limits.subagents.limitSubagentsPerSession].some(n => n > 0)) throw new LimitError('This model has no published price in Forge. Choose a priced model to enforce your spending limits.')
       const tools = o.tools()
       const partial = new Map<number, string>()
       const release = this.deps.ledger.reserve(o.sessionId, o.agent.id, estimateRequestCost(o.model, o.system, o.messages))
@@ -860,12 +855,12 @@ export class Agent {
         }
         throw err
       }
-      const u = toTokenUsage(msg.usage)
+      const u = msg.normalizedUsage ?? toTokenUsage(msg.usage)
       const c = estimateCost(msg.model, u)
       usage = addUsage(usage, u)
       cost = cost === null || c === null ? null : cost + c
       try {
-        await this.deps.ledger.record({ ts: Date.now(), sessionId: o.sessionId, model: msg.model, usage: u, cost: c, profileId: o.profileId, agentId: o.agent.id })
+        await this.deps.ledger.record({ ts: Date.now(), sessionId: o.sessionId, model: msg.model, provider: modelProvider(o.model), usage: u, cost: c, profileId: o.profileId, agentId: o.agent.id })
       } finally {
         release()
       }
@@ -874,13 +869,13 @@ export class Agent {
       const content = msg.content as unknown as ApiBlock[]
       const textNow = content.filter((b) => b.type === 'text').map((b) => String(b.text ?? '')).join('\n').trim()
       if (textNow) finalText = textNow
-      const assistant: ApiMessage = { role: 'assistant', content }
-      const record: MessageUsageRecord = { index: o.messages.length, model: msg.model, usage: u, cost: c, stopReason: msg.stop_reason }
+      const assistant: ApiMessage = { role: 'assistant', content, profileId: o.profileId, provider: modelProvider(o.model), model: o.model, ...(msg.native ? { native: msg.native } : {}) }
+      const record: MessageUsageRecord = { index: o.messages.length, profileId: o.profileId, model: msg.model, provider: modelProvider(o.model), usage: u, cost: c, stopReason: msg.stop_reason }
 
       if (msg.stop_reason === 'refusal') {
         // A refusal can cut content off mid-block: don't keep it in history.
         const why = msg.stop_details && 'explanation' in msg.stop_details ? msg.stop_details.explanation : null
-        return done('refusal', `Claude declined this request${why ? `: ${why}` : '.'}`)
+        return done('refusal', `The model declined this request${why ? `: ${why}` : '.'}`)
       }
 
       const toolUses = content.filter((b) => b.type === 'tool_use') as unknown as Anthropic.Beta.BetaToolUseBlock[]
@@ -889,7 +884,7 @@ export class Agent {
 
       if (msg.stop_reason === 'pause_turn') continue
       if (toolUses.length === 0) {
-        if (msg.stop_reason === 'max_tokens') return done('max_tokens', 'The response hit the output token limit. Press Continue to let Claude keep going.')
+        if (msg.stop_reason === 'max_tokens') return done('max_tokens', 'The response hit the output token limit. Press Continue to let the agent keep going.')
         // Background subagent reports that arrived during this turn: hand them over now.
         let inbox = await o.drainInbox()
         if (!inbox.length && o.awaitChildren) inbox = (await o.awaitChildren()) ?? []
@@ -936,7 +931,7 @@ export class Agent {
           continue
         }
         const out = await this.runTool(o, tools, tu)
-        results.push({ type: 'tool_result', tool_use_id: tu.id, content: out.content || '(no output)', ...(out.isError ? { is_error: true } : {}) })
+        results.push({ type: 'tool_result', tool_use_id: tu.id, content: out.images?.length ? [{ type: 'text', text: out.content || '(no output)' }, ...out.images] : out.content || '(no output)', ...(out.isError ? { is_error: true } : {}) })
       }
       // Safe boundary: tool results first, then any background reports that came in meanwhile.
       results.push(...(await o.drainInbox()))

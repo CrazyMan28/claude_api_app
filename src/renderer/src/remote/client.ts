@@ -169,6 +169,7 @@ export function createRemoteForge(
     replaceProfileKey: notOnPhone('API profiles'),
     deleteProfile: notOnPhone('API profiles'),
     setDefaultProfile: notOnPhone('API profiles'),
+    profileModels: (id) => rpc('profiles:models', id),
     testProfile: notOnPhone('API profiles'),
     completeMigration: notOnPhone('API profiles'),
     listSubagents: (sessionId) => rpc('subagents:list', sessionId),

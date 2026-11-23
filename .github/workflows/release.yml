@@ -39,7 +39,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cat > notes.md <<'NOTES'
-          Forge — a Windows, Linux and macOS desktop coding agent (with an Android companion app) that calls the Anthropic Messages API directly with your own API key.
+          Forge — a Windows, Linux and macOS desktop coding agent (with an Android companion app) that calls Anthropic or OpenAI directly with your own API keys.
 
           **Downloads**
           - `Forge-Setup-1.0.${{ github.run_number }}.exe` — installer (recommended)
@@ -79,6 +79,8 @@ jobs:
       - run: npm run build
       - name: UI end-to-end test (Electron under Xvfb)
         run: xvfb-run -a -s "-screen 0 1600x1000x24" node e2e/ui.e2e.mjs
+      - name: Claude and OpenAI provider integration
+        run: xvfb-run -a node e2e/providers.e2e.mjs
       - name: Phone end-to-end test (Android web layer paired with the desktop app)
         run: |
           npm run build:mobile
@@ -115,10 +117,14 @@ jobs:
       - run: npm run build
       - name: UI end-to-end test on Windows (real DPAPI key storage)
         run: node e2e/ui.e2e.mjs
+      - name: Claude and OpenAI providers with the native OS keystore
+        run: node e2e/providers.e2e.mjs
       - name: Package installer and portable EXE
         run: npx electron-builder --win --publish never
       - name: Smoke-test the packaged app
         run: node e2e/packaged-smoke.mjs
+      - name: Packaged Claude and OpenAI provider integration
+        run: node e2e/providers.e2e.mjs --packaged
       - name: List build output
         shell: bash
         run: ls -la dist
@@ -230,6 +236,8 @@ jobs:
       - run: npm run build
       - name: UI end-to-end test (real macOS Keychain)
         run: node e2e/ui.e2e.mjs
+      - name: Claude and OpenAI providers with the native OS keystore
+        run: node e2e/providers.e2e.mjs
       - name: Android companion against the Mac host
         run: |
           npm run build:mobile
@@ -240,6 +248,8 @@ jobs:
         run: python3 build/macos/verify_artifacts.py
       - name: Smoke-test packaged Forge and real Keychain
         run: node e2e/packaged-smoke.mjs
+      - name: Packaged Claude and OpenAI provider integration
+        run: node e2e/providers.e2e.mjs --packaged
       - name: Verify the bundled engine without system Python or desktop permission
         run: node e2e/packaged-engine.e2e.mjs
       - name: Packaged background-job, close/reopen and shutdown tests

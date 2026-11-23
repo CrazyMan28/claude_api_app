@@ -135,6 +135,20 @@ describe('MCP over Streamable HTTP', () => {
     expect((await p2).content).toMatch(/disabled or removed/)
   })
 
+  it('preserves bounded screenshot images for both provider adapters', async () => {
+    const gw = await startMockGateway()
+    gw.addTool('screenshot', { data: 'AAAA', mimeType: 'image/png' })
+    gw.addTool('unsupported_image', { data: 'AAAA', mimeType: 'image/svg+xml' })
+    const { store, mgr } = await setup(gw)
+    const s = await store.save(input(gw.url))
+    await mgr.connect(s.id)
+    const out = await executeTool(mgr.toolsFor('/p').find(t => t.name.endsWith('__screenshot'))!, {}, ctx())
+    expect(out.images).toEqual([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }])
+    const unsupported = await executeTool(mgr.toolsFor('/p').find(t => t.name.endsWith('__unsupported_image'))!, {}, ctx())
+    expect(unsupported.images).toBeUndefined()
+    expect(unsupported.content).toMatch(/unsupported format/)
+  })
+
   it('picks up tools added at runtime (dynamic discovery)', async () => {
     const gw = await startMockGateway()
     const { store, mgr } = await setup(gw)

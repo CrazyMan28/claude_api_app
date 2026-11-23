@@ -102,7 +102,7 @@ export function fmtTokens(n: number): string {
 }
 
 export function totalIn(u: TokenUsage): number {
-  return u.input + u.cacheRead + u.cacheWrite5m + u.cacheWrite1h
+  return u.input + u.cacheRead + u.cacheWrite5m + u.cacheWrite1h + (u.cacheWrite30m ?? 0) + (u.cacheWrite12h ?? 0)
 }
 
 export function relTime(ts: number): string {
