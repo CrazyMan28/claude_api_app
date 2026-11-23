@@ -159,13 +159,18 @@ def prepare_build(root: Path) -> None:
 
 
 def forge_running() -> bool:
-    for name in ('Forge', 'Forge Computer Use'):
-        result = subprocess.run(['pgrep', '-x', name], capture_output=True, text=True)
-        if result.returncode == 0:
-            return True
-        if result.returncode != 1:
-            raise RuntimeError('Could not check running Forge processes; quit Forge and check pgrep availability.')
-    return False
+    result = subprocess.run(['pgrep', '-x', 'Forge'], capture_output=True, text=True, timeout=5)
+    if result.returncode == 0:
+        return True
+    if result.returncode != 1:
+        raise RuntimeError('Could not check running Forge processes; quit Forge and check pgrep availability.')
+    # macOS truncates the process name used by pgrep. The 18-character helper
+    # name exceeds that limit, so inspect its full bundled executable path.
+    processes = subprocess.run(['ps', '-axww', '-o', 'command='], capture_output=True, text=True, timeout=5)
+    if processes.returncode:
+        raise RuntimeError('Could not check the running computer-use helper; quit Forge before installing.')
+    helper = re.compile(r'(^|/)Forge Computer Use\.app/Contents/MacOS/Forge Computer Use(?:\s|$)')
+    return any(helper.search(command) for command in processes.stdout.splitlines())
 
 
 def install_app(root: Path, source: Path, applications: Path, *, check=None, running=None, copy=None) -> Path:
