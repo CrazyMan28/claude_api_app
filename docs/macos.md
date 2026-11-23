@@ -81,8 +81,9 @@ clipboard when reporting a startup failure. An error containing **different Team
 or **Failed to load Python shared library** indicates a broken bundled-runtime build.
 Install a build containing the helper-signing fix, or rebuild from updated source;
 installing system Python or granting desktop permissions cannot repair that bundle.
-The doctor now checks the helper's library-loading entitlement and signatures, and
-release verification starts the actual helper after extracting both the DMG and ZIP.
+The doctor now checks the helper's library-loading and callback-memory entitlements
+and signatures. Release verification starts the actual helper after extracting both
+the DMG and ZIP.
 
 ## Build and test
 
@@ -192,6 +193,28 @@ generates DMG/ZIP checksums. The helper smoke test runs with a minimal PATH and 
 the actual MCP tool list against the Windows/common baseline without requesting TCC
 permissions. Native desktop input and Office acceptance must also be completed on a
 real Mac using [the parity checklist](macos-parity.md).
+
+The private helper retains hardened runtime with two process-scoped exceptions in
+`build/macos/helper.entitlements.plist`:
+
+- `disable-library-validation` lets its consistently ad-hoc-signed private Python
+  framework and extensions load without a Developer Team ID.
+- `allow-unsigned-executable-memory` permits the Intel system-libffi callback
+  trampolines used by PyObjC. The pinned PyObjC 11.1 implementation uses system
+  `ffi_closure_alloc` on macOS 10.15 and newer (see `Modules/objc/libffi_extra.m` in
+  [the exact 11.1 source archive](https://files.pythonhosted.org/packages/e8/e9/0b85c81e2b441267bca707b5d89f56c2f02578ef8f3eafddf0e0c0b8848c/pyobjc_core-11.1.tar.gz)).
+  Apple's [Intel libffi configuration](https://github.com/apple-oss-distributions/libffi/blob/72e95a49029b75b2a0de094477f8410a32013c87/darwin/include/fficonfig_x86_64.h#L18-L28)
+  enables writable/executable allocation and disables both static trampoline modes.
+  Its [allocator](https://github.com/apple-oss-distributions/libffi/blob/72e95a49029b75b2a0de094477f8410a32013c87/src/closures.c#L917-L960)
+  requests executable `mmap` without `MAP_JIT`, with an unsigned file-mapping fallback;
+  `allow-jit` alone cannot authorize that allocation.
+
+These exceptions apply only to the nested helper, not the parent app or macOS security
+settings. Verification checks the actual executable's entitlements and every bundled
+Mach-O signature. The frozen self-test invokes a real Objective-C block callback, and
+both distributed archives are extracted and tested outside their build paths. Hosted
+CI does not replace testing the downloaded build on an Intel Mac with normal SIP/AMFI
+and privacy protections enabled.
 
 With licensed Excel, Word, and PowerPoint installed, the opt-in Office tests create
 fresh documents, verify edits and readback, and export each supported format:

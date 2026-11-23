@@ -36,7 +36,7 @@ class HelperSigningTests(unittest.TestCase):
         (self.bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps({
             'CFBundleIdentifier': signing.IDENTIFIER, 'CFBundleExecutable': self.exe.name,
         }))
-        self.entitlements = {signing.LIBRARY_VALIDATION: True}
+        self.entitlements = {signing.LIBRARY_VALIDATION: True, signing.CALLBACK_MEMORY: True}
         self.runtime = True
         self.foreign_team = False
         self.calls = []
@@ -56,9 +56,23 @@ class HelperSigningTests(unittest.TestCase):
             signing.verify_helper(self.bundle)
 
     def test_hardened_helper_requires_library_loading_entitlement(self):
-        self.entitlements = {}
+        del self.entitlements[signing.LIBRARY_VALIDATION]
         with self.assertRaisesRegex(RuntimeError, 'disable-library-validation'):
             self.verify()
+
+    def test_intel_callbacks_require_unsigned_memory_even_when_jit_is_allowed(self):
+        for value in (None, False):
+            with self.subTest(unsigned_executable_memory=value):
+                self.entitlements = {signing.LIBRARY_VALIDATION: True,
+                                     'com.apple.security.cs.allow-jit': True}
+                if value is not None:
+                    self.entitlements[signing.CALLBACK_MEMORY] = value
+                with self.assertRaisesRegex(RuntimeError, 'allow-unsigned-executable-memory'):
+                    self.verify()
+
+    def test_helper_entitlement_file_contains_only_required_runtime_exceptions(self):
+        policy = plistlib.loads(signing.ENTITLEMENTS.read_bytes())
+        self.assertEqual(policy, {signing.LIBRARY_VALIDATION: True, signing.CALLBACK_MEMORY: True})
 
     def test_python_framework_cannot_retain_foreign_team_signature(self):
         self.foreign_team = True

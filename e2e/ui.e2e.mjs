@@ -383,7 +383,11 @@ const displayedLog = await win.textContent('[data-testid="cu-log"]')
 assert.ok(displayedLog.endsWith(diagnosticLines.join('\n')), 'complete multiline diagnostics are displayed')
 await win.click('[data-testid="cu-copy-log"]')
 await win.waitForSelector('[data-testid="cu-copy-log"]:has-text("Copied")')
-assert.equal(await app.evaluate(({ clipboard }) => clipboard.readText()), displayedLog, 'Copy log preserves the complete displayed log in the system clipboard')
+const clipboardLog = await app.evaluate(({ clipboard }) => clipboard.readText())
+// Windows' native text clipboard converts line endings to CRLF. Compare the
+// complete contents after that OS-defined conversion, preserving every line.
+assert.equal(process.platform === 'win32' ? clipboardLog.replace(/\r\n/g, '\n') : clipboardLog,
+  displayedLog, 'Copy log preserves the complete displayed log in the system clipboard')
 await win.click('[data-testid="cu-show-log"]')
 step('Computer use Copy log writes complete diagnostics to the real system clipboard')
 await win.screenshot({ path: join(shots, '16-settings-computer-use.png') })

@@ -12,6 +12,7 @@ import sys
 ENTITLEMENTS = Path(__file__).with_name('helper.entitlements.plist')
 IDENTIFIER = 'com.crazyman28.forge.computeruse'
 LIBRARY_VALIDATION = 'com.apple.security.cs.disable-library-validation'
+CALLBACK_MEMORY = 'com.apple.security.cs.allow-unsigned-executable-memory'
 MAGICS = {b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe',
           b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca', b'\xca\xfe\xba\xbf', b'\xbf\xba\xfe\xca'}
 
@@ -85,8 +86,10 @@ def verify_helper(bundle: Path) -> None:
     entitlements = plistlib.loads(result.stdout)
     if entitlements.get(LIBRARY_VALIDATION) is not True:
         raise RuntimeError('Hardened ad-hoc Python helper lacks its required disable-library-validation entitlement')
+    if entitlements.get(CALLBACK_MEMORY) is not True:
+        raise RuntimeError('Hardened Intel Python helper lacks its required allow-unsigned-executable-memory entitlement for libffi callbacks')
     subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', '--all-architectures', str(bundle)], check=True)
-    print(f'Verified helper hardened runtime, library-loading entitlement and {len(native)} consistent ad-hoc signatures')
+    print(f'Verified helper hardened runtime, library-loading/callback-memory entitlements and {len(native)} consistent ad-hoc signatures')
 
 
 def main() -> None:
