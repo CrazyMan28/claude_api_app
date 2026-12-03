@@ -186,7 +186,7 @@ Add these repository secrets (Settings → Secrets and variables → Actions): `
   - Keys use DPAPI on Windows and the desktop keyring on Linux, and Keychain on macOS. Without OS encryption, Forge refuses to store keys rather than store them in plaintext.
 - **Android** is a remote control. Nothing runs on the phone. Background notifications need Tailscale connectivity to the PC, and battery optimisation can delay them; the app says when.
 - **Plugins:** Forge runs the documented plugin formats listed in [docs/plugins.md](docs/plugins.md). Claude Code-only parts are listed as unsupported for each plugin instead of being silently ignored. These include output styles, status lines, non-command hooks, the `Notification`/`PreCompact`/`SessionEnd` events, and inline `` !`…` `` shell in commands.
-- **Costs** are estimates from published prices. Forge cannot read your Anthropic credit balance.
+- **Costs** are estimates from published provider prices. Forge cannot read your Anthropic or OpenAI credit balance.
 - **Quitting Forge** stops running commands and subagents and records them as interrupted; you can retry them after the restart.
 
 ## Develop
