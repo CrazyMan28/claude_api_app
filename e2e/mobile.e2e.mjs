@@ -63,6 +63,14 @@ function findChromium() {
 }
 const browser = await chromium.launch(findChromium())
 const phoneCtx = await browser.newContext({ viewport: { width: 412, height: 915 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
+// lets a test turn the phone's current socket into a dead one that still looks open
+const phoneSockets = []
+await phoneCtx.routeWebSocket(/\/events$/, (ws) => {
+  const sock = { muted: false }
+  phoneSockets.push(sock)
+  const pcSide = ws.connectToServer()
+  pcSide.onMessage((m) => sock.muted || ws.send(m))
+})
 const phone = await phoneCtx.newPage()
 phone.on('pageerror', (e) => console.log('[phone pageerror]', e.message))
 phone.on('dialog', (d) => d.accept())
@@ -144,10 +152,26 @@ try {
   step('changes, git and usage panels work on the phone')
 
   // --- phone answers Claude's question; the PC card disappears; background notification feed
-  await phone.fill('.composer textarea', 'Ask me something about the script')
-  await phone.click('.send-btn')
-  await phone.waitForSelector('[data-testid="question-card"]', { timeout: 15000 })
+  phoneSockets.at(-1).muted = true // the question event never reaches the phone
+  await pc.fill('.composer textarea', 'Ask me something about the script')
+  await pc.click('.send-btn')
   await pc.waitForSelector('[data-testid="question-card"]', { timeout: 15000 })
+  assert.equal(await phone.locator('[data-testid="question-card"]').count(), 0)
+  await openDrawer()
+  await phone.click('.session-item.active')
+  await phone.waitForSelector('[data-testid="question-card"]', { timeout: 15000 })
+  step('opening the chat on the phone shows a question whose event it missed')
+  // back from the background: the phone replaces the dead socket and receives events again
+  const setVisibility = (v) => phone.evaluate((state) => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, v)
+  const socketsBefore = phoneSockets.length
+  await setVisibility('hidden')
+  await phone.waitForTimeout(5500)
+  await setVisibility('visible')
+  await phone.waitForSelector('[data-testid="question-card"]', { timeout: 15000 })
+  assert.ok(phoneSockets.length > socketsBefore, 'a new socket replaces the stale one')
   const pairing = JSON.parse(await phone.evaluate(() => localStorage.getItem('CapacitorStorage.forge.pairing')))
   const feed = await (await fetch(`${pairing.base}/notify?since=0&wait=0`, { headers: { Authorization: `Bearer ${pairing.token}` } })).json()
   const note = feed.items.find((i) => i.kind === 'question')

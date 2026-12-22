@@ -149,6 +149,15 @@ export function App() {
     }
   }, [])
 
+  /** Runs, approvals and questions may have started elsewhere (on the PC or another phone). */
+  const syncRunState = useCallback(async () => {
+    const [ids, pending, qs] = await Promise.all([window.forge.runningSessions(), window.forge.pendingApprovals(), window.forge.pendingQuestions().catch(() => null)])
+    setRunningIds(new Set(ids))
+    setApprovals(pending)
+    // a failed read must not hide a card that is already shown
+    if (qs) setQuestions(qs)
+  }, [])
+
   const openSession = useCallback(
     async (id: string) => {
       const s = await window.forge.getSession(id)
@@ -167,9 +176,11 @@ export function App() {
       if (s) {
         void loadSubagents(s.id)
         void loadJobs(s.id)
+        // a question or approval may be waiting whose event this device never received
+        void syncRunState().catch(() => {})
       }
     },
-    [loadSubagents, loadJobs]
+    [loadSubagents, loadJobs, syncRunState]
   )
 
   const openAgent = useCallback(async (agentId: string) => {
@@ -206,14 +217,6 @@ export function App() {
       stickRef.current = el.scrollHeight - saved - el.clientHeight < 80
     }
   }, [viewId, current?.id, viewRec?.id])
-
-  /** Runs, approvals and questions may have started elsewhere (on the PC or another phone). */
-  const syncRunState = useCallback(async () => {
-    const [ids, pending, qs] = await Promise.all([window.forge.runningSessions(), window.forge.pendingApprovals(), window.forge.pendingQuestions().catch(() => [])])
-    setRunningIds(new Set(ids))
-    setApprovals(pending)
-    setQuestions(qs)
-  }, [])
 
   // initial load
   useEffect(() => {
@@ -280,21 +283,23 @@ export function App() {
         void (async () => {
           void loadCatalog()
           setSettings(await window.forge.getSettings())
+          // first, so that a later failure cannot leave a waiting question hidden
+          await syncRunState()
           await refreshSessions()
-          const id = currentIdRef.current
-          if (id) {
+          const id = currentIdRef.current ?? (await window.forge.listSessions())[0]?.id
+          if (id && !currentIdRef.current) await openSession(id)
+          else if (id) {
             setCurrent(await window.forge.getSession(id))
             void loadSubagents(id)
           }
           if (viewIdRef.current) setViewRec(await window.forge.getSubagent(viewIdRef.current))
           liveRef.current = {}
           setLives({})
-          await syncRunState()
         })().catch(() => {})
       }
       wasOnline = ok
     })
-  }, [mobile, refreshSessions, syncRunState, loadSubagents, loadCatalog])
+  }, [mobile, refreshSessions, syncRunState, loadSubagents, loadCatalog, openSession])
 
   // phone: a notification was tapped
   useEffect(() => {

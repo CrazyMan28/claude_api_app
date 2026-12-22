@@ -16,6 +16,8 @@ While a card is open, the run is paused. The tool call is still open, so the con
 
 **Exactly once:** you can answer on the PC or on a paired phone. Both show the same card, and the **first valid submission wins**. Later submissions get "already answered" and the card disappears everywhere.
 
+**Connecting later:** the phone re-reads waiting cards whenever it connects, opens a chat, or comes back from more than a few seconds in the background. The PC also sends a heartbeat, so the phone replaces a connection that has silently died.
+
 **Stop and restart:**
 
 - **Stop** cancels the card.
