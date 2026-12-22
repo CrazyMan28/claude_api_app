@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentEvent, ComputerUseStatus, ForgeApi } from '../shared/types'
+import type { AgentEvent, ConfigChange, ComputerUseStatus, ForgeApi } from '../shared/types'
 
 const invoke = <T>(channel: string, ...args: unknown[]): Promise<T> => ipcRenderer.invoke(channel, ...args) as Promise<T>
 
@@ -21,6 +21,8 @@ const api: ForgeApi = {
   deleteProfile: (id) => invoke('profiles:delete', id),
   setDefaultProfile: (id) => invoke('profiles:setDefault', id),
   profileModels: (id) => invoke('profiles:models', id),
+  modelCatalog: () => invoke('models:catalog'),
+  refreshModels: () => invoke('models:refresh'),
   testProfile: (id) => invoke('profiles:test', id),
   completeMigration: (name) => invoke('profiles:completeMigration', name),
   listSessions: () => invoke('sessions:list'),
@@ -95,7 +97,7 @@ const api: ForgeApi = {
     return () => ipcRenderer.removeListener('sessions:changed', listener)
   },
   onConfigChanged: (cb) => {
-    const listener = (_e: unknown, what: 'mcp' | 'plugins' | 'settings'): void => cb(what)
+    const listener = (_e: unknown, what: ConfigChange): void => cb(what)
     ipcRenderer.on('config:changed', listener)
     return () => ipcRenderer.removeListener('config:changed', listener)
   },

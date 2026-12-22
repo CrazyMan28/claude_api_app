@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { AnimatePresence, motion } from 'framer-motion'
 import { ChevronDown, CircleDollarSign, FolderOpen, KeyRound, Menu, PanelRight, PanelRightClose, ShieldCheck, WifiOff, X } from 'lucide-react'
 import type { AgentEvent, ApprovalDecision, ApprovalRequest, JobSummary, PendingQuestion, PublicSettings, Session, SessionSummary, SlashCommandInfo, SubagentRecord, SubagentSummary } from '@shared/types'
-import { findModel, type Effort } from '@shared/models'
+import { findModel, hasPrice, setLiveModels, type Effort } from '@shared/models'
 import { Sidebar } from './components/Sidebar'
 import { Chat, type LiveState } from './components/Chat'
 import { Composer } from './components/Composer'
@@ -48,6 +48,9 @@ export function App() {
   const [winWidth, setWinWidth] = useState(() => window.innerWidth)
   const [resizing, setResizing] = useState(false)
   const [modelsByProfile, setModelsByProfile] = useState<Record<string, string[] | null>>({})
+  const [catalogVersion, setCatalogVersion] = useState(0)
+  const [newModels, setNewModels] = useState<string[]>([])
+  const announced = useRef(0)
   const activeProfileId = current?.profileId ?? settings?.defaultProfileId ?? null
   const availableModels = activeProfileId ? modelsByProfile[activeProfileId] ?? null : null
   useEffect(() => {
@@ -55,7 +58,25 @@ export function App() {
     let active = true
     void window.forge.profileModels(activeProfileId).then(ids => { if (active) setModelsByProfile(old => ({ ...old, [activeProfileId]: ids })) }).catch(() => {})
     return () => { active = false }
-  }, [activeProfileId, settings])
+  }, [activeProfileId, settings, catalogVersion])
+
+  // models and prices the main process discovered (newer than the ones built into this window)
+  const loadCatalog = useCallback(async () => {
+    try {
+      const c = await window.forge.modelCatalog()
+      setLiveModels(c.models)
+      setNewModels(c.added)
+      setCatalogVersion((v) => v + 1)
+    } catch {
+      /* older PC build: the bundled list stays */
+    }
+  }, [])
+  useEffect(() => {
+    void loadCatalog()
+    return window.forge.onConfigChanged((what) => {
+      if (what === 'models') void loadCatalog()
+    })
+  }, [loadCatalog])
 
   const [refreshKey, setRefreshKey] = useState(0)
   const [subagents, setSubagents] = useState<SubagentSummary[]>([])
@@ -91,6 +112,14 @@ export function App() {
     const id = ++noticeId.current
     setNotices((n) => [...n.slice(-4), { id, level, message }])
   }, [])
+
+  // once the window has settled (opening a conversation clears its notices)
+  useEffect(() => {
+    if (initializing || window.forge.mobile || newModels.length <= announced.current) return
+    const names = newModels.slice(announced.current)
+    announced.current = newModels.length
+    pushNotice('info', `New model${names.length > 1 ? 's' : ''} available: ${names.join(', ')}`)
+  }, [initializing, newModels, pushNotice])
 
   const refreshSessions = useCallback(async () => {
     const list = await window.forge.listSessions()
@@ -249,6 +278,7 @@ export function App() {
       setOnline(ok)
       if (ok && !wasOnline) {
         void (async () => {
+          void loadCatalog()
           setSettings(await window.forge.getSettings())
           await refreshSessions()
           const id = currentIdRef.current
@@ -264,7 +294,7 @@ export function App() {
       }
       wasOnline = ok
     })
-  }, [mobile, refreshSessions, syncRunState, loadSubagents])
+  }, [mobile, refreshSessions, syncRunState, loadSubagents, loadCatalog])
 
   // phone: a notification was tapped
   useEffect(() => {
@@ -654,7 +684,7 @@ export function App() {
             )}
             <label className="select" title="Model">
               <select value={current?.model ?? settings?.defaultModel ?? ''} disabled={busy || !!viewId} onChange={(e) => void patchSession({ model: e.target.value })}>
-                <ModelOptions available={availableModels} provider={profiles.find(p => p.id === activeProfileId)?.provider ?? 'anthropic'} />
+                <ModelOptions available={availableModels} provider={profiles.find(p => p.id === activeProfileId)?.provider ?? 'anthropic'} current={current?.model} />
               </select>
               <ChevronDown size={12} />
             </label>
@@ -666,7 +696,7 @@ export function App() {
               ))}
             </div>
             <span style={{ flex: 1 }} />
-            <span className="cost-pill" title={modelInfo ? `${modelInfo.label}: $${modelInfo.input}/MTok in, $${modelInfo.output}/MTok out. Includes subagents. Estimated from API-reported tokens.` : 'Estimated, subagents included'}>
+            <span className="cost-pill" title={hasPrice(modelInfo) ? `${modelInfo.label}: $${modelInfo.input}/MTok in, $${modelInfo.output}/MTok out. Includes subagents. Estimated from API-reported tokens.` : 'Estimated, subagents included'}>
               <CircleDollarSign size={13} /> {fmtCost(sessionCost, 3)}
             </span>
           </div>

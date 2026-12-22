@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import { sameProviderSettings } from '@shared/delegation'
-import { modelProvider, modelEfforts, type Provider } from '@shared/models'
+import { modelEfforts, type Provider } from '@shared/models'
 import { CrossProviderSection } from './CrossProviderSection'
 import { Bot } from 'lucide-react'
 import type { PublicSettings, SubagentSettings } from '@shared/types'
-import { EFFORTS, MODELS, findModel, type Effort } from '@shared/models'
+import { EFFORTS, modelLabel, pickerModels, priceLabel, type Effort } from '@shared/models'
 
 interface Props {
   settings: PublicSettings
@@ -34,9 +34,7 @@ export function SubagentSection({ settings, availableModels, update: updateAll }
     return () => { active = false }
   }, [profile?.id])
   availableModels = providerAvailable
-  const known = new Set(MODELS.map((m) => m.id))
-  const extra = (availableModels ?? []).filter((id) => !known.has(id) && modelProvider(id) === provider && /^(claude-|gpt-(5|6))/.test(id))
-  const all = [...MODELS.filter(m => modelProvider(m.id) === provider).map((m) => m.id), ...extra, ...s.allowedModels.filter((m) => !known.has(m) && !extra.includes(m))]
+  const all = pickerModels(provider, availableModels, s.allowedModels)
   const toggleModel = (id: string): void => {
     const next = s.allowedModels.includes(id) ? s.allowedModels.filter((m) => m !== id) : [...s.allowedModels, id]
     void update({ allowedModels: next })
@@ -58,13 +56,13 @@ export function SubagentSection({ settings, availableModels, update: updateAll }
         <label>Allowed models</label>
         <div className="check-grid">
           {all.map((id) => {
-            const info = findModel(id)
+            const price = priceLabel(id)
             const unavailable = availableModels && !availableModels.includes(id)
             return (
               <label key={id} className={`check-chip ${s.allowedModels.includes(id) ? 'on' : ''}`} title={unavailable ? 'Not listed for your organization at the last key test' : ''}>
                 <input type="checkbox" checked={s.allowedModels.includes(id)} onChange={() => toggleModel(id)} />
-                {info?.label ?? id}
-                {info && <span className="muted"> ${info.input}/${info.output}</span>}
+                {modelLabel(id)}
+                {price && <span className="muted"> {price}</span>}
                 {unavailable && <span className="muted"> · not listed</span>}
               </label>
             )
@@ -77,7 +75,7 @@ export function SubagentSection({ settings, availableModels, update: updateAll }
         <select className="input" aria-label="Same-provider default model" value={s.defaultModel} disabled={!s.allowedModels.length} onChange={(e) => void update({ defaultModel: e.target.value })}>
           {s.allowedModels.map((id) => (
             <option key={id} value={id}>
-              {findModel(id)?.label ?? id}
+              {modelLabel(id)}
             </option>
           ))}
         </select>

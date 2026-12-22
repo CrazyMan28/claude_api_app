@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { defaultRoute } from '@shared/delegation'
-import { modelEfforts, modelProvider, modelLabel, providerLabel, providerModels, type Provider, type Effort } from '@shared/models'
+import { modelEfforts, modelLabel, pickerModels, providerLabel, type Provider, type Effort } from '@shared/models'
 import type { PublicSettings, SubagentSettings, DelegationRoute } from '@shared/types'
 
 export function CrossProviderSection({ source, settings, update }: { source: Provider; settings: PublicSettings; update(patch: Partial<SubagentSettings>): Promise<void> }) {
@@ -13,7 +13,7 @@ export function CrossProviderSection({ source, settings, update }: { source: Pro
     if (route.profileId) void window.forge.profileModels(route.profileId).then(ids => { if (active) setAvailable(ids) }).catch(() => {})
     return () => { active = false }
   }, [route.profileId])
-  const models = [...new Set([...providerModels(target).map(m => m.id), ...route.allowedModels, ...(available ?? []).filter(m => modelProvider(m) === target && (target === 'anthropic' || /^gpt-(5|6)/.test(m)))])]
+  const models = pickerModels(target, available, route.allowedModels)
   const change = (patch: Partial<DelegationRoute>): void => {
     void update({ crossProvider: { anthropic: defaultRoute('anthropic'), openai: defaultRoute('openai'), ...settings.subagents.crossProvider, [source]: { ...route, ...patch } } })
   }

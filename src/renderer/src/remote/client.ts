@@ -1,4 +1,4 @@
-import type { AgentEvent, ForgeApi, MobileBridge } from '@shared/types'
+import type { AgentEvent, ConfigChange, ForgeApi, MobileBridge } from '@shared/types'
 
 export interface Pairing {
   /** e.g. http://100.88.1.2:47821 */
@@ -76,7 +76,7 @@ export function createRemoteForge(
 ): ForgeApi & { close(): void } {
   const agentListeners = new Set<(id: string, ev: AgentEvent) => void>()
   const sessionListeners = new Set<() => void>()
-  const configListeners = new Set<(what: 'mcp' | 'plugins' | 'settings') => void>()
+  const configListeners = new Set<(what: ConfigChange) => void>()
   const connListeners = new Set<(ok: boolean) => void>()
   let online = false
   let ws: WebSocket | null = null
@@ -111,7 +111,7 @@ export function createRemoteForge(
     ws = sock
     sock.onopen = () => sock.send(JSON.stringify({ token: p.token }))
     sock.onmessage = (e) => {
-      let msg: { type?: string; sessionId?: string; ev?: AgentEvent; what?: 'mcp' | 'plugins' | 'settings' }
+      let msg: { type?: string; sessionId?: string; ev?: AgentEvent; what?: ConfigChange }
       try {
         msg = JSON.parse(String(e.data))
       } catch {
@@ -170,6 +170,8 @@ export function createRemoteForge(
     deleteProfile: notOnPhone('API profiles'),
     setDefaultProfile: notOnPhone('API profiles'),
     profileModels: (id) => rpc('profiles:models', id),
+    modelCatalog: () => rpc('models:catalog'),
+    refreshModels: notOnPhone('The model list'),
     testProfile: notOnPhone('API profiles'),
     completeMigration: notOnPhone('API profiles'),
     listSubagents: (sessionId) => rpc('subagents:list', sessionId),

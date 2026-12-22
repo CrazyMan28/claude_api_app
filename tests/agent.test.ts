@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Agent } from '../src/main/agent/agent'
@@ -6,6 +6,7 @@ import { SettingsStore } from '../src/main/store/settings'
 import { SessionStore } from '../src/main/store/sessions'
 import { Ledger } from '../src/main/store/ledger'
 import { SubagentStore } from '../src/main/store/subagents'
+import { describeModelId, setLiveModels } from '../src/shared/models'
 import type { AgentEvent } from '../src/shared/types'
 import { ScriptedStreamer, fakeCipher, message, tempDir } from './helpers'
 
@@ -65,12 +66,12 @@ describe('agent loop', () => {
 
     // Request shape: adaptive thinking with summaries, effort, caching, eager tools, fallback.
     const p = streamer.requests[0]!
-    expect(p.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+    expect(p.thinking).toEqual({ type: 'adaptive', display: 'summarized', block_binding: { prefix_mismatch_behavior: 'drop_block' } })
     expect(p.output_config).toEqual({ effort: 'high' })
     expect(p.cache_control).toEqual({ type: 'ephemeral' })
     expect(p.tools?.every((t) => (t as { eager_input_streaming?: boolean }).eager_input_streaming)).toBe(true)
     expect(p.fallbacks).toBe('default')
-    expect(p.betas).toEqual(['server-side-fallback-2026-07-01'])
+    expect(p.betas).toEqual(['server-side-fallback-2026-07-01', 'thinking-binding-controls-2026-08-01'])
     expect(p.max_tokens).toBe(64000)
 
     // Thinking block (with signature) replayed unchanged on the second request.
@@ -283,6 +284,32 @@ async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
   }
 }
 
+describe('models discovered at run time', () => {
+  const discovered = { ...describeModelId('claude-opus-9-9'), maxOutput: 32_000 }
+  afterEach(() => setLiveModels([]))
+
+  it('runs a priced one under spending limits, within its output cap', async () => {
+    setLiveModels([{ ...discovered, input: 4, output: 20, cacheRead: 0.2 }])
+    await settings.update({ limitPerSession: 5 })
+    const streamer = new ScriptedStreamer([() => message([{ type: 'text', text: 'hi' }], 'end_turn', { model: 'claude-opus-9-9' })])
+    const s = await sessions.create({ projectDir, model: 'claude-opus-9-9', effort: 'high' })
+    await makeAgent(streamer).send(s.id, 'hi')
+    expect(lastEnd().status).toBe('completed')
+    expect(streamer.requests[0]!.max_tokens).toBe(32_000)
+    expect((await sessions.get(s.id))!.usage[0]!.cost).toBeCloseTo((1000 * 4 + 500 * 20) / 1e6)
+  })
+
+  it('still refuses one without a price while limits are on', async () => {
+    setLiveModels([discovered])
+    await settings.update({ limitPerSession: 5 })
+    const streamer = new ScriptedStreamer([])
+    const s = await sessions.create({ projectDir, model: 'claude-opus-9-9', effort: 'high' })
+    await makeAgent(streamer).send(s.id, 'hi')
+    expect(lastEnd()).toMatchObject({ status: 'limit' })
+    expect(streamer.requests).toHaveLength(0)
+  })
+})
+
 describe('beta fallback guard', () => {
   it('drops `fallbacks` and retries once if the API rejects it', async () => {
     const Anthropic = (await import('@anthropic-ai/sdk')).default
@@ -292,7 +319,7 @@ describe('beta fallback guard', () => {
       },
       (params) => {
         expect(params.fallbacks).toBeUndefined()
-        expect(params.betas).toBeUndefined()
+        expect(params.betas).toEqual(['thinking-binding-controls-2026-08-01'])
         return message([{ type: 'text', text: 'ok' }], 'end_turn')
       }
     ])
@@ -301,6 +328,24 @@ describe('beta fallback guard', () => {
     await agent.send(s.id, 'hi')
     expect(lastEnd().status).toBe('completed')
     expect(events.some((e) => e.type === 'notice' && /refusal-fallback/.test(e.message))).toBe(true)
+  })
+
+  it('drops the thinking block_binding option and retries if the API rejects it', async () => {
+    const Anthropic = (await import('@anthropic-ai/sdk')).default
+    const streamer = new ScriptedStreamer([
+      () => {
+        throw new Anthropic.BadRequestError(400, { type: 'error', error: { type: 'invalid_request_error', message: 'thinking.adaptive.block_binding: not supported' } }, 'thinking.adaptive.block_binding: not supported', new Headers())
+      },
+      (params) => {
+        expect(params.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+        expect(params.betas).toEqual(['server-side-fallback-2026-07-01'])
+        return message([{ type: 'text', text: 'ok' }], 'end_turn')
+      }
+    ])
+    const agent = makeAgent(streamer)
+    const s = await sessions.create({ projectDir, model: 'claude-opus-5-5', effort: 'high' })
+    await agent.send(s.id, 'hi')
+    expect(lastEnd().status).toBe('completed')
   })
 
   it('reports other 400s as clear errors without retrying', async () => {

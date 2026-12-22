@@ -10,7 +10,18 @@ Keys are separately encrypted by Windows DPAPI or macOS Keychain (the desktop ke
 
 Use the profile selector to switch an existing conversation between providers. The main agent and all its subagents must be idle. Forge changes an incompatible model to the new provider's default and validates its reasoning effort. Old messages and tool results remain visible and available to the new model. Provider-specific thinking signatures or encrypted reasoning are not passed to the other provider. OpenAI responses are requested with `store: false`; continuation items, including assistant `phase`, are saved locally and reused only with the same profile, key revision, model and unchanged request prefix. Switching away and back starts a fresh native continuation segment over the portable history.
 
-GPT-6.2 Sol at medium effort is the OpenAI default. GPT-6.2 Astra and the legacy GPT-5.3 Codex model are also catalogued. Additional GPT-5/6 model IDs listed by your API profile appear with unknown pricing when absent from the catalogue. An API model listing does not guarantee inference access. Unsupported models or efforts produce an error; Forge never silently changes an explicitly selected model.
+GPT-6.2 Sol at medium effort is the OpenAI default. An API model listing does not guarantee inference access. Unsupported models or efforts produce an error; Forge never silently changes an explicitly selected model.
+
+## New models
+
+New Claude and GPT models appear in the model pickers without a Forge update. Forge asks each profile's provider which models the key can use at startup, every 6 hours, when you return to the window (at most every 15 minutes), and when you press **Refresh models** in Settings → General. The newest release is listed first and announced once. Your default model, existing conversations and subagent allowlists do not change; pick the new model where you want it.
+
+- Claude models: name, effort levels and output limit come from Anthropic's Models API. Models without adaptive thinking (such as Claude Haiku 4.5) are hidden because Forge always uses it.
+- OpenAI models: the API reports only ids and dates, so names are derived from the id. GPT-5 and later text models are shown; audio, image, search and chat-only variants and dated snapshots are not.
+- Prices are not part of either API. Forge downloads the providers' published price pages ([Claude](https://platform.claude.com/docs/en/about-claude/pricing.md), [OpenAI](https://developers.openai.com/api/docs/pricing.md)), at most every 12 hours unless you refresh. For a model they do not list it uses [LiteLLM's public price file](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json), then the prices built into Forge. These downloads carry no API key or personal data.
+- "Price unknown" means none of these sources lists the model yet. Forge does not guess. The model works, but not while spending limits are on.
+
+The last good result is kept in `models-cache.json` in Forge's data folder, so the list also works offline. The phone app receives it from the computer.
 
 ## Mixed-provider subagents
 

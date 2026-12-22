@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { estimateCost, findModel, modelProvider, modelEfforts, ZERO_USAGE, addUsage, type Effort, type TokenUsage } from '@shared/models'
+import { estimateCost, findModel, hasPrice, modelMajor, modelProvider, modelEfforts, ZERO_USAGE, addUsage, type Effort, type TokenUsage } from '@shared/models'
 import type {
   AgentEvent,
   ApiBlock,
@@ -750,19 +750,22 @@ export class Agent {
   /** Models for which the API rejected the beta `fallbacks` parameter; we stop sending it. */
   private fallbackRejected = new Set<string>()
 
+  /** Same for the beta thinking `block_binding` option. */
+  private blockBindingRejected = new Set<string>()
+
   private buildParams(o: LoopOptions, tools: AnyTool[]): BetaParams {
     const settings = this.deps.settings.get()
     const info = findModel(o.model)
     const fallback = settings.refusalFallback && !!info?.supportsDefaultFallback && !this.fallbackRejected.has(o.model)
     const params: BetaParams = {
       model: o.model,
-      max_tokens: 64000,
+      max_tokens: Math.min(64000, info?.maxOutput ?? 64000),
       system: o.system,
       messages: o.messages as Anthropic.Beta.BetaMessageParam[],
       output_config: { effort: o.effort }
     }
     if (tools.length) params.tools = apiToolDefs(tools, o.toolEnv())
-    return modelProvider(o.model) === 'anthropic' ? anthropicOptions(params, fallback) : params
+    return modelProvider(o.model) === 'anthropic' ? anthropicOptions(params, fallback, modelMajor(o.model) >= 5 && !this.blockBindingRejected.has(o.model)) : params
   }
 
   /**
@@ -804,6 +807,11 @@ export class Agent {
           o.emit({ type: 'notice', level: 'warn', message: 'The API rejected the refusal-fallback option for this model; continuing without it.' })
           continue
         }
+        // Likewise `block_binding`: not every model knows it, and none needs it.
+        if (err instanceof Anthropic.BadRequestError && /block_binding|thinking-binding-controls/i.test(err.message) && !this.blockBindingRejected.has(o.model)) {
+          this.blockBindingRejected.add(o.model)
+          continue
+        }
         if (!isAbort(err, o.signal) && isRateLimited(err) && rateRetries < RATE_RETRIES) {
           rateRetries++
           attempt--
@@ -835,7 +843,7 @@ export class Agent {
       steps++
 
       const limits = this.deps.settings.get()
-      if (!findModel(o.model) && [limits.limitPerSession, limits.limitDaily, limits.limitMonthly, limits.subagents.limitPerSubagent, limits.subagents.limitSubagentsPerSession].some(n => n > 0)) throw new LimitError('This model has no published price in Forge. Choose a priced model to enforce your spending limits.')
+      if (!hasPrice(findModel(o.model)) && [limits.limitPerSession, limits.limitDaily, limits.limitMonthly, limits.subagents.limitPerSubagent, limits.subagents.limitSubagentsPerSession].some(n => n > 0)) throw new LimitError('This model has no published price in Forge. Choose a priced model to enforce your spending limits.')
       const tools = o.tools()
       const partial = new Map<number, string>()
       const release = this.deps.ledger.reserve(o.sessionId, o.agent.id, estimateRequestCost(o.model, o.system, o.messages))

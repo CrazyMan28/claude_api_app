@@ -55,6 +55,7 @@ export function remoteMethods(h: Handlers, knownProjects: () => Promise<string[]
       return { ...s, keyHint: null, profiles: (s.profiles ?? []).map((p) => ({ ...p, keyHint: null })) }
     }),
     'profiles:models': m(z.tuple([z.string().regex(/^[0-9a-f-]{36}$/)]), call('profiles:models')),
+    'models:catalog': m(z.tuple([]), call('models:catalog')),
     'sessions:list': m(z.tuple([]), call('sessions:list')),
     'sessions:get': m(z.tuple([id]), call('sessions:get')),
     'sessions:create': m(z.tuple([z.object({ projectDir: dir.nullable().optional(), profileId: profileId.optional() }).strict().optional()]), async ([opts]) => {

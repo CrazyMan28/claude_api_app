@@ -5,11 +5,15 @@ import { portableBlocks, segmentStart } from './history'
 
 /** Claude-only options stay at the provider boundary. The shared block protocol retains
  * the legacy field names so old saved histories and existing integrations remain valid. */
-export function anthropicOptions(params: Anthropic.Beta.MessageCreateParamsNonStreaming, fallback: boolean): Anthropic.Beta.MessageCreateParamsNonStreaming {
+export function anthropicOptions(params: Anthropic.Beta.MessageCreateParamsNonStreaming, fallback: boolean, dropUnbound = false): Anthropic.Beta.MessageCreateParamsNonStreaming {
+  // Newer models refuse replayed thinking once the tools or system prompt changed (an MCP server
+  // connected, a setting changed). Ask the API to drop those blocks instead of failing the run.
+  const betas = [...(fallback ? ['server-side-fallback-2026-07-01'] : []), ...(dropUnbound ? ['thinking-binding-controls-2026-08-01'] : [])]
   return { ...params,
     system: typeof params.system === 'string' ? [{ type: 'text', text: params.system, cache_control: { type: 'ephemeral' } }] : params.system,
-    thinking: { type: 'adaptive', display: 'summarized' }, cache_control: { type: 'ephemeral' },
-    ...(fallback ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const } : {})
+    thinking: { type: 'adaptive', display: 'summarized', ...(dropUnbound ? { block_binding: { prefix_mismatch_behavior: 'drop_block' as const } } : {}) }, cache_control: { type: 'ephemeral' },
+    ...(fallback ? { fallbacks: 'default' as const } : {}),
+    ...(betas.length ? { betas } : {})
   }
 }
 

@@ -1,4 +1,4 @@
-import type { Effort, TokenUsage, Provider } from './models'
+import type { Effort, ModelInfo, TokenUsage, Provider } from './models'
 
 /**
  * Persisted conversation history uses the exact block shapes the Messages API
@@ -760,10 +760,22 @@ export interface SubagentGitView {
   gitActivity: { tool: string; summary: string; ok: boolean }[]
 }
 
+/** What a config:changed event is about. */
+export type ConfigChange = 'mcp' | 'plugins' | 'settings' | 'models'
+
 export interface ApiKeyTestResult {
   ok: boolean
   message: string
   models?: string[]
+}
+
+/** Every model Forge knows about, with what it learned from the providers. */
+export interface ModelCatalogView {
+  models: ModelInfo[]
+  /** names of models that appeared since Forge started */
+  added: string[]
+  /** when a provider's model list was last read successfully */
+  checkedAt: number | null
 }
 
 export interface ForgeApi {
@@ -781,6 +793,9 @@ export interface ForgeApi {
   deleteProfile(id: string): Promise<PublicSettings>
   setDefaultProfile(id: string): Promise<PublicSettings>
   profileModels(id: string): Promise<string[] | null>
+  modelCatalog(): Promise<ModelCatalogView>
+  /** ask the providers for new models and prices now (desktop only) */
+  refreshModels(): Promise<ModelCatalogView>
   testProfile(id: string): Promise<ApiKeyTestResult>
   /** finish the one-time naming of an imported key (null: keep "Imported API Key") */
   completeMigration(name: string | null): Promise<PublicSettings>
@@ -855,8 +870,8 @@ export interface ForgeApi {
   onAgentEvent(cb: (sessionId: string, ev: AgentEvent) => void): () => void
   /** a session was created, renamed or deleted (possibly from another device) */
   onSessionsChanged(cb: () => void): () => void
-  /** MCP server status / plugin installation changed */
-  onConfigChanged(cb: (what: 'mcp' | 'plugins' | 'settings') => void): () => void
+  /** MCP server status / plugin installation / settings / model catalogue changed */
+  onConfigChanged(cb: (what: ConfigChange) => void): () => void
   /** built-in computer use (desktop app only; absent on the phone client) */
   computerUse?: ComputerUseApi
   platform: string

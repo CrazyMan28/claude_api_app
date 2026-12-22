@@ -122,7 +122,7 @@ await win.screenshot({ path: join(shots, '05-conversation.png') })
 // The real request shape the SDK sent
 const first = mock.requests.find((r) => r.params.stream)
 assert.equal(first.params.model, 'claude-opus-5-5')
-assert.deepEqual(first.params.thinking, { type: 'adaptive', display: 'summarized' })
+assert.deepEqual(first.params.thinking, { type: 'adaptive', display: 'summarized', block_binding: { prefix_mismatch_behavior: 'drop_block' } })
 assert.deepEqual(first.params.output_config, { effort: 'high' })
 assert.equal(first.params.fallbacks, 'default')
 assert.match(first.headers['anthropic-beta'], /server-side-fallback-2026-07-01/)

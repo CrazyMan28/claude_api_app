@@ -6,8 +6,10 @@ import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
 import { openaiStreamer } from './providers/openai'
 import { selectModel } from './providers/selection'
+import { ModelCatalog, pickTestModel, type CatalogDeps, type ListedModel } from './providers/catalog'
+import { PRICE_URLS, fetchPriceText } from './providers/pricing'
 import { EFFORTS, OPENAI_DEFAULT_MODEL, modelProvider, type Provider } from '@shared/models'
-import type { AgentEvent, ApiKeyTestResult, ApprovalDecision, ApprovalRequest, McpServerInput, PendingQuestion, Session, Settings } from '@shared/types'
+import type { AgentEvent, ApiKeyTestResult, ApprovalDecision, ApprovalRequest, ConfigChange, McpServerInput, PendingQuestion, Session, Settings } from '@shared/types'
 import { SettingsStore, type SecretCipher } from './store/settings'
 import { SessionStore } from './store/sessions'
 import { Ledger } from './store/ledger'
@@ -63,40 +65,25 @@ let cuEngine: ComputerUseEngine
 let cuPairing: ChromePairing
 /** recent computer-use engine / install output (for Settings → Computer use) */
 const cuLog: string[] = []
-/** model ids each profile's key can list (used to validate delegation); filled by Test or on demand */
-const profileModels = new Map<string, string[]>()
-const profileModelsFetchedAt = new Map<string, number>()
-const profileModelsInflight = new Map<string, Promise<string[] | null>>()
-const PROFILE_MODELS_TTL_MS = 60 * 60 * 1000
+/** models each profile's key can use, and published prices; refreshed in the background */
+let catalog: ModelCatalog
+const MODEL_CHECK_MS = 6 * 60 * 60 * 1000
+const MODEL_FOCUS_CHECK_MS = 15 * 60 * 1000
 
-/** The model list of a profile's key: cached for an hour, fetched (bounded) when unknown. Null = unknown. */
-function modelsForProfile(pid: string | null): Promise<string[] | null> {
-  const id = pid ?? settings.profiles.defaultId()
-  if (!id) return Promise.resolve(null)
-  const cached = profileModels.get(id)
-  if (cached && Date.now() - (profileModelsFetchedAt.get(id) ?? 0) < PROFILE_MODELS_TTL_MS) return Promise.resolve(cached)
-  const running = profileModelsInflight.get(id)
-  if (running) return running
-  const key = settings.getApiKey(id)
-  if (!key) return Promise.resolve(cached ?? null)
-  const p = (async () => {
-    try {
-      const provider = settings.profiles.provider(id)
-      const client = provider === 'openai' ? makeOpenAIClient(key).withOptions({ timeout: 10_000, maxRetries: 1 }) : makeClient(key).withOptions({ timeout: 10_000, maxRetries: 1 })
-      const ids: string[] = []
-      for await (const m of client.models.list()) ids.push(m.id)
-      if (settings.getApiKey(id) !== key) return null
-      profileModels.set(id, ids)
-      profileModelsFetchedAt.set(id, Date.now())
-      return ids
-    } catch {
-      return cached ?? null // unknown: the API itself will reject a model the key cannot use
-    } finally {
-      profileModelsInflight.delete(id)
-    }
-  })()
-  profileModelsInflight.set(id, p)
-  return p
+/** What the provider says this key can use (new models included). */
+async function listModels(provider: Provider, key: string): Promise<ListedModel[]> {
+  const out: ListedModel[] = []
+  if (provider === 'openai') for await (const m of makeOpenAIClient(key).withOptions({ timeout: 10_000, maxRetries: 1 }).models.list()) out.push(m)
+  else for await (const m of makeClient(key).withOptions({ timeout: 10_000, maxRetries: 1 }).models.list({ limit: 100 })) out.push(m)
+  return out
+}
+
+/** Where to read prices. Tests that mock the provider APIs never reach the public pages. */
+function priceFetcher(): CatalogDeps['fetchPrices'] {
+  const mock = process.env.FORGE_PRICING_BASE_URL
+  if (mock) return (source) => fetchPriceText(`${mock}/${source}`)
+  if (process.env.FORGE_API_BASE_URL || process.env.FORGE_OPENAI_API_BASE_URL) return null
+  return (source) => fetchPriceText(PRICE_URLS[source])
 }
 
 function makeOpenAIClient(apiKey: string): OpenAI {
@@ -186,7 +173,7 @@ async function applyComputerUse(): Promise<void> {
   await syncComputerUseServer()
 }
 
-function configChanged(what: 'mcp' | 'plugins' | 'settings'): void {
+function configChanged(what: ConfigChange): void {
   sendToWindow('config:changed', what)
   remote?.broadcast({ type: 'config', what })
 }
@@ -315,29 +302,21 @@ async function newSession(projectDir?: string | null, profileId?: string | null)
 
 async function testKey(key: string | null, profileId: string | null): Promise<ApiKeyTestResult> {
   if (!key) return { ok: false, message: 'No API key saved for this profile.' }
-  if (settings.profiles.provider(profileId) === 'openai') {
-    try {
-      const client = makeOpenAIClient(key)
-      const ids: string[] = []
-      for await (const model of client.models.list()) ids.push(model.id)
-      const model = ids.includes(OPENAI_DEFAULT_MODEL) ? OPENAI_DEFAULT_MODEL : ids.find(id => id.startsWith('gpt-6') && id.includes('sol'))
-      if (!model) return { ok: false, message: 'The key can list models, but no supported OpenAI coding model is available to this project.', models: ids }
-      await client.responses.create({ model, input: 'Reply with OK.', max_output_tokens: 64, reasoning: { effort: 'low' }, store: false })
-      if (profileId) { profileModels.set(profileId, ids); profileModelsFetchedAt.set(profileId, Date.now()) }
-      return { ok: true, message: `OpenAI key works. ${ids.length} models listed for this project.`, models: ids }
-    } catch (err) { return { ok: false, message: describeApiError(err) } }
-  }
-  const client = makeClient(key)
+  const provider = settings.profiles.provider(profileId)
   try {
-    const ids: string[] = []
-    for await (const m of client.models.list({ limit: 100 })) ids.push(m.id)
-    // A 1-token request on the cheapest model confirms the key can actually bill
-    // (listing models works even when the organization has no usable credits).
-    await client.messages.create({ model: 'claude-haiku-5-5', max_tokens: 32, output_config: { effort: 'low' }, messages: [{ role: 'user', content: 'Reply with OK.' }] })
-    if (profileId) {
-      profileModels.set(profileId, ids)
-      profileModelsFetchedAt.set(profileId, Date.now())
+    const listed = await listModels(provider, key)
+    const ids = listed.map((m) => m.id)
+    if (profileId) await catalog.remember(profileId, listed)
+    // A tiny request confirms the key can actually bill (listing models works even when the
+    // organization has no usable credits).
+    if (provider === 'openai') {
+      const model = pickTestModel(ids, OPENAI_DEFAULT_MODEL)
+      if (!model) return { ok: false, message: 'The key can list models, but no supported OpenAI coding model is available to this project.', models: ids }
+      await makeOpenAIClient(key).responses.create({ model, input: 'Reply with OK.', max_output_tokens: 64, reasoning: { effort: 'low' }, store: false })
+      return { ok: true, message: `OpenAI key works. ${ids.length} models listed for this project.`, models: ids }
     }
+    const model = pickTestModel(ids, 'claude-haiku-5-5') ?? 'claude-haiku-5-5'
+    await makeClient(key).messages.create({ model, max_tokens: 32, output_config: { effort: 'low' }, messages: [{ role: 'user', content: 'Reply with OK.' }] })
     return { ok: true, message: `Key works. ${ids.length} models available to your organization.`, models: ids }
   } catch (err) {
     return { ok: false, message: describeApiError(err) }
@@ -401,7 +380,12 @@ function buildHandlers(): Handlers {
     await settings.profiles.add(name, key, provider)
     return settings.publicView()
   })
-  handle('profiles:models', z.tuple([uuid]), pid => modelsForProfile(pid))
+  handle('profiles:models', z.tuple([uuid]), pid => catalog.modelsFor(pid))
+  handle('models:catalog', none, () => catalog.view())
+  handle('models:refresh', none, async () => {
+    await catalog.refresh({ force: true })
+    return catalog.view()
+  })
   handle('profiles:rename', z.tuple([uuid, str(100)]), async (pid, name) => {
     await settings.profiles.rename(pid, name)
     return settings.publicView()
@@ -410,16 +394,14 @@ function buildHandlers(): Handlers {
     const busy = (await sessions.list()).filter((s) => agent.isBusy(s.id) && ((s.profileId ?? settings.profiles.defaultId()) === pid || agent.subagents.usesProfile(pid)))
     if (busy.length) throw new Error('A session using this profile is running. Stop it before replacing the key.')
     await settings.profiles.replaceKey(pid, key)
-    profileModels.delete(pid)
-    profileModelsFetchedAt.delete(pid)
+    await catalog.forget(pid)
     return settings.publicView()
   })
   handle('profiles:delete', z.tuple([uuid]), async (pid) => {
     const busy = (await sessions.list()).filter((s) => agent.isBusy(s.id) && ((s.profileId ?? settings.profiles.defaultId()) === pid || agent.subagents.usesProfile(pid)))
     if (busy.length) throw new Error('A session using this profile is running. Stop it first.')
     await settings.profiles.delete(pid)
-    profileModels.delete(pid)
-    profileModelsFetchedAt.delete(pid)
+    await catalog.forget(pid)
     return settings.publicView()
   })
   handle('profiles:setDefault', z.tuple([uuid]), async (pid) => {
@@ -663,6 +645,17 @@ app.whenReady().then(async () => {
   subagentStore = new SubagentStore(dataDir())
   devices = new DeviceStore(dataDir())
   mcpStore = new McpStore(dataDir(), cipher())
+  catalog = new ModelCatalog({
+    path: join(dataDir(), 'models-cache.json'),
+    profiles: () => settings.profiles.list().filter((p) => !p.unreadable).map((p) => ({ id: p.id, provider: p.provider ?? 'anthropic' })),
+    defaultProfileId: () => settings.profiles.defaultId(),
+    getKey: (pid) => settings.getApiKey(pid),
+    listModels,
+    fetchPrices: priceFetcher(),
+    onChange: () => configChanged('models')
+  })
+  // first: settings are validated against what is known about each model
+  await catalog.load()
   await Promise.all([settings.load(), ledger.load(), devices.load(), mcpStore.load()])
   mcp = new McpManager(mcpStore, {
     version: app.getVersion(),
@@ -702,7 +695,7 @@ app.whenReady().then(async () => {
     secrets: liveSecrets,
     mcp,
     plugins,
-    profileModels: (pid) => modelsForProfile(pid),
+    profileModels: (pid) => catalog.modelsFor(pid),
     onQuestion,
     streamer: (profileId) => {
       const key = settings.getApiKey(profileId)
@@ -740,6 +733,10 @@ app.whenReady().then(async () => {
       for (const n of agent.takeStartupNotices()) emit(n.sessionId, n.ev)
     }, 1500)
   })
+  // new models and prices: now, every few hours, and when the user comes back to the window
+  void catalog.refresh()
+  setInterval(() => void catalog.refresh(), MODEL_CHECK_MS)
+  app.on('browser-window-focus', () => void catalog.refresh({ maxAge: MODEL_FOCUS_CHECK_MS }))
   // connect enabled MCP servers in the background (never opens a browser); the built-in
   // Computer Use server connects once its engine is up
   for (const s of mcpStore.list()) if (s.enabled && s.preset !== 'computer-use' && !(s.transport === 'stdio' && !s.stdioAuthorized)) void mcp.connect(s.id).catch(() => undefined)

@@ -58,6 +58,7 @@ const hasResultFor = (msg, id) => Array.isArray(msg.content) && msg.content.some
 
 export function startMockApi() {
   const requests = []
+  const models = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'].map((id) => ({ id, type: 'model', display_name: id, created_at: '2026-01-01T00:00:00Z' }))
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (d) => (body += d))
@@ -69,7 +70,7 @@ export function startMockApi() {
       }
       if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ data: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'].map((id) => ({ id, type: 'model', display_name: id, created_at: '2026-01-01T00:00:00Z' })), has_more: false, first_id: null, last_id: null }))
+        res.end(JSON.stringify({ data: models, has_more: false, first_id: null, last_id: null }))
         return
       }
       const params = JSON.parse(body || '{}')
@@ -227,6 +228,6 @@ export function startMockApi() {
     })
   })
   return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, requests }))
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, requests, models }))
   })
 }

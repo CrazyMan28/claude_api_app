@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { motion } from 'framer-motion'
 import { Bell, Bot, KeyRound, LogOut, Monitor, MousePointer2, Package, Plug, Settings2, Smartphone, SquareTerminal, Wifi, WifiOff, X } from 'lucide-react'
 import type { ApprovalMode, JobSettings, MobileBridge, PublicSettings, Settings, SubagentSettings } from '@shared/types'
-import { EFFORTS, MODELS, findModel, modelProvider, modelEfforts, type Provider, type Effort } from '@shared/models'
+import { EFFORTS, findModel, modelEfforts, modelLabel, pickerModels, priceLabel, type Provider, type Effort } from '@shared/models'
 import { RemoteSection } from './RemoteSection'
 import { ProfilesSection } from './settings/ProfilesSection'
 import { SubagentSection } from './settings/SubagentSection'
@@ -32,23 +32,45 @@ const APPROVAL_LABELS: Record<ApprovalMode, string> = {
   'read-only': 'Read-only (block edits and commands)'
 }
 
-export function ModelOptions({ available, provider = 'anthropic' }: { available: string[] | null; provider?: Provider | 'all' }) {
-  const known = new Set(MODELS.map((m) => m.id))
-  const extra = (available ?? []).filter((id) => !known.has(id) && (provider === 'all' || modelProvider(id) === provider) && /^(claude-|gpt-(5|6))/.test(id))
+/** Options for a model picker, newest first. `current` stays listed even if it would be hidden. */
+export function ModelOptions({ available, provider = 'anthropic', current }: { available: string[] | null; provider?: Provider | 'all'; current?: string }) {
   return (
     <>
-      {MODELS.filter(m => provider === 'all' || modelProvider(m.id) === provider).map((m) => (
-        <option key={m.id} value={m.id}>
-          {m.label}
-          {available && !available.includes(m.id) ? ' (not listed for your org)' : ''} · ${m.input}/${m.output} per MTok
-        </option>
-      ))}
-      {extra.map((id) => (
-        <option key={id} value={id}>
-          {id} (price unknown)
-        </option>
-      ))}
+      {pickerModels(provider, available, current ? [current] : []).map((id) => {
+        const price = priceLabel(id)
+        return (
+          <option key={id} value={id}>
+            {modelLabel(id)}
+            {available && !available.includes(id) ? ' (not listed for your org)' : ''}
+            {price ? ` · ${price} per MTok` : ' (price unknown)'}
+          </option>
+        )
+      })}
     </>
+  )
+}
+
+/** Looks for new models and prices now; Forge also does this on its own. */
+function RefreshModels() {
+  const [state, setState] = useState<{ busy: boolean; text: string }>({ busy: false, text: '' })
+  const refresh = async (): Promise<void> => {
+    setState({ busy: true, text: '' })
+    const started = Date.now()
+    try {
+      const { checkedAt } = await window.forge.refreshModels()
+      setState({ busy: false, text: checkedAt && checkedAt >= started ? 'Model list is up to date.' : 'Could not reach the provider. Showing the last known list.' })
+    } catch (e) {
+      setState({ busy: false, text: cleanErr(e) })
+    }
+  }
+  return (
+    <div className="help">
+      New models from your API profiles appear here on their own.{' '}
+      <button className="link" disabled={state.busy} onClick={() => void refresh()} data-testid="refresh-models">
+        {state.busy ? 'Checking…' : 'Refresh models'}
+      </button>{' '}
+      <span role="status">{state.text}</span>
+    </div>
   )
 }
 
@@ -127,8 +149,9 @@ export function SettingsModal({ settings, availableModels, projectDir, initialTa
                     <div className="field">
                       <label>Model</label>
                       <select className="input" value={settings.defaultModel} onChange={(e) => void update({ defaultModel: e.target.value })}>
-                        <ModelOptions available={null} provider="all" />
+                        <ModelOptions available={null} provider="all" current={settings.defaultModel} />
                       </select>
+                      <RefreshModels />
                     </div>
                     <div className="field">
                       <label>Thinking effort</label>

@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import { startMockApi } from './mock-api.mjs'
 import { startMockOpenAI } from './mock-openai.mjs'
 import { electronTestArgs, packagedExecutable } from './platform.mjs'
@@ -14,12 +15,21 @@ const data = mkdtempSync(join(tmpdir(), 'forge-providers-'))
 const project = mkdtempSync(join(tmpdir(), 'forge-providers-project-'))
 writeFileSync(join(project, 'hello.py'), 'print("Hello")\n')
 const claude = await startMockApi(); const openai = await startMockOpenAI()
+// The two official price pages; they gain the new models together with the model lists below.
+let prices = { anthropic: '', openai: '' }
+const priceServer = http.createServer((req, res) => {
+  const text = prices[req.url.slice(1)]
+  assert.ok(!req.headers.authorization && !req.headers['x-api-key'], 'price downloads must not carry a key')
+  res.writeHead(text ? 200 : 404, { 'content-type': 'text/markdown' }); res.end(text ?? '')
+})
+await new Promise(resolve => priceServer.listen(0, '127.0.0.1', resolve))
 let app
 async function launch() {
   app = await electron.launch({ executablePath: packaged ? packagedExecutable() : electronPath,
     args: [...(packaged ? [] : [resolve('out/main/index.js')]), ...electronTestArgs()],
     env: { ...process.env, FORGE_USER_DATA: data, FORGE_E2E_PROJECT_DIR: project,
       FORGE_API_BASE_URL: `http://127.0.0.1:${claude.port}`, FORGE_OPENAI_API_BASE_URL: `http://127.0.0.1:${openai.port}/v1`,
+      FORGE_PRICING_BASE_URL: `http://127.0.0.1:${priceServer.address().port}`,
       ...(process.platform === 'linux' && !packaged ? { FORGE_E2E_TEST_KEYSTORE: '1' } : {}) }
   })
   const win = await app.firstWindow(); await win.setViewportSize({ width: 1480, height: 920 }); return win
@@ -110,6 +120,26 @@ try {
   await until(async () => (await win.evaluate(() => window.forge.getSettings())).subagents.crossProvider.anthropic.enabled)
   mkdirSync('e2e/screenshots', { recursive: true })
   await win.screenshot({ path: 'e2e/screenshots/providers-subagents.png' })
+  // Two models are released while Forge is open: both must show up by themselves, first and priced.
+  claude.models.push({ id: 'claude-opus-9-9', type: 'model', display_name: 'Claude Opus 9.9', created_at: '2027-01-01T00:00:00Z' })
+  openai.models.push({ id: 'gpt-9.3-astra', object: 'model', created: 1_800_000_000, owned_by: 'openai' })
+  prices = {
+    anthropic: '| Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |\n| :-- | :-- | :-- | :-- | :-- | :-- |\n| Claude Opus 9.9 | $4 / MTok | $5 / MTok | $8 / MTok | $0.20 / MTok | $20 / MTok |\n',
+    openai: '### Standard pricing data\n\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n| gpt-9.3-astra | $8.00 | $40.00 | $0.40 |\n'
+  }
+  await win.click('.settings-tab[data-tab="general"]')
+  await win.click('[data-testid="refresh-models"]')
+  await win.waitForSelector('text=Model list is up to date.', { timeout: 20000 })
+  await win.keyboard.press('Escape')
+  await win.waitForSelector('text=New models available', { timeout: 20000 })
+  const firstOption = () => win.locator('label[title="Model"] option').first().textContent()
+  await win.selectOption('[aria-label="API profile"]', codexId)
+  await until(async () => (await firstOption()) === 'GPT-9.3 Astra · $8/$40 per MTok')
+  await win.selectOption('[aria-label="API profile"]', claudeId)
+  await until(async () => (await firstOption()) === 'Claude Opus 9.9 · $4/$20 per MTok')
+  await win.selectOption('label[title="Model"] select', 'claude-opus-9-9')
+  await until(async () => (await win.evaluate(sid => window.forge.getSession(sid), sessionId)).model === 'claude-opus-9-9')
+  await win.screenshot({ path: 'e2e/screenshots/providers-new-models.png' })
   console.log(`✓ ${packaged ? 'Packaged' : 'Development'} provider E2E: encrypted keys, tool approval, switching, restart, both subagent routes, native reasoning`)
 } catch (error) {
   if (app) {
@@ -118,5 +148,5 @@ try {
   }
   throw error
 } finally {
-  await app?.close().catch(() => {}); await new Promise(resolve => claude.server.close(resolve)); await openai.close()
+  await app?.close().catch(() => {}); await new Promise(resolve => claude.server.close(resolve)); await openai.close(); await new Promise(resolve => priceServer.close(resolve))
 }

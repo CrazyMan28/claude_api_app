@@ -2,6 +2,7 @@ import http from 'node:http'
 
 export async function startMockOpenAI() {
   const requests = []
+  const models = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-5.3-codex'].map(id => ({ id, object: 'model', created: 1_780_000_000, owned_by: 'openai' }))
   let sequence = 0
   const server = http.createServer((req, res) => {
     let body = ''
@@ -11,7 +12,7 @@ export async function startMockOpenAI() {
         res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'Invalid OpenAI key', type: 'invalid_request_error', code: 'invalid_api_key' } })); return
       }
       if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
-        res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ object: 'list', data: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-5.3-codex'].map(id => ({ id, object: 'model', created: 1, owned_by: 'openai' })) })); return
+        res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ object: 'list', data: models })); return
       }
       const p = JSON.parse(body || '{}'); requests.push({ params: p, headers: req.headers, url: req.url })
       const n = ++sequence
@@ -41,5 +42,5 @@ export async function startMockOpenAI() {
     })
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  return { port: server.address().port, requests, close: () => new Promise(resolve => server.close(resolve)) }
+  return { port: server.address().port, requests, models, close: () => new Promise(resolve => server.close(resolve)) }
 }
