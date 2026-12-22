@@ -28,6 +28,10 @@ export function parsePairLink(raw: string): PairLink | null {
   return { base: `http://${host}:${p}`, label: q.get('n') || h, code: c }
 }
 
+/** the PC sends a heartbeat every 25 s */
+const QUIET_LIMIT_MS = 60_000
+const STALE_AFTER_MS = 5_000
+
 export class RemoteError extends Error {
   constructor(
     message: string,
@@ -83,6 +87,9 @@ export function createRemoteForge(
   let retry = 0
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   let dead = false
+  /** fires when a PC that sends heartbeats has gone quiet: the socket is dead even if it looks open */
+  let quietTimer: ReturnType<typeof setTimeout> | null = null
+  let hiddenAt: number | null = null
 
   const setOnline = (ok: boolean): void => {
     if (ok === online) return
@@ -103,6 +110,25 @@ export function createRemoteForge(
     return r.json.result as T
   }
 
+  const stopQuietTimer = (): void => {
+    if (quietTimer) clearTimeout(quietTimer)
+    quietTimer = null
+  }
+
+  /** Drop the socket without waiting for it to close (a dead one may never do so) and open a new one. */
+  const reconnect = (): void => {
+    stopQuietTimer()
+    const old = ws
+    ws = null
+    if (old) {
+      old.onopen = old.onmessage = old.onclose = null
+      old.close()
+    }
+    setOnline(false)
+    retry = 0
+    connect()
+  }
+
   const connect = (): void => {
     if (dead || (ws && ws.readyState <= WebSocket.OPEN)) return
     if (retryTimer) clearTimeout(retryTimer)
@@ -117,6 +143,11 @@ export function createRemoteForge(
       } catch {
         return
       }
+      // armed by the first heartbeat only, so an older PC without them is left alone
+      if (msg.type === 'heartbeat' || quietTimer) {
+        stopQuietTimer()
+        quietTimer = setTimeout(reconnect, QUIET_LIMIT_MS)
+      }
       if (msg.type === 'ready') {
         retry = 0
         setOnline(true)
@@ -130,6 +161,7 @@ export function createRemoteForge(
     }
     sock.onclose = (e) => {
       if (ws === sock) ws = null
+      stopQuietTimer()
       setOnline(false)
       if (dead) return
       if (e.code === 4401 || e.code === 4403) {
@@ -142,13 +174,17 @@ export function createRemoteForge(
     }
   }
   connect()
-  // Android suspends the WebView in the background: reconnect right away on return.
+  // Android suspends the WebView in the background, and the socket can die without saying so:
+  // after more than a moment away, start a new one, which re-reads everything (questions included).
   const onVisible = (): void => {
-    if (document.visibilityState === 'visible' && !online) {
-      retry = 0
-      if (ws && ws.readyState !== WebSocket.OPEN) ws.close()
-      connect()
+    if (dead) return
+    if (document.visibilityState !== 'visible') {
+      hiddenAt = Date.now()
+      return
     }
+    const away = hiddenAt === null ? 0 : Date.now() - hiddenAt
+    hiddenAt = null
+    if (!online || away > STALE_AFTER_MS) reconnect()
   }
   document.addEventListener('visibilitychange', onVisible)
 
@@ -156,6 +192,7 @@ export function createRemoteForge(
     close: () => {
       dead = true
       if (retryTimer) clearTimeout(retryTimer)
+      stopQuietTimer()
       document.removeEventListener('visibilitychange', onVisible)
       ws?.close()
     },

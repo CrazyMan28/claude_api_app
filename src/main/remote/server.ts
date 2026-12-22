@@ -36,7 +36,7 @@ export interface RemoteServerOptions {
   onDevicesChanged?(): void
 }
 
-export type RemoteMessage = { type: 'agent'; sessionId: string; ev: unknown } | { type: 'sessions' } | { type: 'config'; what: string }
+export type RemoteMessage = { type: 'agent'; sessionId: string; ev: unknown } | { type: 'sessions' } | { type: 'config'; what: string } | { type: 'heartbeat' }
 
 /**
  * A phone notification (metadata only: never message content beyond the question title,
@@ -148,6 +148,8 @@ export class RemoteServer {
         c.alive = false
         c.ws.ping()
       }
+      // pings are invisible to the phone's WebView: this lets it notice a dead socket
+      this.broadcast({ type: 'heartbeat' })
     }, 25_000)
   }
 
